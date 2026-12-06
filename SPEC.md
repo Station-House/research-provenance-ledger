@@ -5,7 +5,7 @@
 This is a draft. It has had no cross-model review yet, and it is not frozen. It comes from the design brainstorm in `docs/brainstorm.html`, which keeps the decision history and the diagrams. Where the two disagree, this document wins once frozen.
 
 **Conventions**
-- Rulings marked *the CTO* are decided. Rulings marked *the orchestrator's reading* are proposals awaiting confirmation.
+- Rulings marked *the CTO* are decided. (As of 2026-12-05 every proposal has been confirmed; new proposals will be marked *the orchestrator's reading*.)
 - IDs: `D` decision, `G` guarantee, `A` assumption, `X` defection, `E` disclosure rule, `O` formal obligation, `P_` parameter.
 - Every number this design introduces is a named parameter in Appendix A. No number appears inline without its name.
 - Sections marked **[stub]** wait on outside work and say what they wait on.
@@ -192,7 +192,7 @@ The DAG is an ontology of the state of open DI research (D38). The record-level 
 | `cites` | Credit | no |
 
 ### 8.3 Extension
-A fixed core plus a **registry of extension kinds** that projects add (D39, the orchestrator's reading). Every extension kind declares which core kind it specializes. So lineage, taint, disclosure and contamination semantics apply to unknown kinds unchanged, and extensions can't weaken a guarantee.
+A fixed core plus a **registry of extension kinds** that projects add (D39, the CTO). Every extension kind declares which core kind it specializes. So lineage, taint, disclosure and contamination semantics apply to unknown kinds unchanged, and extensions can't weaken a guarantee.
 
 ## 9. Records [stub]
 
@@ -213,15 +213,15 @@ The fields will be fixed in v0.2.
 
 - **Optional preregistration ships early and quietly (D10):** a "commit my plan" action with no labels or tiers.
 - For now every result is exploratory, with no stigma (D9). The exploratory/confirmatory split comes later.
-- **Commitments are public by index and bound to a pseudonym (D14, the orchestrator's reading):** the content is hidden, but the existence of a plan is not. A plan never revealed shows as "unreported." Such a plan is not a result, so §15 doesn't apply to it.
+- **Commitments are public by index and bound to a pseudonym (D14, the CTO):** the content is hidden, but the existence of a plan is not. A plan never revealed shows as "unreported." Such a plan is not a result, so §15 doesn't apply to it.
 - **Confirmatory runs (when enabled):** the seed is `H(beacon ‖ decl_id)`, where the beacon is drawn after the declaration's seal (O3); a hermetic replay is required (D5); held-out evaluation follows §16.
 
 ## 11. Runs, recording and hermeticity
 
-- **Record-then-replay (D11, the orchestrator's reading).** Every run goes through a logging fetch proxy in record mode. Each package, model revision (auto-pinned to a content hash), dataset, URL and API response is recorded as a digest. The result is a lockfile the contributor never had to write. Promoting a run means replaying it hermetically against that lockfile.
+- **Record-then-replay (D11, the CTO).** Every run goes through a logging fetch proxy in record mode. Each package, model revision (auto-pinned to a content hash), dataset, URL and API response is recorded as a digest. The result is a lockfile the contributor never had to write. Promoting a run means replaying it hermetically against that lockfile.
 - **v1 ships record mode only (D5).** Hermetic replay is required only for confirmatory runs.
 - **Telemetry** services are allowlisted write-only, and don't count as inputs.
-- **External model API responses** are recorded as input artifacts (D12, the orchestrator's reading). Replication reuses them; an optional re-query measures drift.
+- **External model API responses** are recorded as input artifacts (D12, the CTO). Replication reuses them; an optional re-query measures drift.
 - **Notebooks** produce `ExploratorySession` records: environment and input/output digests, and no completeness claim.
 - **Shadow metric:** the share of runs that would pass a hermetic replay. It feeds the later exploratory/confirmatory split (D9).
 
@@ -428,7 +428,6 @@ Quint first (bounded) for protocol behaviour, then Lean (unbounded) for the theo
 - Q7: post-quantum signatures.
 - Q8: accepting off-platform results as self-reported.
 - Q9: credit (citations as edges, credited replication).
-- Confirming every *orchestrator's reading* above: D11–D14, D22–D24, D39.
 
 ## 22. Decision log
 
@@ -444,10 +443,10 @@ Quint first (bounded) for protocol behaviour, then Lean (unbounded) for the theo
 | D8 | Abstract identity; platform ADR separate | the CTO |
 | D9 | All results exploratory for now; no stigma | the CTO |
 | D10 | Optional preregistration ships early and quietly | the CTO |
-| D11–D14 | Record-then-replay; recorded API responses; independent seal period; commitments public by index | the orchestrator's reading |
+| D11–D14 | Record-then-replay; recorded API responses; independent seal period; commitments public by index | the CTO |
 | D16–D19 | FVBench: prove-given-spec first; what experiments vary; languages; domains | the CTO |
 | D20–D21 | Public and held-out splits with mutated classics; two-sided vacuity witnesses | the CTO |
-| D22–D24 | Acceptance; planted-bug share; dogfood items | the orchestrator's reading |
+| D22–D24 | Acceptance; planted-bug share; dogfood items | the CTO |
 | D25 | Operator owns compute, provably can't leak (custodian-run evaluation rejected) | the CTO |
 | D26 | Hidden tests (debug on given, graded on hidden) | the CTO |
 | D27 | Any API, exposures tracked, operator's keys | the CTO |
@@ -457,7 +456,7 @@ Quint first (bounded) for protocol behaviour, then Lean (unbounded) for the theo
 | D34–D37 | No indefinite delay; 30-day security disclosure; hazards still published; safety panel | the CTO |
 | E1–E7 | Disclosure rules (§15) | the CTO |
 | D38 | The DAG is an ontology of open DI research | the CTO |
-| D39 | Core kinds plus an extension registry | the orchestrator's reading |
+| D39 | Core kinds plus an extension registry | the CTO |
 
 ---
 
@@ -481,6 +480,6 @@ Quint first (bounded) for protocol behaviour, then Lean (unbounded) for the theo
 | `P_release_sla` | Custodian release response time | TBD |
 | `P_disclosure` | Security disclosure deadline | **30 days** (D35) |
 | `P_hazard_cap` | Hard cap on staged hazard disclosure | TBD |
-| `P_bug_frac` | Planted-bug share per split | 0.2–0.3 (the orchestrator's reading) |
+| `P_bug_frac` | Planted-bug share per split | 0.2–0.3 (the CTO) |
 | `P_budget` | FVBench budget tiers | TBD |
 | `P_sybil` | Stated Sybil cost | from ADR-001 |
