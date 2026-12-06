@@ -1,8 +1,8 @@
 # Research Provenance Ledger: design specification
 
-**Version 0.3 (draft) · 2026-12-05 · the CTO, with Claude (the orchestrator)**
+**Version 0.3.1 (freeze candidate) · 2026-12-05 · the CTO, with Claude (the orchestrator)**
 
-This is a draft. v0.1 had a cross-model review (Neon, `docs/reviews/gemini-spec-v0.1.md`), and v0.2 a confirmation round (`docs/reviews/gemini-spec-v0.2-confirm.md`); this version applies both. Appendices B and C map each finding to its fix. Not frozen. It comes from the design brainstorm in `docs/brainstorm.html`, which keeps the decision history and diagrams. Where the two disagree, this document wins.
+This is a draft. v0.1 had a cross-model review (Neon, `docs/reviews/gemini-spec-v0.1.md`), and v0.2 a confirmation round (`docs/reviews/gemini-spec-v0.2-confirm.md`); this version applies both, plus the four items from the second confirmation round (`docs/reviews/gemini-spec-v0.3-confirm.md`). Appendices B, C and D map each finding to its fix. Not frozen. It comes from the design brainstorm in `docs/brainstorm.html`, which keeps the decision history and diagrams. Where the two disagree, this document wins.
 
 **Conventions**
 - Rulings marked *the CTO* are decided. New proposals are marked *the orchestrator's reading* until confirmed.
@@ -175,7 +175,7 @@ An unknown unknown should surface as a violated assumption.
 ### 7.5 Parameter changes
 - `ParamChange` records take effect at least `P_param_delay` seals after inclusion, and `P_param_delay ≥ P_param_delay_min` is a hard bound.
 - **Every Appendix A parameter needs cosignatures from `P_k_cust` custodians as well as the operator**, except a narrow operational allowlist: `P_seal`, `P_cert`, `P_budget`.
-- **Hard bounds** (constants, Appendix A) can't be crossed by any `ParamChange`. They include `P_disclosure ≤ 30 days`, `P_hazard_default ≤ P_hazard_cap ≤ P_hazard_cap_max`, `P_param_delay ≥ P_param_delay_min`, and `P_rep[proof] = 1`.
+- **Hard bounds** (constants, Appendix A) can't be crossed by any `ParamChange`. They include `P_disclosure ≤ 30 days`, `P_hazard_default ≤ P_hazard_cap ≤ P_hazard_cap_max`, `P_param_delay ≥ P_param_delay_min`, `P_rep[proof] = 1`, `P_seal_min ≤ P_seal ≤ P_seal_max`, and `P_cert ≤ P_cert_max`, so even the operator-only parameters can't be pushed far enough to break a guarantee.
 - **Never retroactive:** an item's caps and reveal schedule are frozen at its creation time (O16).
 
 ### 7.6 Randomness
@@ -329,7 +329,7 @@ The operator owns the compute and runtimes for many benchmarks. It must still be
 2. **Solve environment.** A confidential VM boots the solve image (joint CPU-TEE and GPU-CC attestation for open weights). It generates an ephemeral key inside the TEE and puts `H(pk_e ‖ nonce ‖ dispatch_ref ‖ holdout_id)` in its attestation report.
 3. **Log before release.** Each custodian's service checks: an unrevoked approved measurement, a fresh nonce, a witnessed `Dispatch` within budget, and that its own `CustodianRelease { dispatch_ref, holdout_id, providers, measurement, attestation_digest }` **is included in a witnessed checkpoint**. Only then, and within `P_release_sla`, does it encrypt the **key share matching the image's role** to `pk_e` (O10): problem key for `solve`, grading key for `grade`. The exposure to each declared provider is recorded at this release, so killing the VM afterwards can't erase it (O11).
 4. **Inside the solve VM:** it verifies the `HoldoutCommit` by inclusion proof against a checkpoint carrying `P_k_wit` cosignatures from **pinned witness keys** (never a host-supplied root), decrypts, and runs the harness. Egress goes only to the declared providers, with no telemetry. Open weights: safetensors only, no `trust_remote_code`, a pinned inference engine.
-5. **Grade environment.** A separate grade VM with **no network egress** publishes an attested ephemeral key bound to `dispatch_ref`. The solve VM **encrypts its candidate output and quantized metrics to that key and signs them with its attested key**. The grade VM accepts only an output whose solve attestation matches the dispatch (O24). Nothing passes through the operator in clear, so it can neither read nor swap outputs. It receives the **grading-key** shares by the same protocol, grades, and emits a signed `{aggregate score, aggregate failure-mode histogram}` with **quantized** timing and token figures. Per-item results and transcripts are encrypted to the custodians' threshold until reveal (D26).
+5. **Grade environment.** A separate grade VM with **no network egress** publishes an attested ephemeral key bound to `dispatch_ref`. **The solve VM first verifies that attestation against an unquarantined, custodian-approved `role: grade` measurement for the same dispatch.** Only then does it **encrypt its candidate output and quantized metrics to that key and sign them with its attested key**. The grade VM accepts only an output whose solve attestation matches the dispatch (O24). Nothing passes through the operator in clear, so it can neither read nor swap outputs. It receives the **grading-key** shares by the same protocol, grades, and emits a signed `{aggregate score, aggregate failure-mode histogram}` with **quantized** timing and token figures. Per-item results and transcripts are encrypted to the custodians' threshold until reveal (D26).
 6. **Re-checking** happens after reveal: anyone re-runs the deterministic grading (G4a). Before reveal, `P_grade_vendors` independent graders on different vendors may optionally be required to emit matching verdicts, which guards against a single-vendor TEE flaw.
 
 **Lease, don't own (D32).** Held-out evaluations run on leased cloud confidential VMs. The known memory-interposer attacks need physical access, which the operator then doesn't have.
@@ -344,15 +344,15 @@ The operator owns the compute and runtimes for many benchmarks. It must still be
 ### 16.6 Exposure ledger
 - Each held-out item carries the complete, log-ordered set of parties exposed to it, recorded at release time (O11).
 - **Exposure is counted at the first `CustodianRelease`** naming a provider (conservative). Retirement (O19) counts runs that reached `P_k_cust` releases.
-- **Clean for provider P (O12):** a run R is clean for P if no other run's release naming P for that item has a checkpoint time **at or before R's outcome**. Concurrent runs on the same item and provider are therefore never both clean.
+- **Clean for provider P (O12):** a run R is clean for P if no other run's release naming P for that item is in a checkpoint **at or before the one holding R's outcome** (by checkpoint sequence number, not time, since median times needn't be monotonic). Concurrent runs on the same item and provider are therefore never both clean.
 - Any API may be used, exposures are tracked, and calls use the operator's keys (D27).
 
 ### 16.7 Reveal, retirement and budgets
 - **Reveal:** at `P_reveal`, or on retirement (exposures past `P_exposure_max`, O19, or rotation), custodians' services publish their shares. The ciphertext is already public (D40). Anyone checks it against the commitment (O13). The item moves to the public split with its exposure history.
 - **Budgets:**
   - `P_qhold` per **key** (closed over rotation) per item set per `P_qhold_period` paces heavy users so they can't use up a set alone. It paces: queries over the cap wait for the next period. It never refuses;
-  - `P_qhold_global` per benchmark per period is the **security** bound on adaptive leakage. It holds however many identities exist, operator-minted ones included (D44, O22).
-  - **No lockouts (the CTO's UX condition on D44):** the budgets count only *graded held-out submissions*. Debugging on the given tests and the public split is never limited. Reaching `P_qhold_global` on an item set **triggers rotation**: that set retires and reveals, and a fresh held-out set takes its place (O22b). **If the fresh pool is empty**, submissions still run, but on the retired set, and their results are labelled *post-budget (not clean)*. The security bound (O22a) covers only results labelled clean, so it holds unconditionally, and nobody is ever refused (the orchestrator's reading of D44's condition).
+  - `P_qhold_global` is the **security** bound on adaptive leakage: a **lifetime cap on graded runs per item set**, counting `grade` runs that reached `P_k_cust` releases, whether or not a result was ever published. It holds however many identities exist, operator-minted ones included (D44, O22a). Once a set reaches it, custodians' services stop issuing grading releases for that set and publish their shares, which retires and reveals it.
+  - **No lockouts (the CTO's UX condition on D44):** the budgets count only *graded held-out submissions*. Debugging on the given tests and the public split is never limited. Reaching `P_qhold_global` on an item set **triggers rotation**: that set retires and reveals, and a fresh held-out set takes its place (O22b). **If the fresh pool is empty**, submissions still run, but on the retired set, and their results are labelled *post-budget*. In-budget results carry the security bound unconditionally (O22a), and nobody is ever refused (the orchestrator's reading of D44's condition). The labels are *in-budget* / *post-budget*; "clean" is reserved for O12.
 - **Thresholds (D28):** target `P_k_cust`-of-`P_n_cust` (3-of-5). Bootstrap with however many external custodians exist; the operator never holds a share. Each benchmark's current threshold is published.
 - **Re-sharing:** when the custodian set or threshold changes, shares are re-dealt to the new set without reconstructing the key. Old and new shares can't be combined (O14).
 
@@ -481,20 +481,20 @@ Quint first (bounded) for protocol behaviour, then Lean (unbounded). **Every obl
 | O9b | Run liveness: every dispatch-request slot has an outcome, or is flagged overdue after `T_ckpt(dispatch_request) + P_beacon_lag + P_run_timeout[class]` | Quint |
 | O10 | Release by role. `solve`: problem-key share only, for a witnessed dispatch. `grade`: grading-key share only, for a witnessed dispatch, with zero egress and a valid solve attestation. `sealcheck`: shares only for an unaccepted seal whose ciphertext was verified on an independent mirror. `sensitive`: no held-out shares. Every release goes to an unquarantined approved measurement with a fresh nonce, **after** its `CustodianRelease` is in a witnessed checkpoint | Quint |
 | O11 | Exposure completeness: every release for an item adds its declared providers to the item's exposure set, at release time | Quint → Lean |
-| O12 | Clean for P ⇔ no other run's release naming P for that item has checkpoint time ≤ `T_ckpt(outcome(R))` | Lean |
+| O12 | Clean for P ⇔ no other run's release naming P for that item has `ckpt_seq ≤ ckpt_seq(outcome(R))` | Lean |
 | O13 | Reveal matches commitment; any `P_k_cust` VSS-valid shares reconstruct the key; fewer reveal nothing; a corrupted share is detected | Lean |
 | O14 | Re-sharing `(k1, n1) → (k2, n2)` preserves the secret; fewer than k1 old shares plus fewer than k2 new shares reveal nothing | Quint → Lean |
 | O15 | Bounded disclosure: every seal reveals by its frozen deadline, whatever the operator does (published ciphertext + automatic shares); no record extends it | Quint → Lean |
 | O16 | Parameter governance: every non-allowlisted change carries `P_k_cust` custodian cosignatures, takes effect ≥ `P_param_delay` seals later, respects hard bounds, and never alters frozen item deadlines | Quint |
 | O17 | Metric binding: a result whose metric differs from its revealed plan's committed metric is labelled | Quint |
-| O18 | Conflict bar: a conflicted panel can't record a staging decision; the default (E6) applies; every decision is logged | Quint |
+| O18 | Conflict bar: when a conflict is public, a conflicted panel can't record a staging decision and the default (E6) applies; under one-time keys, a conflicted decision is **attributably detected at reveal**; every decision is logged | Quint |
 | O19 | Retirement: an item set whose count of runs reaching `P_k_cust` releases exceeds `P_exposure_max` is revealed at the next reveal window | Quint |
 | O20 | Retraction authority: a retraction is valid only from an authorized class; it never cancels a reveal; `Reinstate` semantics | Quint → Lean |
 | O21 | A plan with a dispatch request is revealed by its last outcome or `T_ckpt(dispatch_request) + P_beacon_lag + P_run_timeout[class]`; a result citing an unrevealed plan is rejected | Quint |
-| O22a | Security (unconditional): results labelled clean on an item set number ≤ `P_qhold_global` per period, across all identities | Quint |
-| O22b | UX (conditional): whenever the fresh pool is non-empty, reaching `P_qhold_global` rotates to a fresh set; otherwise submissions run on the retired set labelled post-budget. No submission is refused | Quint |
+| O22a | Security (unconditional): over an item set's whole lifetime, `grade` runs reaching `P_k_cust` releases number ≤ `P_qhold_global`, across all identities and whether or not results were published; at the cap, grading releases stop and the set reveals | Quint |
+| O22b | UX (conditional): whenever the fresh pool is non-empty, reaching `P_qhold_global` rotates to a fresh set; otherwise submissions run on the retired set labelled *post-budget*. No submission is refused | Quint |
 | O23 | Time accuracy: if `2·f_wit < P_k_wit`, then `T_ckpt` lies between the minimum and maximum honest cosignature timestamps | Lean |
-| O24 | Handoff integrity: a grade VM grades only an output encrypted to its attested key and signed by a solve attestation for the same dispatch | Quint |
+| O24 | Mutually attested handoff: a solve VM encrypts its output only to a key attested by an unquarantined approved `grade` measurement for the same dispatch; a grade VM grades only an output encrypted to its attested key and signed by a solve attestation for the same dispatch | Quint |
 | O25 | Quarantine: a single-custodian quarantine blocks releases to that measurement until `P_k_cust` custodians override it; quarantines reach custodians without the sequencer | Quint |
 
 ### 20.1 Key vacuity witnesses (from review)
@@ -523,7 +523,7 @@ Quint first (bounded) for protocol behaviour, then Lean (unbounded). **Every obl
 - Image flaws until revoked (A-eval-image).
 - Single-witness time during bootstrap.
 - During custody bootstrap with `P_k_cust < 2`, the operator can block held-out reveals (not disclosure seals or plan seals, which are always published).
-- Results after a global-budget exhaustion with an empty fresh pool are labelled post-budget, not clean.
+- Results after a global-budget exhaustion with an empty fresh pool are labelled post-budget and carry no secrecy bound.
 - The operator can front-run before a receipt (XF).
 - Compute on unaudited accounts.
 - Lineage shape can de-anonymise contributors (Q6).
@@ -582,7 +582,8 @@ The v0.2 fixes to Neon's other findings are corrections consistent with these ru
 
 | Name | Meaning | Value |
 |---|---|---|
-| `P_seal` | Ledger seal period | TBD (minutes) |
+| `P_seal` | Ledger seal period | TBD (minutes), within `[P_seal_min, P_seal_max]` |
+| `P_seal_min` / `P_seal_max` | **Hard bounds** on `P_seal` | TBD |
 | `P_mmd` | Maximum merge delay | TBD |
 | `P_clock_skew` | Allowed witness clock skew | TBD (seconds) |
 | `P_beacon_lag` | Furthest future beacon round a record may name | TBD |
@@ -597,13 +598,14 @@ The v0.2 fixes to Neon's other findings are corrections consistent with these ru
 | `P_tol[class]` | Replication tolerance (exact for G4a) | TBD, measured |
 | `P_run_timeout[class]` | Dispatch overdue threshold; dispatched-plan reveal backstop | TBD |
 | `P_family_window` | Window for showing an author's related unrevealed and unrun plans | TBD |
-| `P_cert` | Seals per compute certificate | TBD |
+| `P_cert` | Seals per compute certificate | TBD, ≤ `P_cert_max` |
+| `P_cert_max` | **Hard bound** on `P_cert` | TBD |
 | `P_unaccounted_max` | Unaccounted-compute share that triggers a flag | TBD |
 | `P_k_cust` / `P_n_cust` | Custody threshold | 3-of-5 target (D28); bootstrap smaller |
 | `P_k_retract` | Governance quorum for third-party retraction | TBD |
 | `P_grade_vendors` | Optional independent grade environments on different vendors | TBD (default 1) |
 | `P_qhold` / `P_qhold_period` | Per-key, per-item-set held-out pacing per period (fairness; paces, never refuses) | TBD |
-| `P_qhold_global` | Per-benchmark held-out queries per period (security, D44); reaching it triggers rotation | TBD |
+| `P_qhold_global` | Lifetime cap on graded runs per held-out item set (security, D44); reaching it retires and rotates the set | TBD |
 | `P_reveal` | Held-out reveal schedule | TBD |
 | `P_exposure_max` | Exposures before retirement | TBD |
 | `P_release_sla` | Response time for a custodian service's automated release (> `P_seal + P_mmd`) | TBD |
@@ -662,3 +664,14 @@ The v0.2 fixes to Neon's other findings are corrections consistent with these ru
 | Nm1 founders as governance quorum | §14: governance needs ≥ `P_k_cust` custodian signatures |
 | Nm2 default recipients; O18 under one-time keys | E6 `RecipientRegistry`; O18 detection at reveal |
 | Nm3 hygiene (8 items) | `P_release_sla` cited; inline review ID removed; `CustodianReveal` and `DisclosureDecision` referenced; D6 cited; safety-property scoping in §18.3; bootstrap wording; plan ciphertext always published; trajectory contamination path; pinned witness keys |
+
+## Appendix D: v0.3 confirmation findings → v0.3.1 fixes
+
+| Finding | Fix |
+|---|---|
+| NNB1 one-sided handoff | §16.4 step 5: the solve VM verifies the grade VM's approved `grade` attestation before encrypting; O24 mutual |
+| NNB2 O22a counted published results per period | §16.7 and O22a: a lifetime cap on `P_k_cust`-release grading runs per item set, published or not; at the cap, releases stop and the set reveals; labels renamed *in-budget* / *post-budget* |
+| NNM1 unbounded operator-only parameters | Hard bounds on `P_seal` and `P_cert` (§7.5, Appendix A) |
+| NNm1 O18 under one-time keys; O12 time ordering | O18 detection at reveal; O12 uses checkpoint sequence numbers |
+
+Neon's verdict on v0.3: once these four land, freeze and start the Quint models; no further design review round is needed. **Freeze is pending the CTO's sign-off on the NB5 fallback (the post-budget label).**
