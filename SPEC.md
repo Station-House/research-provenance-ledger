@@ -456,7 +456,7 @@ Quint first (bounded) for protocol behaviour, then Lean (unbounded) for the theo
 | E1–E7 | Disclosure rules (§15) | the CTO |
 | D38 | The DAG is an ontology of open DI research | the CTO |
 | D39 | Core kinds plus an extension registry | the CTO |
-| D40 | Licences: Apache-2.0 for code, CC-BY-4.0 for spec and docs | the CTO |
+| D15 | Licences: Apache-2.0 for code, CC-BY-4.0 for spec and docs | the CTO |
 
 ---
 
