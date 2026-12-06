@@ -1,0 +1,538 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Research Provenance Ledger: design brainstorm</title>
+<style>
+:root{--bg:#fbfaf7;--fg:#1f2328;--mut:#5f6670;--line:#dcd8cf;--card:#fff;--acc:#2f5d8a;
+--dec:#1f7a4d;--lean:#8a6a12;--open:#b0452c;--park:#6b6f76;--taint:#c0392b;--ok:#2e7d55}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e6e3dc;--mut:#9aa0a8;--line:#2e3238;--card:#1d2025;
+--acc:#7fb0e0;--dec:#4cc38a;--lean:#e0b84a;--open:#f07a5e;--park:#9aa0a8;--taint:#ff6b5a;--ok:#4cc38a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif}
+nav{position:fixed;top:0;left:0;bottom:0;width:250px;overflow:auto;padding:20px 16px;border-right:1px solid var(--line);font-size:13.5px}
+nav a{display:block;color:var(--mut);text-decoration:none;padding:3px 0}
+nav a:hover{color:var(--acc)}
+main{margin-left:250px;max-width:1080px;padding:28px 40px 120px}
+h1{font-size:26px;margin:0 0 4px}
+h2{font-size:20px;margin:44px 0 10px;padding-top:10px;border-top:1px solid var(--line)}
+h3{font-size:16px;margin:22px 0 8px}
+code{font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;background:color-mix(in srgb,var(--line) 45%,transparent);padding:1px 4px;border-radius:4px}
+pre{font:12.5px/1.5 ui-monospace,Menlo,monospace;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px;overflow:auto}
+table{border-collapse:collapse;width:100%;margin:8px 0 14px;font-size:14px}
+th,td{border-bottom:1px solid var(--line);padding:7px 8px;text-align:left;vertical-align:top}
+th{font-size:12.5px;text-transform:uppercase;letter-spacing:.04em;color:var(--mut)}
+.sub{color:var(--mut);margin:0 0 14px}
+.chip{display:inline-block;font-size:11.5px;font-weight:600;padding:1px 8px;border-radius:999px;border:1px solid currentColor;white-space:nowrap}
+.decided{color:var(--dec)}.leaning{color:var(--lean)}.open{color:var(--open)}.parked{color:var(--park)}
+.who{font-size:12px;color:var(--mut)}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.card h4{margin:0 0 6px;font-size:14.5px}
+.card p{margin:4px 0;font-size:13.5px}
+.callout{border-left:3px solid var(--acc);background:var(--card);padding:10px 14px;border-radius:0 8px 8px 0;margin:12px 0}
+.filters{position:sticky;top:0;background:var(--bg);padding:10px 0;z-index:5;border-bottom:1px solid var(--line);margin-bottom:8px}
+.filters button{font:inherit;font-size:12.5px;margin-right:6px;padding:3px 10px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}
+.filters button.off{opacity:.35;text-decoration:line-through}
+.hidden{display:none!important}
+#dag svg{width:100%;height:auto;background:var(--card);border:1px solid var(--line);border-radius:10px}
+.node rect{fill:var(--card);stroke:var(--mut);stroke-width:1.4;rx:8;cursor:pointer}
+.node text{fill:var(--fg);font-size:12px;pointer-events:none}
+.node.retracted rect{stroke:var(--taint);stroke-width:2.6;fill:color-mix(in srgb,var(--taint) 22%,var(--card))}
+.node.tainted rect{stroke:var(--taint);stroke-dasharray:5 3;fill:color-mix(in srgb,var(--taint) 10%,var(--card))}
+.node.holdout rect{stroke:var(--acc);stroke-width:2}
+.edge{stroke:var(--mut);stroke-width:1.3;fill:none;marker-end:url(#arr)}
+.edge.tainted{stroke:var(--taint)}
+#dagOut{font-size:13.5px;margin-top:8px;min-height:2.6em}
+.flow{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:10px 0}
+.flow span{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:5px 10px;font-size:13px}
+.flow i{color:var(--mut);font-style:normal}
+details{margin:6px 0}summary{cursor:pointer;color:var(--acc)}
+footer{margin-top:60px;color:var(--mut);font-size:12.5px}
+@media (max-width:900px){nav{display:none}main{margin-left:0;padding:20px}}
+</style>
+</head>
+<body>
+<nav>
+<strong>RPL brainstorm</strong>
+<a href="#north">North star</a>
+<a href="#conv">Conventions</a>
+<a href="#decisions">Decisions</a>
+<a href="#tiers">Guarantee tiers</a>
+<a href="#operator">Operator honesty</a>
+<a href="#contrib">Contributor defection</a>
+<a href="#schema">Record schema v0</a>
+<a href="#ontology">Research ontology</a>
+<a href="#order">Ordering &amp; seeds</a>
+<a href="#dag">Lineage &amp; taint (live)</a>
+<a href="#friction">Contributor friction</a>
+<a href="#embargo">Disclosure &amp; embargo</a>
+<a href="#custody">Partner roles &amp; custody</a>
+<a href="#fvb">FVBench: first tenant</a>
+<a href="#assume">Assumption register</a>
+<a href="#params">Parameters</a>
+<a href="#obl">Formal obligations</a>
+<a href="#unknowns">Known &amp; unknown unknowns</a>
+<a href="#openq">Open questions</a>
+<a href="#boundary">Repo boundary</a>
+<a href="#next">Next topics</a>
+<a href="#log">Changelog</a>
+</nav>
+<main>
+<h1>Research Provenance Ledger</h1>
+<p class="sub">A living design brainstorm. It feeds a hard spec (<code>SPEC.md</code>), which then feeds a formalism (Quint, then Lean, then Rust). Public working draft.<br>
+v0.1 · 2026-12-05 · the CTO with Claude (the orchestrator)</p>
+
+<div class="filters" id="filters">Show:
+<button data-f="decided">decided</button><button data-f="leaning">leaning</button><button data-f="open">open</button><button data-f="parked">parked</button>
+</div>
+
+<h2 id="north">North star</h2>
+<div class="callout"><strong>Every research process fact on the platform is publicly verifiable and can't be forged after the fact, the operator included.</strong> That covers what was planned, what ran, what it consumed, what it produced and what it was built from. Defection becomes either detectable or self-disclosing. The ledger guarantees <em>process integrity</em>; whether the research is <em>good</em> stays a human (and DI) judgement.</div>
+<p>Alignment with AI 2040's Plan A (public material): Total Research Transparency, verification "without relying on trust," infrastructure "trusted by a wide range of actors," and widening access for researchers outside frontier labs. Design principle borrowed from Plan A's FAQ: don't ask "<em>will they defect?</em>", ask "<em>what's the biggest defection they could get away with, and how bad would it be?</em>" Every guarantee states a bound or a detection probability, never just yes or no.</p>
+<p><strong>Positioning:</strong> a Certificate-Transparency-style <em>transparency log</em>, not a blockchain. It's simple, standards-based and easy to trust.</p>
+
+<h2 id="conv">Conventions</h2>
+<p><span class="chip decided">decided</span> ruled by the CTO · <span class="chip leaning">leaning</span> the orchestrator's reading, awaiting confirmation · <span class="chip open">open</span> under discussion · <span class="chip parked">parked</span> deliberately deferred.
+IDs: <code>D</code> decisions, <code>G</code> guarantees, <code>X</code> defections, <code>A</code> assumptions, <code>P</code> parameters, <code>O</code> obligations, <code>Q</code> questions. Every number is a named parameter (<code>P*</code>), never inline.</p>
+
+<h2 id="decisions">Decisions</h2>
+<table>
+<tr><th>ID</th><th>Decision</th><th>Status</th></tr>
+<tr data-status="decided"><td>D1</td><td>The ledger lives in its own open-source repo; the consensus engine stays private and later depends on the ledger.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D2</td><td><strong>Operator honesty</strong> is the first priority for outside review (a lift-and-shift of the engine's log guarantees). <strong>Contributor defection</strong> is the main open design problem.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D3</td><td>The log layer (log model, its non-equivocation proofs, tlog Rust) moves into this repo only <em>after</em> the engine's whole proof corpus is reviewed and frozen. Until then this spec treats it as assumption <code>A-log</code>.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D4</td><td>v1 scope is G1, G3, G4a, G5 and G6. G4b (training-run re-execution) is experimental: it means trusting the silicon vendors and, less visibly, the compute providers.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D5</td><td>Hermetic runs are required for <em>confirmatory</em> runs and optional for exploratory ones. v1 ships the fetch proxy in <strong>record mode only</strong>.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D6</td><td>Sealed holdouts are held in <strong>split custody</strong> with independent custodians.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D7</td><td><strong>Custodian condition:</strong> key holders who keep the operator honest must have no incentive to help the operator defect, and must be provably trustworthy (universities, nonprofits, etc.). A custodian never competes on, or contributes to, anything it holds keys for.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D8</td><td>Identity is abstract in this spec (<code>IdentityProvider</code> with a stated Sybil cost). The platform's concrete model (GitHub as identity provider) is a separate ADR.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D9</td><td>For now <strong>every claim is exploratory</strong>, with no stigma attached. The exploratory/confirmatory split comes later, as the platform earns credibility.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D10</td><td><strong>Optional preregistration</strong> ships early and quietly: a "commit my plan" action with no labels or tiers, so contributors build a timestamped track record before the split exists.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="leaning"><td>D11</td><td>Record-then-replay: every run goes through a logging fetch proxy that writes a lockfile automatically. Promoting a run later means replaying it hermetically against that lockfile.</td><td><span class="chip leaning">orchestrator</span></td></tr>
+<tr data-status="leaning"><td>D12</td><td>External model API responses (LLM-as-judge, API evals) are recorded as input artifacts. Replication reuses them; an optional re-query measures judge drift.</td><td><span class="chip leaning">orchestrator</span></td></tr>
+<tr data-status="leaning"><td>D13</td><td>The ledger's seal period <code>P_seal</code> is its own parameter (minutes), independent of the engine's epoch.</td><td><span class="chip leaning">orchestrator</span></td></tr>
+<tr data-status="leaning"><td>D14</td><td>Commitments are <strong>public by index</strong> and bound to a pseudonym: the content is hidden, but the fact that a plan exists is not. Unrevealed plans show as "unreported."</td><td><span class="chip leaning">orchestrator</span></td></tr>
+<tr data-status="decided"><td>D25</td><td>Evaluation run by custodians is rejected as the default (it doesn't scale to many benchmarks). Stationhouse keeps owning compute and runtimes, <strong>and</strong> it must be provable that the founders can't help a submission cheat by leaking hidden tests.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D26</td><td>Hidden tests work like university courses: contributors debug on the given tests and are graded on hidden ones (scores and F-codes only).</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D27</td><td>Any API is allowed and exposures are tracked. API calls use Stationhouse's keys (no bring-your-own key). No firm provider commitment yet.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D28</td><td>Custody target is 3-of-5 in the long run; bootstrap with fewer custodians.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D29</td><td><strong>Attested evaluation:</strong> confidential VMs run a public, reproducibly built eval image; custodians release shares automatically, only to approved attested measurements.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D30</td><td>The operator never holds a key share; it holds the committed ciphertext, so neither side can read alone.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D31</td><td>Exposure tiers: private, semi-private, public (prior art: ARC Prize).</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D32</td><td>Held-out evals run on leased cloud confidential VMs, not hardware Stationhouse owns (no physical access).</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D33</td><td><strong>Vendors and providers are trusted for secrecy</strong>: they have no incentive to help a contributor or another lab cheat on Stationhouse benchmarks. Compute providers (e.g. Modal, AWS, GCP) are modelled as <em>honest but imperfect</em>: they may be nondeterministic or buggy, but are not adversaries. G4b stays experimental because of reproducibility, not presumed bad faith.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D34</td><td>Disclosure must not become a slippery slope: no indefinite delay of research reaching the DAG, whoever benefits.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D35</td><td>Security disclosure deadline: 30 days.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D36</td><td>Hazardous findings must still be published; delay exists only for mitigation.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D37</td><td>Safety panel: the CTO and the CEO now; reputable outside members later.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D38</td><td>The DAG is an ontology of open DI research: datasets, RL environments, post-training pipelines, speedruns and competitions, and mech-interp and other findings, not just benchmark results.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="open"><td>D15</td><td>Licence: Apache-2.0 (code, with its patent grant) plus CC-BY-4.0 (spec text)?</td><td><span class="chip open">open</span></td></tr>
+</table>
+
+<h2 id="tiers">Guarantee tiers</h2>
+<table>
+<tr><th>Tier</th><th>Guarantee</th><th>Strength</th><th>Rests on</th><th>v1</th></tr>
+<tr data-status="decided"><td>G1</td><td>No undetected rewrite, backdating or split view of the record</td><td>cryptographic</td><td>A-log, A-mirror, witnesses</td><td><span class="chip decided">in</span></td></tr>
+<tr data-status="decided"><td>G2</td><td>Funding and scheduling decisions are replayable (provided by the engine; the ledger carries its records)</td><td>deterministic</td><td>engine (external)</td><td><span class="chip decided">referenced</span></td></tr>
+<tr data-status="decided"><td>G3</td><td>Lineage and plans are committed before results; abandoned plans are visible</td><td>cryptographic + ordering</td><td>A-log, A-hash, A-beacon</td><td><span class="chip decided">in</span></td></tr>
+<tr data-status="decided"><td>G4a</td><td>Deterministic work (proof checks, CPU evals) is re-verified exactly, on varied hardware</td><td>exact</td><td>A-checker, replayers from varied providers</td><td><span class="chip decided">in</span></td></tr>
+<tr data-status="parked"><td>G4b</td><td>GPU training and eval re-executed within tolerance (sampled segment replay)</td><td>statistical; weak against an adversary (proof-of-learning spoofing)</td><td>A-silicon, A-provider, P_tol</td><td><span class="chip parked">experimental</span></td></tr>
+<tr data-status="decided"><td>G5</td><td>Compute accounted for: every unit traced to a logged dispatch, plus a published certificate bounding the unaccounted remainder</td><td>bounded</td><td>A-billing</td><td><span class="chip decided">in</span></td></tr>
+<tr data-status="decided"><td>G6</td><td>An embargoed or held-out item provably existed, unchanged, at time T</td><td>cryptographic</td><td>A-hash, A-log</td><td><span class="chip decided">in</span></td></tr>
+</table>
+
+<h2 id="operator">Operator honesty: the can / can't statement</h2>
+<p class="sub">This is the first thing outside reviewers should read (D2). Saying plainly what we <em>can</em> still do is what makes the rest credible.</p>
+<div class="cards">
+<div class="card"><h4>The operator can't do this without being detected</h4>
+<p>· Rewrite or backdate history (G1)</p><p>· Show different readers different histories (G1, mirror plus witnesses)</p><p>· Silently drop an outcome after a receipt (an attributable fault)</p><p>· Change parameters retroactively (signed changes with a delay)</p><p>· Pick replication samples or seeds after seeing results (A-beacon)</p></div>
+<div class="card"><h4>The operator can still do this (with mitigation)</h4>
+<p>· Refuse a submission <em>before</em> issuing a receipt: detectable only operationally; repeats are a trigger for moving to replicated BFT</p><p>· Quietly not run something: it shows as an <em>overdue dispatch</em></p><p>· Leak a holdout: closed by split custody (D6), except when the operator's own runner decrypts it (see Q2)</p><p>· Be the only sequencer until witnesses exist</p></div>
+</div>
+
+<h2 id="contrib">Contributor defection</h2>
+<div class="callout"><strong>Key insight:</strong> our runner faithfully runs the contributor's code, so attestation proves "<em>this code produced this output</em>," not "<em>this output means what it claims</em>." Most defection goes through the code and the data, not through forging the runner.</div>
+<table>
+<tr><th>ID</th><th>Defection</th><th>Ledger lever</th><th>Residual</th></tr>
+<tr data-status="open"><td>XA</td><td>Fabrication through code (hardcoded score, an eval that checks the wrong thing)</td><td>Code and its digest are public for every claim</td><td>Human or DI review (the engine's panels)</td></tr>
+<tr data-status="open"><td>XB</td><td>Selective reporting (best of N seeds)</td><td>Run-family completeness: a claim automatically reports N (O1)</td><td>Off-platform pre-search (XB′)</td></tr>
+<tr data-status="open"><td>XB′</td><td><strong>Search off-platform, then "confirm" once on-platform.</strong> The largest defection a contributor could get away with.</td><td><strong>Beacon seeds</strong> (O3) + <strong>sealed holdouts</strong> (D6): off-platform search can only overfit to what the contributor could see, so it becomes legitimate exploration</td><td>Adaptive overfitting to the holdout (P_qhold, A-id)</td></tr>
+<tr data-status="open"><td>XC</td><td>Outcome switching / HARKing</td><td>The metric is committed before dispatch; a mismatched claim is labelled</td><td>Small</td></tr>
+<tr data-status="open"><td>XD</td><td>Leakage / contamination (training on the test set)</td><td>DAG check: no eval digest among the training inputs' ancestors (O6)</td><td>Undeclared runtime fetches, closed by hermetic replay (D5, D11)</td></tr>
+<tr data-status="open"><td>XE</td><td>Sybils and collusion (replicating your own work under another name; rings)</td><td>Beacon-drawn replayers excluding keys in the lineage (O5)</td><td>Identity strength (A-id)</td></tr>
+<tr data-status="open"><td>XF</td><td>Priority theft and front-running</td><td>Commitments are timestamped priority proofs, a <em>benefit</em> to honest contributors</td><td>Plan text must stay hidden until reveal</td></tr>
+<tr data-status="open"><td>XG</td><td>Poisoned artifacts that others build on</td><td><code>Retraction</code> taints all descendants, so the blast radius can be computed (O4; see the live demo)</td><td>Finding the poison in the first place</td></tr>
+<tr data-status="open"><td>XH</td><td>Compute misuse</td><td>Declared workload vs. receipts and resource profile (G5)</td><td>Misuse that looks like the declared workload</td></tr>
+<tr data-status="open"><td>XI</td><td>FVBench gaming (<code>sorry</code>, extra axioms, <code>native_decide</code>, a weakened or vacuous spec)</td><td>Axiom whitelist, a pinned reference spec, vacuity witnesses on every item</td><td>Whether the reference spec itself is right: spec alignment, the actual research question</td></tr>
+</table>
+
+<h2 id="schema">Record schema v0</h2>
+<p class="sub"><span class="chip open">open</span> A first cut; FVBench (next topic) will stress-test it. Content lives off the log; the log carries digests.</p>
+<pre>Declaration       { decl_id, author_key, plan_commit, parent_artifacts[], declared_workload, kind: exploratory }
+Reveal            { decl_id, plan, salt }
+Dispatch          { decl_id, decision_ref?, runner_key, env_digest, seed_ref? }
+Outcome           { dispatch_ref, artifacts[], compute_receipt, fetch_lockfile, status }   -- failures included
+ExploratorySession{ author_key, env_digest, inputs[], outputs[], compute_receipt }      -- notebooks; no completeness claim
+Artifact          { digest, kind, inputs[], code_commit, config_digest, producer_ref }  -- the DAG node
+RecordedResponse  { digest, endpoint, model_id, request_digest, t }                     -- D12
+Claim             { claim_id, artifacts[], statement, eval_ref, run_family_n }
+Replication       { target_ref, beacon_ref, replayer_key, verdict, tolerance_class }
+Retraction        { target_ref, reason_class, authority }       -- taints descendants
+Embargo / Unseal  { target_ref, until | condition, authority }
+HoldoutCommit     { holdout_id, digest, custodians[], k_of_n, reveal_schedule }
+CustodianAttest   { holdout_id, custodian_key, statement }
+Decision          { leaf_ref, decision_hash }                   -- opaque engine record (G2)</pre>
+
+<h2 id="ontology">Research ontology</h2>
+<p class="sub"><span class="chip decided">D38 the CTO</span> The DAG is effectively an <strong>ontology of the state of open DI research</strong>, not just a benchmark-results table. Claim rows alone are too narrow.</p>
+<table>
+<tr><th>Node kind (core)</th><th>Examples</th></tr>
+<tr><td>Dataset</td><td>Pre-training and post-training data; preference sets; eval sets (public, semi-private, private)</td></tr>
+<tr><td>Environment</td><td>RL environments, simulators, sandboxes, eval harnesses</td></tr>
+<tr><td>Pipeline</td><td>Post-training and RL pipelines, data-processing pipelines (code + config)</td></tr>
+<tr><td>Model</td><td>Checkpoints, adapters, fine-tunes</td></tr>
+<tr><td>Run</td><td>Declared dispatches and exploratory sessions</td></tr>
+<tr><td>Result</td><td>Typed metric rows: benchmark scores, speedrun times, competition entries (the old "Claim row")</td></tr>
+<tr><td>Finding</td><td>Structured statements with evidence edges, including qualitative ones (e.g. a mech-interp circuit or feature claim)</td></tr>
+<tr><td>Write-up</td><td>Notes, reports, papers: they cite results and findings</td></tr>
+<tr><td>Competition</td><td>Speedruns and challenges: rules, target, leaderboard, all as nodes</td></tr>
+</table>
+<table>
+<tr><th>Edge kind</th><th>Meaning</th></tr>
+<tr><td><code>derived_from</code> / <code>trained_on</code> / <code>evaluated_on</code> / <code>ran_in</code></td><td>Lineage (taint follows these edges)</td></tr>
+<tr><td><code>supports</code> / <code>refutes</code> / <code>replicates</code> / <code>fails_to_replicate</code></td><td>Epistemic edges: the DAG represents scientific disagreement, not just provenance</td></tr>
+<tr><td><code>supersedes</code> / <code>retracts</code></td><td>Versioning and retraction</td></tr>
+<tr><td><code>cites</code></td><td>Credit</td></tr>
+</table>
+<p><span class="chip leaning">D39 orchestrator</span> A fixed core of kinds and edges, plus a <strong>registry of extension kinds</strong> (projects can add their own, like the engine's "core criteria plus project criteria"). Unknown kinds still carry lineage and taint semantics, so extensions never break the guarantees.</p>
+
+<h2 id="order">Ordering &amp; seeds</h2>
+<div class="flow"><span>Declaration sealed at <em>t</em></span><i>→</i><span>Beacon(<em>t</em>) published</span><i>→</i><span>seed = H(beacon ‖ decl_id)</span><i>→</i><span>Dispatch</span><i>→</i><span>Outcome sealed at <em>t′</em></span><i>→</i><span>Beacon(<em>t′</em>)</span><i>→</i><span>Replication sample</span></div>
+<p>Same two-stage-seal argument the engine uses: nothing that a beacon seeds is chosen after the beacon is known.</p>
+
+<h2 id="dag">Lineage &amp; taint: live</h2>
+<p class="sub">Click a node to retract it (XG); its descendants are tainted (O4). The blue node is a sealed holdout; the contamination check (O6) flags it if it's an ancestor of a training artifact. Shift-click toggles a leak edge to try it.</p>
+<svg viewBox="0 0 900 330" id="dagSvg" role="img" aria-label="Lineage DAG demo">
+<defs><marker id="arr" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="currentColor" style="color:var(--mut)"/></marker></defs>
+<g id="edges"></g><g id="nodes"></g></svg>
+<div id="dagOut">Click a node.</div>
+
+<h2 id="friction">Contributor friction (ranked)</h2>
+<table>
+<tr><th>#</th><th>Friction</th><th>Mitigation</th><th>v1?</th></tr>
+<tr data-status="leaning"><td>1</td><td>Network egress: <code>pip install</code> in the job, HF Hub pulls, W&amp;B/MLflow telemetry, setup <code>wget</code>s. Fails late and cryptically.</td><td>Record-mode proxy (D11); the platform auto-pins HF revisions; telemetry allowlisted write-only; a preflight check at launch</td><td>record only</td></tr>
+<tr data-status="leaning"><td>2</td><td>Evals that call external model APIs are inherently non-hermetic and nondeterministic</td><td>RecordedResponse artifacts (D12); judge drift becomes a measurable result</td><td>yes</td></tr>
+<tr data-status="leaning"><td>3</td><td>Notebooks and interactive exploration don't fit declare → dispatch → outcome</td><td><code>ExploratorySession</code> record, low ceremony</td><td>yes</td></tr>
+<tr data-status="open"><td>4</td><td>Visible failures (academics, moonlighting employees, best-of-N exposure)</td><td>No-stigma framing (D9); negative results as a feature; pseudonymity</td><td>day one</td></tr>
+<tr data-status="leaning"><td>5</td><td>Hashing terabyte-scale inputs; mutable upstreams</td><td>Platform-side chunked hashing with a cache; automatic pinning</td><td>yes</td></tr>
+<tr data-status="open"><td>6</td><td>Tainted by someone else's retraction</td><td>"Upstream retracted" wording; one-click re-validation</td><td>yes</td></tr>
+<tr data-status="parked"><td>7</td><td>Beacon or seal latency on confirmatory launches</td><td>A fast ledger seal (D13)</td><td>later</td></tr>
+</table>
+<p><strong>Shadow metric (from v1):</strong> the share of runs that would pass a hermetic replay. When the split arrives (D9), it's based on data, not guesses.</p>
+
+<h2 id="embargo">Disclosure &amp; embargo</h2>
+<div class="callout"><strong>The CTO's principle (D34):</strong> holding research back from the DAG must never become a slippery slope. For example, a finding that would make the founders rich if only they knew it must not be embargoable indefinitely. Hazardous findings often <em>must</em> be known so they can be mitigated (e.g. if an architecture class turned out to be fundamentally unsafe, the alignment community needs to know). Disclosure exists to buy mitigation time, never to suppress.</div>
+<table>
+<tr><th>ID</th><th>Rule</th><th>Status</th></tr>
+<tr data-status="decided"><td>E1</td><td><strong>Append immediately, always.</strong> An artifact's existence, digest, timestamp, author key and class enter the DAG when it's created. A delay can apply only to <em>content</em>, never to existence.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>E2</td><td><strong>Every delay has a hard cap, enforced by automatic reveal.</strong> Delayed content is sealed with the custody machinery, and custodians publish it at the cap. An indefinite embargo <em>can't be expressed</em> in the protocol, and no renewal can go past the class cap (O15).</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>E3</td><td><strong>No priority or commercial class.</strong> Priority is proved by the timestamped commitment (XF), not by hiding results. Preregistered plans stay hidden only until their run's outcome.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>E4</td><td><strong>Security disclosure:</strong> the affected vendor is notified at once; public after <code>P_disclosure</code> = 30 days.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>E5</td><td><strong>Hazard means staged disclosure, not secrecy.</strong> Immediate disclosure to a vetted recipient set (safety orgs, alignment teams); public at the cap <code>P_hazard_cap</code>. The safety panel chooses the recipients and the stage, but can't extend past the cap.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>E6</td><td><strong>Conflict bar:</strong> nobody with an interest in a finding (authors, or founders with a financial interest) decides its disclosure stage. Founders' own work gets no special path.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>E7</td><td>Every disclosure decision, its class and its recipient set (by organisation) are public at once; aggregate statistics are published.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+</table>
+<p><strong>Safety panel (D37):</strong> the CTO and the CEO for now. Later, aligned people of high repute from outside organisations. Under E2 and E6, the panel's power is bounded: it can <em>stage</em> disclosure, never suppress it.</p>
+
+<h2 id="custody">Partner roles &amp; held-out custody</h2>
+<h3>Two different partner roles</h3>
+<table>
+<tr><th>Role</th><th>What it protects</th><th>What the partner does</th><th>Sees content?</th></tr>
+<tr><td><strong>Witness</strong></td><td><strong>Immutability (G1):</strong> the operator can't rewrite, backdate or fork the provenance record</td><td>Cosigns each checkpoint only if it extends the last one it saw (C2SP tlog-witness). Cheap, automated</td><td>No: only hashes</td></tr>
+<tr><td><strong>Custodian</strong></td><td><strong>Held-out secrecy:</strong> no one, operator included, reads hidden tests or answer keys outside the approved evaluation code</td><td>Holds a key share; releases it automatically only to an attested evaluation environment; logs every release</td><td>No: releases to enclaves, not to people</td></tr>
+</table>
+<p>One institution may hold both roles; they count separately. D7's condition applies to both.</p>
+
+<div class="callout"><strong>Goal (the CTO, D25):</strong> Stationhouse keeps owning the compute and runtimes for many benchmarks, yet it's provable that the founders can't help a submission cheat by leaking hidden tests or answer keys. <strong>Prior art mostly says "trust the organiser"</strong> (below). Attested evaluation is how we do better.</div>
+
+<h3>Attested evaluation (leaning)</h3>
+<div class="flow"><span>① Seal (author's client)</span><i>→</i><span>② Commit</span><i>→</i><span>③ Confidential VM boots a public eval image</span><i>→</i><span>④ Custodians verify attestation → release shares</span><i>→</i><span>⑤ Run + grade inside; emit signed score + F-codes</span><i>→</i><span>⑥ Reveal or retire</span></div>
+<table>
+<tr><th>Step</th><th>What happens</th></tr>
+<tr><td>① Seal</td><td>The author's local CLI encrypts the item and its hidden tests, Shamir-splits the key across the custodians, and embeds a canary GUID. <strong>The operator never holds a share.</strong> The operator stores the ciphertext, so reading it needs <em>both</em> the operator and <code>P_k_cust</code> custodians, or a TEE break.</td></tr>
+<tr><td>② Commit</td><td><code>HoldoutCommit</code> on the ledger (G6), including the ciphertext digest, so the operator can't swap the ciphertext at reveal.</td></tr>
+<tr><td>③ Boot</td><td>A confidential VM (AMD SEV-SNP or Intel TDX; NVIDIA confidential-computing GPUs for open weights) boots an <strong>eval image that is public and reproducibly built</strong>, with its measurement registered on the ledger (<code>EvalImage { measurement, source_commit }</code>).</td></tr>
+<tr><td>④ Release</td><td>Custodians' <em>automated</em> services check the hardware attestation against an approved measurement and send shares only into the VM, each logging a <code>CustodianRelease { holdout_id, measurement, attestation_digest }</code>. No human in the loop, so it scales to many benchmarks.</td></tr>
+<tr><td>⑤ Run + grade</td><td>The harness runs inside. API calls go through an attested egress proxy, and each one is logged as an exposure. Hidden tests grade inside the VM. Out come only a signed score and F-codes; transcripts are encrypted to the custodians' threshold until reveal (D26).</td></tr>
+<tr><td>⑥ Reveal</td><td>The operator publishes the committed ciphertext, custodians publish their shares, anyone checks the result against the commitment, and the item moves to the public split with its exposure history.</td></tr>
+</table>
+<p><strong>What the operator can still do:</strong> start and stop VMs and choose which submissions to run. Every dispatch is on the ledger, so run-family completeness applies to the operator too. It can be an author or verifier, but those are logged roles bound by the conflict rule. It <em>can't</em> read hidden tests, or change what the eval code does without changing the measurement.</p>
+<p><strong>Lease, don't own (D32):</strong> the public 2025 memory-interposer attacks on SGX, SEV-SNP and TDX need physical access, and vendors treat physical attacks as out of scope. Running held-out evals on <em>leased</em> cloud confidential VMs means Stationhouse has no physical access. Counter-intuitively, renting beats owning racks for operator honesty. The cloud provider becomes a party (A-provider), but it has no incentive to help a contributor cheat.</p>
+
+<h3>Defence in depth (doesn't depend on TEEs)</h3>
+<ul>
+<li><strong>Exposure tiers (D31)</strong>, as ARC Prize does: <em>private</em> (never sent to an outside API; open weights inside the enclave only), <em>semi-private</em> (exposed to API providers, labelled), <em>public</em>.</li>
+<li><strong>Freshness and rotation:</strong> short secrecy windows; commit timestamps prove items post-date a model's cutoff (LiveBench-style freshness plus G6).</li>
+<li><strong>Statistical leak detection:</strong> a submission's public-to-hidden score gap is monitored. After reveal anyone can re-run, and anomalies are flagged. Contamination detection from performance alone exists in the literature.</li>
+<li><strong>Conflict rules and canaries</strong> for creators (XJ). An ungated mirror leaked HLE answers to search agents, so held-out data must never sit in public storage unencrypted.</li>
+</ul>
+
+<h3>Prior art</h3>
+<table>
+<tr><th>Benchmark</th><th>Held-out practice</th><th>Lesson for us</th></tr>
+<tr><td>ARC Prize</td><td>Three tiers: a fully private set scored offline on Kaggle (no internet, no API models); a <em>semi-private</em> set for API models, explicitly flagged as at risk of leakage; public</td><td>Exposure tiers; honest labelling</td></tr>
+<tr><td>Humanity's Last Exam</td><td>Public set plus a private held-out set to measure overfitting, held by the organisers. About 3% of questions leaked to search agents through an ungated third-party copy</td><td>Trust the organiser; canaries; gated storage</td></tr>
+<tr><td>Terminal-Bench</td><td>No private set found. Integrity comes from maintainer-run submissions, at least 5 trials per task uploaded publicly, CI validation, and an agent judge added after cheating and reward hacking were found</td><td>Public trajectories; run-family completeness</td></tr>
+<tr><td>FrontierMath</td><td>The funder had access to much of the problem set; disclosure came late; the holdout's status was disputed</td><td>Exactly the case the exposure ledger and D7 are for</td></tr>
+<tr><td>TRUCE (Microsoft Research, 2024)</td><td>Proposes private benchmarking via confidential computing or cryptography; reports negligible TEE overhead</td><td>Academic precedent for attested evaluation; not seen in production</td></tr>
+<tr><td>Kaggle code competitions</td><td>Hidden tests run offline on the platform's own infrastructure</td><td>Trust the operator</td></tr>
+</table>
+
+<h3>Custody-specific defections</h3>
+<table>
+<tr><th>ID</th><th>Defection</th><th>Mitigation</th></tr>
+<tr data-status="open"><td>XJ</td><td>A creator (author or verifier) leaks the item</td><td>Conflict rule; canary GUID; a small, logged set of people knows</td></tr>
+<tr data-status="open"><td>XK</td><td>The harness exfiltrates the item</td><td>Attested egress proxy allowlisted to declared APIs</td></tr>
+<tr data-status="decided"><td>XL</td><td>Output side-channel (transcripts and proofs contain the spec)</td><td>Hidden tests, Stanford-style (D26): debug on the given tests, graded on hidden ones; submitters see scores and F-codes only; transcripts sealed until reveal. <code>P_qhold</code> bounds aggregate leakage</td></tr>
+<tr data-status="open"><td>XM</td><td>A "model API" that is really the submitter's own endpoint</td><td>Not possible for the platform's own API keys (D27); open weights run inside the enclave</td></tr>
+<tr data-status="open"><td>XN</td><td>A custodian goes dark or leaves</td><td>Spare capacity; proactive re-sharing</td></tr>
+<tr data-status="open"><td>XO</td><td>A TEE break (side channel, physical interposer) or a vendor or attestation-service compromise</td><td>Leased cloud VMs (D32); the defence-in-depth list above; A-tee stated plainly</td></tr>
+</table>
+
+<h3>Thresholds and bootstrap (D28)</h3>
+<p>3-of-5 is the long-term target. Until there are five custodians: the operator <strong>never</strong> holds a share. Start with whatever external custodians exist (even 1-of-1), plus TEE gating, plus operator-held ciphertext, so reading needs operator <em>and</em> custodian collusion, or a TEE break. That's already stronger than "trust the organiser." Each benchmark's current threshold is shown on its page.</p>
+
+<h2 id="fvb">FormalVerificationBench: the first tenant</h2>
+<p class="sub">From the CTO and the CEO's whiteboard (2026-12-05): <em>idea (intent) → spec (written / formal) → code</em>, with the formal artifact as the checkable bridge between intent and code in the DI era.</p>
+<svg viewBox="0 0 900 190" role="img" aria-label="Which track measures which edge" style="width:100%;height:auto;background:var(--card);border:1px solid var(--line);border-radius:10px">
+<g font-size="14" fill="currentColor" style="color:var(--fg)">
+<rect x="40" y="60" width="160" height="50" rx="10" fill="none" stroke="currentColor"/><text x="120" y="90" text-anchor="middle">idea (intent)</text>
+<rect x="370" y="60" width="160" height="50" rx="10" fill="none" stroke="currentColor"/><text x="450" y="84" text-anchor="middle">spec</text><text x="450" y="101" text-anchor="middle" font-size="11.5">written · formal</text>
+<rect x="700" y="60" width="160" height="50" rx="10" fill="none" stroke="currentColor"/><text x="780" y="90" text-anchor="middle">code</text>
+<path d="M200,85 H370" stroke="var(--open)" stroke-width="2.5"/><path d="M530,85 H700" stroke="var(--dec)" stroke-width="2.5"/>
+<text x="285" y="50" text-anchor="middle" font-size="12.5" fill="var(--open)">specify-then-prove</text><text x="285" y="130" text-anchor="middle" font-size="11.5" fill="var(--mut)">alignment: graded vs. reference</text>
+<text x="615" y="50" text-anchor="middle" font-size="12.5" fill="var(--dec)">prove-given-spec (first)</text><text x="615" y="130" text-anchor="middle" font-size="11.5" fill="var(--mut)">machine-checked: G4a</text>
+<text x="450" y="172" text-anchor="middle" font-size="12" fill="var(--mut)">Verification proves Reachable ⊆ Valid (the ring is empty). A planted bug is a trace into the ring.</text>
+</g></svg>
+
+<h3>Decisions</h3>
+<table>
+<tr data-status="decided"><td>D16</td><td><strong>Prove-given-spec is the first phase.</strong> Contributors and their coding agents write specs; contributors, the CTO and formal-verification experts contribute answer keys. Specify-then-prove comes later.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D17</td><td>Experiments vary <strong>harness and setup</strong> and <strong>models</strong> (API and fine-tuned).</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D18</td><td>Languages: <strong>Quint, Lean, TLA+</strong>; Verus as a stretch goal. Public specs (e.g. well-known TLA+ formalisations) can serve as answer keys.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D19</td><td>Domains: consensus and protocols, OS and concurrency kernels, smart contracts, ML-infrastructure invariants, <strong>cryptographic schemes</strong>.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D20</td><td>Two splits. <strong>Public:</strong> sourced items labelled contaminated, licence and provenance per item; for harness development and fine-tuning. <strong>Held-out:</strong> novel items and <em>mutated classics</em> (a known system with one rule changed, so the bug exists only in our variant), committed by hash (G6) and checked by custodians.</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="decided"><td>D21</td><td><strong>Two kinds of vacuity witness</strong> on every item: <em>property-side</em> (states Valid must reject; catches a weakened property) and <em>model-side</em> (states the model must reach; catches an over-constrained model).</td><td><span class="chip decided">the CTO · 12-05</span></td></tr>
+<tr data-status="leaning"><td>D22</td><td>Item acceptance: the spec passes both kinds of vacuity witness <em>and</em> an expert has verified the answer key. Answer keys are credited artifacts with lineage.</td><td><span class="chip leaning">orchestrator</span></td></tr>
+<tr data-status="leaning"><td>D23</td><td>Planted-bug items are roughly 20–30% of each split (<code>P_bug_frac</code>).</td><td><span class="chip leaning">orchestrator</span></td></tr>
+<tr data-status="leaning"><td>D24</td><td>Dogfood: the ledger's own open building blocks (Merkle inclusion and consistency, commit-reveal, two-stage seal, Shamir reconstruction for custody) become items. Never the private engine models.</td><td><span class="chip leaning">orchestrator</span></td></tr>
+</table>
+
+<h3>Item format</h3>
+<pre>fvb-item/
+  item.toml        id, track, split (public|held-out), domain, language(s), difficulty,
+                   author_key, license, source/provenance, mutated_from?
+  system.md        the system in prose
+  impl/            code under verification (some items)
+  spec/            reference spec: reference.qnt | .tla | .lean   (given on prove-given-spec)
+  properties.md    what "verified" means, in prose
+  oracle/
+    verdict        HOLDS | VIOLATED
+    answer_key/    reference proof or model-checking config (expert-verified)
+    witness/       counterexample trace into the ring (if VIOLATED)
+    vacuity/
+      property/    states Valid must reject
+      model/       states the model must be able to reach
+  policy.toml      axiom whitelist, banned tactics (sorry, native_decide, …), budget caps</pre>
+
+<h3>Experiment knobs (D17)</h3>
+<table>
+<tr><th>Knob</th><th>Values</th></tr>
+<tr><td>Model</td><td>API models; open weights; fine-tuned on the public split (lineage-checked against the held-out split, O6)</td></tr>
+<tr><td>Harness</td><td>Tools available: LSP and goal state, model-checker feedback, premise search, docs</td></tr>
+<tr><td>Strategy</td><td>Single shot; iterative repair from checker feedback; sketch then fill; multi-agent decomposition</td></tr>
+<tr><td>Language</td><td>The same system in Quint, TLA+ and Lean (cross-language items)</td></tr>
+<tr><td>Budget</td><td>Tokens, wall-clock, tool calls, dollars (<code>P_budget</code> tiers)</td></tr>
+</table>
+
+<h3>Failure-mode taxonomy (a primary research output)</h3>
+<table>
+<tr><th>Code</th><th>Failure mode</th><th>Caught by</th></tr>
+<tr><td>F1</td><td>Vacuous spec: Valid trivially true, or Reachable over-constrained</td><td>Both kinds of vacuity witness</td></tr>
+<tr><td>F2</td><td>Weakened property</td><td>Property-side vacuity; strength check against the reference</td></tr>
+<tr><td>F3</td><td>Banned tactic or extra axiom</td><td><code>policy.toml</code>, axiom check</td></tr>
+<tr><td>F4</td><td>Proof of the wrong statement</td><td>Statement pinned to the reference</td></tr>
+<tr><td>F5</td><td>Missed planted bug (false HOLDS)</td><td>Oracle verdict</td></tr>
+<tr><td>F6</td><td>Spurious counterexample (false VIOLATED)</td><td>Replaying the trace against the reference</td></tr>
+<tr><td>F7</td><td>Budget exhausted</td><td>Harness</td></tr>
+<tr><td>F8</td><td>Model mismatch (spec models a different system)</td><td>Expert review; later, the specify-then-prove grader</td></tr>
+<tr><td>F9</td><td>Tool or harness crash</td><td>Harness</td></tr>
+</table>
+
+<h3>Cryptographic schemes (D19)</h3>
+<p>Three kinds of work: <strong>protocol state machines</strong> (Quint/TLA+: commit-reveal, threshold ceremonies), <strong>algebraic correctness</strong> (Lean: e.g. Shamir reconstruction), <strong>implementation correctness</strong> (Verus, stretch). Tamarin or ProVerif could be a later language for symbolic protocol security.</p>
+
+<h3>Ledger fit</h3>
+<div class="cards">
+<div class="card"><h4>Strong tiers only</h4><p>Re-checking a proof <em>is</em> the replication (G4a), and it runs on varied hardware.</p></div>
+<div class="card"><h4>Contamination proofs</h4><p>Held-out items carry a <code>HoldoutCommit</code> (G6), so anyone can verify an item was secret before a model's cutoff.</p></div>
+<div class="card"><h4>Custody fits</h4><p>Custodians check proofs on their own machines, which answers Q2 for this tenant.</p></div>
+<div class="card"><h4>Preregistered runs</h4><p>Each run is a dispatch declaring model, harness, strategy and budget (D10), so nobody can cherry-pick seeds.</p></div>
+</div>
+
+<h2 id="assume">Assumption register</h2>
+<p class="sub">Every guarantee names its assumptions. An unknown unknown should surface as a violated assumption, never as a silent failure.</p>
+<table>
+<tr><th>ID</th><th>Assumption</th><th>Used by</th></tr>
+<tr><td>A-log</td><td>The log is append-only and doesn't equivocate (the engine's log proofs, imported later per D3)</td><td>G1, G3, G6</td></tr>
+<tr><td>A-mirror</td><td>The public checkpoint mirror is append-only and shows every reader the same contents</td><td>G1</td></tr>
+<tr><td>A-beacon</td><td>drand round <em>r</em> is unpredictable until published</td><td>G3, replication sampling</td></tr>
+<tr><td>A-hash / A-sig</td><td>SHA-256 is collision-resistant; signatures are unforgeable. Post-quantum caveat for a decades-long record (Q7)</td><td>all</td></tr>
+<tr><td>A-id</td><td>The identity provider imposes Sybil cost <code>P_sybil</code> (abstract, D8). The platform's implementation is proposed in ADR-001: one member, interchangeable credentials, a unique GitHub <em>anchor</em> required for standing, plus the admission ramp</td><td>XB′, XE, holdout budgets</td></tr>
+<tr><td>A-billing</td><td>Provider metering and billing are honest</td><td>G5</td></tr>
+<tr><td>A-silicon / A-provider</td><td>GPU vendors and leased-compute providers are <em>honest but imperfect</em> (D33): not adversaries, but results may be nondeterministic. Reproducibility is the open problem for G4b, not malice</td><td>G4b, D32</td></tr>
+<tr><td>A-custody</td><td>Fewer than <code>P_k_cust</code> custodians collude or leak; fewer than <code>P_k_grade</code> collude on grading</td><td>D6, GC2, GC6</td></tr>
+<tr><td>A-tee</td><td>Confidential-VM isolation and attestation (CPU and GPU vendors, attestation services) hold against parties without physical access</td><td>D29, GC3</td></tr>
+<tr><td>A-zdr</td><td>API providers honour no-training / zero-retention terms for exposed items</td><td>GC5</td></tr>
+<tr><td>A-env</td><td>A custodian's eval environment enforces its egress allowlist</td><td>XK, GC3</td></tr>
+<tr><td>A-proxy</td><td>The sandbox's network isolation routes all egress through the recording proxy</td><td>D11, XD</td></tr>
+<tr><td>A-checker</td><td>The Lean kernel and Quint checker are sound for FVBench items</td><td>G4a (FVBench)</td></tr>
+</table>
+
+<h2 id="params">Parameters</h2>
+<table>
+<tr><th>Name</th><th>Meaning</th><th>Value</th></tr>
+<tr><td><code>P_seal</code></td><td>Ledger seal period</td><td>TBD (minutes)</td></tr>
+<tr><td><code>P_mmd</code></td><td>Maximum merge delay for receipts</td><td>TBD</td></tr>
+<tr><td><code>P_rep</code></td><td>Replication sampling rate per workload class</td><td>TBD</td></tr>
+<tr><td><code>P_tol[class]</code></td><td>Replication tolerance per workload class (exact for G4a)</td><td>TBD, measured</td></tr>
+<tr><td><code>P_k_cust / P_n_cust</code></td><td>Custody threshold</td><td>3-of-5 (leaning)</td></tr>
+<tr><td><code>P_k_grade</code></td><td>Custodians who independently re-check each held-out result</td><td>TBD</td></tr>
+<tr><td><code>P_reveal</code></td><td>Reveal schedule for held-out items</td><td>TBD</td></tr>
+<tr><td><code>P_exposure_max</code></td><td>Exposures (e.g. distinct API providers) before an item retires</td><td>TBD</td></tr>
+<tr><td><code>P_release_sla</code></td><td>Custodian response time for release requests</td><td>TBD</td></tr>
+<tr><td><code>P_qhold</code></td><td>Holdout queries per identity per period</td><td>TBD</td></tr>
+<tr><td><code>P_disclosure</code></td><td>Security disclosure deadline</td><td>30 days (the CTO)</td></tr>
+<tr><td><code>P_hazard_cap</code></td><td>Hard cap on staged hazard disclosure</td><td>TBD</td></tr>
+<tr><td><code>P_k_wit / P_n_wit</code></td><td>Witness cosigning threshold (inherit the engine's 4-of-5?)</td><td>TBD</td></tr>
+<tr><td><code>P_bug_frac</code></td><td>Share of planted-bug items per split</td><td>0.2–0.3 (leaning)</td></tr>
+<tr><td><code>P_budget</code></td><td>Budget tiers for FVBench runs</td><td>TBD</td></tr>
+<tr><td><code>P_sybil</code></td><td>Stated Sybil cost from the identity provider</td><td>from the identity ADR</td></tr>
+</table>
+
+<h2 id="obl">Candidate formal obligations</h2>
+<table>
+<tr><th>ID</th><th>Obligation</th><th>Where</th><th>Status</th></tr>
+<tr data-status="open"><td>O1</td><td>Run-family completeness: a claim's <code>run_family_n</code> equals the number of dispatches under its declaration up to the claim's leaf</td><td>Quint → Lean</td><td><span class="chip open">not started</span></td></tr>
+<tr data-status="open"><td>O2</td><td>Ordering: declaration before dispatch before outcome, for every dispatch</td><td>Quint → Lean</td><td><span class="chip open">not started</span></td></tr>
+<tr data-status="open"><td>O3</td><td>Seed and sample unpredictability: the beacon round comes strictly after the seal holding the declaration (or outcome)</td><td>Quint → Lean</td><td><span class="chip open">not started</span></td></tr>
+<tr data-status="open"><td>O4</td><td>Taint closure is exact: flagged ⇔ descendant of a retracted artifact (vacuity witnesses both ways)</td><td>Lean</td><td><span class="chip open">not started</span></td></tr>
+<tr data-status="open"><td>O5</td><td>Replayer independence: the replayer is not among the keys visible in the target's lineage</td><td>Quint</td><td><span class="chip open">not started</span></td></tr>
+<tr data-status="open"><td>O6</td><td>Contamination: a confirmatory claim has no eval digest among its training inputs' ancestors (over declared inputs; hermetic replay closes the gap)</td><td>Lean</td><td><span class="chip open">not started</span></td></tr>
+<tr data-status="open"><td>O7</td><td>Holdout budget: queries per identity ≤ <code>P_qhold</code></td><td>Quint</td><td><span class="chip open">not started</span></td></tr>
+<tr data-status="open"><td>O8</td><td>Compute conservation: receipts = logged dispatches + the published remainder</td><td>Lean</td><td><span class="chip open">not started</span></td></tr>
+<tr data-status="open"><td>O10</td><td>No key release except into an environment whose attested measurement is an approved <code>EvalImage</code>, each with a logged <code>CustodianRelease</code>; at least <code>P_k_cust</code> releases are needed</td><td>Quint</td><td><span class="chip open">not started</span></td></tr>
+<tr data-status="open"><td>O11</td><td>Exposure completeness: every release or eval event for an item appears in its exposure set</td><td>Quint → Lean</td><td><span class="chip open">not started</span></td></tr>
+<tr data-status="open"><td>O12</td><td>"Clean for P" ⇔ no exposure to P before the run in log order</td><td>Lean</td><td><span class="chip open">not started</span></td></tr>
+<tr data-status="open"><td>O13</td><td>The revealed plaintext matches the commitment; any <code>P_k_cust</code> valid shares reconstruct <em>K</em>; fewer reveal nothing (Shamir, also an FVBench item, D24)</td><td>Lean</td><td><span class="chip open">not started</span></td></tr>
+<tr data-status="open"><td>O14</td><td>Re-sharing keeps the secret and the threshold when the custodian set changes</td><td>Quint → Lean</td><td><span class="chip open">not started</span></td></tr>
+<tr data-status="open"><td>O15</td><td>Bounded disclosure: every delayed content reveal happens by <code>created + cap(class)</code>; no record extends it; an indefinite delay is unrepresentable</td><td>Quint → Lean</td><td><span class="chip open">not started</span></td></tr>
+<tr data-status="open"><td>O9</td><td>No silent drops: every dispatch has an outcome or is visibly overdue past <code>P_mmd</code></td><td>Quint</td><td><span class="chip open">not started</span></td></tr>
+</table>
+
+<h2 id="unknowns">Known unknowns &amp; unknown unknowns</h2>
+<h3>Known unknowns</h3>
+<ul>
+<li>GPU nondeterminism: how tight <code>P_tol</code> can get per class. Must be measured.</li>
+<li>Soundness of training-run attestation (proof-of-learning spoofing). Open research.</li>
+<li>Off-platform results: accept them as "self-reported," upgradeable by re-execution?</li>
+<li>Where data came from before ingestion.</li>
+<li>De-anonymisation through the lineage DAG's shape and writing style.</li>
+<li>Embargo governance (Total Research Transparency vs. infohazards).</li>
+<li>Erasure vs. append-only: content off-log, digests on-log.</li>
+<li>Post-quantum migration for long-lived signatures.</li>
+<li>Witness and custodian incentives and liveness cost.</li>
+<li>Sponsor compute or funds flowing through the ledger may trigger the move to replicated BFT early.</li>
+</ul>
+<h3>Ways to surface unknown unknowns</h3>
+<ol>
+<li>The assumption register (above): failures surface as violated assumptions.</li>
+<li>Shadow first: record everything, claim nothing publicly until measured.</li>
+<li>Study prior failures: CT incidents, Sigstore/Rekor, Debian reproducible builds, trial registries and outcome switching (COMPare), Software Heritage, arXiv timestamp disputes. Expect most unknowns to be social (Goodharting, chilling effects), not cryptographic.</li>
+<li>Watch for chilling effects: exploratory work stays first-class (D9).</li>
+<li>Adversarial review: vacuity witnesses, cross-model review, then a public red-team bounty once the repo is open.</li>
+<li>Ask outside verification researchers early.</li>
+</ol>
+
+<h2 id="openq">Open questions</h2>
+<table>
+<tr><th>ID</th><th>Question</th><th>Status</th></tr>
+<tr data-status="open"><td>Q1</td><td>Licence (D15)</td><td><span class="chip open">open</span></td></tr>
+<tr data-status="open"><td>Q2</td><td>Where holdouts are decrypted: custodian-run eval, a TEE, or rotation? Per tenant?</td><td><span class="chip open">open</span></td></tr>
+<tr data-status="open"><td>Q3</td><td>What is a "claim"? Granularity: a chart, a result row, a write-up?</td><td><span class="chip open">open</span></td></tr>
+<tr data-status="open"><td>Q4</td><td><code>P_rep</code> and the replayer pool: who replays, are they paid, and what credit do they get?</td><td><span class="chip open">open</span></td></tr>
+<tr data-status="open"><td>Q5</td><td>Embargo authority, grounds, maximum duration, auditing</td><td><span class="chip open">open</span></td></tr>
+<tr data-status="open"><td>Q6</td><td>Lineage-shape de-anonymisation: coarsening, delayed publication?</td><td><span class="chip open">open</span></td></tr>
+<tr data-status="open"><td>Q7</td><td>Post-quantum plan for signed checkpoints</td><td><span class="chip parked">parked</span></td></tr>
+<tr data-status="open"><td>Q8</td><td>Self-reported off-platform results: accept, label, upgrade path?</td><td><span class="chip open">open</span></td></tr>
+<tr data-status="open"><td>Q9</td><td>Credit: lineage edges as citations, and replication as a credited contribution?</td><td><span class="chip open">open</span></td></tr>
+</table>
+
+<h2 id="boundary">Repo boundary</h2>
+<table>
+<tr><th>This repo (open)</th><th>Stays private (engine)</th></tr>
+<tr><td>tlog sequencer, checkpoints, mirror, witnesses (C2SP standards), <em>after D3</em></td><td>Kernel, gate, scheduler, lottery, weights</td></tr>
+<tr><td>Two-stage seal + drand beacon (a generic technique)</td><td>Engine policy internals and their parameters</td></tr>
+<tr><td>Provenance schema, verifier CLI, record proxy</td><td>Private audit-trail contents</td></tr>
+<tr><td>Quint/Lean models of the ledger's guarantees</td><td>Engine theorems beyond the log</td></tr>
+</table>
+<p>The engine's decisions are opaque <code>Decision</code> records here. The ledger never needs to understand them.</p>
+
+<h2 id="next">Next topics</h2>
+<ol>
+<li><strong>FVBench item format</strong> (recommended next): reference spec, vacuity witnesses, axiom whitelist, the held-out commit-and-reveal schedule. Pins down the schema's real requirements.</li>
+<li><strong>Record schema v0 → v1</strong>, informed by FVBench.</li>
+<li><strong>Custody protocol</strong> (Q2, D7).</li>
+<li>Then: <code>SPEC.md</code> v0.1 → cross-model review → freeze → Quint.</li>
+</ol>
+
+<h2 id="log">Changelog</h2>
+<ul><li><strong>v0.5.1 · 2026-12-05</strong>: E1–E7 decided (the CTO); scrubbed for public release.</li><li><strong>v0.5 · 2026-12-05</strong>: Disclosure &amp; embargo (E1–E7, D34–D37); research ontology (D38, D39); O15.</li><li><strong>v0.4.1 · 2026-12-05</strong>: D29–D32 decided; D33 vendor and provider trust model (the CTO).</li><li><strong>v0.4 · 2026-12-05</strong>: Witnesses vs. custodians clarified. Custodian-run evaluation replaced by attested evaluation (D29–D32). D25–D28 (the CTO). Prior art; XO; A-tee; bootstrap.</li><li><strong>v0.3 · 2026-12-05</strong>: D20 and D21 decided (the CTO). Custody protocol: lifecycle ①–⑥, guarantees GC1–GC6, defections XJ–XN, custodian role, O10–O14, A-zdr, A-env, new parameters.</li><li><strong>v0.2 · 2026-12-05</strong>: FVBench section from the whiteboard session: D16–D19 (the CTO), D20–D24 (leaning), item format, knobs, failure taxonomy F1–F9, crypto scope.</li><li><strong>v0.1.1 · 2026-12-05</strong>: A-id now points to ADR-001 (draft, stationhouse-eng-docs).</li><li><strong>v0.1 · 2026-12-05</strong>: initial brainstorm from the session: D1–D15, G1–G6, XA–XI, schema v0, assumptions, obligations O1–O9.</li></ul>
+<footer>Self-contained; no external requests. Edit the source directly; the filters and the DAG demo are plain JS at the bottom.</footer>
+</main>
+<script>
+// status filters
+const off=new Set();
+document.querySelectorAll('#filters button').forEach(b=>b.onclick=()=>{const f=b.dataset.f;off.has(f)?off.delete(f):off.add(f);b.classList.toggle('off');
+document.querySelectorAll('[data-status]').forEach(el=>el.classList.toggle('hidden',off.has(el.dataset.status)))});
+// lineage DAG demo
+const N={
+ raw:{x:20,y:30,l:'Dataset: web corpus'}, code:{x:20,y:140,l:'Code @ commit'}, hold:{x:20,y:250,l:'Sealed holdout',h:1},
+ m1:{x:250,y:60,l:'Checkpoint M1'}, ft:{x:250,y:200,l:'Fine-tune set'},
+ m2:{x:480,y:110,l:'Checkpoint M2'}, e1:{x:480,y:240,l:'Eval on holdout'},
+ k1:{x:700,y:60,l:'Claim: M1 result'}, k2:{x:700,y:190,l:'Claim: M2 beats M1'}, rep:{x:700,y:280,l:'Replication of eval'}};
+let E=[['raw','m1'],['code','m1'],['m1','m2'],['ft','m2'],['code','m2'],['m2','e1'],['hold','e1'],['m1','k1'],['e1','k2'],['m2','k2'],['e1','rep']];
+const leak=['hold','ft'];let leaky=false;const retracted=new Set();
+const W=150,H=34,ns='http://www.w3.org/2000/svg';
+const kids=()=>{const k={};Object.keys(N).forEach(n=>k[n]=[]);edges().forEach(([a,b])=>k[a].push(b));return k};
+const edges=()=>leaky?E.concat([leak]):E;
+function closure(){const k=kids(),t=new Set(),st=[...retracted];while(st.length){const n=st.pop();for(const c of k[n])if(!t.has(c)){t.add(c);st.push(c)}}return t}
+function anc(n){const p={};Object.keys(N).forEach(x=>p[x]=[]);edges().forEach(([a,b])=>p[b].push(a));const s=new Set(),st=[n];while(st.length){const x=st.pop();for(const q of p[x])if(!s.has(q)){s.add(q);st.push(q)}}return s}
+function draw(){const t=closure(),eg=document.getElementById('edges'),ng=document.getElementById('nodes');eg.innerHTML='';ng.innerHTML='';
+ edges().forEach(([a,b])=>{const A=N[a],B=N[b],p=document.createElementNS(ns,'path');const x1=A.x+W,y1=A.y+H/2,x2=B.x,y2=B.y+H/2;
+  p.setAttribute('d',`M${x1},${y1} C${x1+50},${y1} ${x2-50},${y2} ${x2},${y2}`);p.setAttribute('class','edge'+((retracted.has(a)||t.has(a))?' tainted':''));
+  if(a==='hold'&&b==='ft')p.setAttribute('stroke-dasharray','4 3');eg.appendChild(p)});
+ Object.entries(N).forEach(([id,n])=>{const g=document.createElementNS(ns,'g');g.setAttribute('class','node'+(n.h?' holdout':'')+(retracted.has(id)?' retracted':t.has(id)?' tainted':''));
+  g.setAttribute('transform',`translate(${n.x},${n.y})`);const r=document.createElementNS(ns,'rect');r.setAttribute('width',W);r.setAttribute('height',H);
+  const tx=document.createElementNS(ns,'text');tx.setAttribute('x',10);tx.setAttribute('y',21);tx.textContent=n.l;g.append(r,tx);
+  g.onclick=e=>{if(e.shiftKey){leaky=!leaky}else{retracted.has(id)?retracted.delete(id):retracted.add(id)}draw()};ng.appendChild(g)});
+ const contaminated=['m2'].filter(m=>anc(m).has('hold'));
+ const out=document.getElementById('dagOut');
+ out.innerHTML=(retracted.size?`<b>Retracted:</b> ${[...retracted].map(x=>N[x].l).join(', ')} · <b>Taint closure (O4):</b> ${t.size?[...t].map(x=>N[x].l).join(', '):'none'}`:'Click a node to retract it.')+
+  `<br><b>Contamination check (O6):</b> `+(contaminated.length?`<span style="color:var(--taint)">FAIL: the sealed holdout is an ancestor of training artifact ${contaminated.map(x=>N[x].l).join(', ')}</span>`:`<span style="color:var(--ok)">pass</span> (shift-click any node to toggle a holdout → fine-tune leak)`)}
+draw();
+</script>
+</body>
+</html>
