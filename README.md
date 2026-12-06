@@ -11,7 +11,7 @@ The ledger guarantees **process integrity**: nobody, the operator included, can 
 
 ## Status
 
-**Design draft, v0.1.** Nothing here is frozen, and nothing is implemented yet.
+**Specification v0.3.1, frozen (tag `spec-v0.3.1`).** It went through three cross-model review rounds (`docs/reviews/`). Formal models are next; nothing is implemented yet.
 
 | Document | What it is |
 |---|---|

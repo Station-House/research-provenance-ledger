@@ -1,8 +1,8 @@
 # Research Provenance Ledger: design specification
 
-**Version 0.3.1 (freeze candidate) · 2026-12-05 · the CTO, with Claude (the orchestrator)**
+**Version 0.3.1 (FROZEN, tag `spec-v0.3.1`) · 2026-12-05 · the CTO, with Claude (the orchestrator)**
 
-This is a draft. v0.1 had a cross-model review (Neon, `docs/reviews/gemini-spec-v0.1.md`), and v0.2 a confirmation round (`docs/reviews/gemini-spec-v0.2-confirm.md`); this version applies both, plus the four items from the second confirmation round (`docs/reviews/gemini-spec-v0.3-confirm.md`). Appendices B, C and D map each finding to its fix. Not frozen. It comes from the design brainstorm in `docs/brainstorm.html`, which keeps the decision history and diagrams. Where the two disagree, this document wins.
+**Frozen by the CTO on 2026-12-05.** Changes from here on come through the formal models' findings, as patch versions. v0.1 had a cross-model review (Neon, `docs/reviews/gemini-spec-v0.1.md`), and v0.2 a confirmation round (`docs/reviews/gemini-spec-v0.2-confirm.md`); this version applies both, plus the four items from the second confirmation round (`docs/reviews/gemini-spec-v0.3-confirm.md`). Appendices B, C and D map each finding to its fix. It comes from the design brainstorm in `docs/brainstorm.html`, which keeps the decision history and diagrams. Where the two disagree, this document wins.
 
 **Conventions**
 - Rulings marked *the CTO* are decided. New proposals are marked *the orchestrator's reading* until confirmed.
@@ -352,7 +352,7 @@ The operator owns the compute and runtimes for many benchmarks. It must still be
 - **Budgets:**
   - `P_qhold` per **key** (closed over rotation) per item set per `P_qhold_period` paces heavy users so they can't use up a set alone. It paces: queries over the cap wait for the next period. It never refuses;
   - `P_qhold_global` is the **security** bound on adaptive leakage: a **lifetime cap on graded runs per item set**, counting `grade` runs that reached `P_k_cust` releases, whether or not a result was ever published. It holds however many identities exist, operator-minted ones included (D44, O22a). Once a set reaches it, custodians' services stop issuing grading releases for that set and publish their shares, which retires and reveals it.
-  - **No lockouts (the CTO's UX condition on D44):** the budgets count only *graded held-out submissions*. Debugging on the given tests and the public split is never limited. Reaching `P_qhold_global` on an item set **triggers rotation**: that set retires and reveals, and a fresh held-out set takes its place (O22b). **If the fresh pool is empty**, submissions still run, but on the retired set, and their results are labelled *post-budget*. In-budget results carry the security bound unconditionally (O22a), and nobody is ever refused (the orchestrator's reading of D44's condition). The labels are *in-budget* / *post-budget*; "clean" is reserved for O12.
+  - **No lockouts (the CTO's UX condition on D44):** the budgets count only *graded held-out submissions*. Debugging on the given tests and the public split is never limited. Reaching `P_qhold_global` on an item set **triggers rotation**: that set retires and reveals, and a fresh held-out set takes its place (O22b). **If the fresh pool is empty**, submissions still run, but on the retired set, and their results are labelled *post-budget*. In-budget results carry the security bound unconditionally (O22a), and nobody is ever refused (D45, the CTO). The labels are *in-budget* / *post-budget*; "clean" is reserved for O12.
 - **Thresholds (D28):** target `P_k_cust`-of-`P_n_cust` (3-of-5). Bootstrap with however many external custodians exist; the operator never holds a share. Each benchmark's current threshold is published.
 - **Re-sharing:** when the custodian set or threshold changes, shares are re-dealt to the new set without reconstructing the key. Old and new shares can't be combined (O14).
 
@@ -573,8 +573,9 @@ Tombstones: Q1 was decided as D15; Q2 was resolved in §16; Q5 was resolved in �
 | D42 | A conflicted panel gets a zero-discretion default; longer staging needs an outside member | the CTO (v0.2 review) |
 | D43 | Security and hazard seals posted under one-time keys, with sealed lineage; recipient lists committed, revealed at deadline; sensitive-run mode | the CTO (v0.2 review) |
 | D44 | Global per-benchmark held-out budget; the identity provider is acknowledged as operator-run. Condition: no meaningful friction or slowdown, so exhaustion triggers rotation, never a lockout | the CTO (v0.2 review) |
+| D45 | If the fresh pool is empty at the cap, submissions run on the retired set labelled *post-budget*; never refused | the CTO (freeze) |
 
-The v0.2 fixes to Neon's other findings are corrections consistent with these rulings (the CTO approved them as a set, 2026-12-05). Appendix B maps them. The v0.3 fixes to the confirmation round (Appendix C) are likewise corrections within these rulings. One is marked *the orchestrator's reading* for confirmation: NB5's "post-budget label" fallback.
+The v0.2 fixes to Neon's other findings are corrections consistent with these rulings (the CTO approved them as a set, 2026-12-05). Appendix B maps them. The v0.3 fixes to the confirmation round (Appendix C) are likewise corrections within these rulings. NB5's post-budget fallback was confirmed by the CTO as D45.
 
 ---
 
@@ -654,7 +655,7 @@ The v0.2 fixes to Neon's other findings are corrections consistent with these ru
 | NB2 plaintext solve→grade handoff; reference spec missing from grading bundle | §16.4 step 5: encrypted, attested, signed handoff; O24; §16.2 grading bundle carries pinned reference |
 | NB3 `SealCheck` trusted operator storage; O10 vs `SealCheck`; role binding | §15 `SealCheck` fetches from an independent mirror over pinned TLS; custodians check availability; semantic-validity claim scoped; O10 partitioned by role |
 | NB4 hash-only witnesses vs. drand check | §7.6: verifiers, replayers and custodians reject bad rounds; witnesses stay hash-only |
-| NB5 O22 unsatisfiable | O22a (unconditional security over *clean* results) + O22b (conditional rotation; post-budget label if pool empty; never refused); floor replaced by per-key pacing. *The orchestrator's reading of D44's no-lockout condition* |
+| NB5 O22 unsatisfiable | O22a (unconditional security bound) + O22b (conditional rotation; post-budget label if pool empty; never refused); floor replaced by per-key pacing. D45 (the CTO) |
 | NM1 Sybil dispute majority; O7 scope | §12.3: self-certifying work decided by proof or trace; otherwise adjudicators from the independent partner pool; O7 per key |
 | NM2 censorable or abusable revocation | §16.3 gossip plus witness-mirror revocation; single-custodian quarantine with `P_k_cust` override; O25 |
 | NM3 O12 concurrency; release-count rule | §16.6 first release counts as exposure; clean = no other release ≤ R's outcome; O19 counts `P_k_cust`-release runs |
@@ -674,4 +675,4 @@ The v0.2 fixes to Neon's other findings are corrections consistent with these ru
 | NNM1 unbounded operator-only parameters | Hard bounds on `P_seal` and `P_cert` (§7.5, Appendix A) |
 | NNm1 O18 under one-time keys; O12 time ordering | O18 detection at reveal; O12 uses checkpoint sequence numbers |
 
-Neon's verdict on v0.3: once these four land, freeze and start the Quint models; no further design review round is needed. **Freeze is pending the CTO's sign-off on the NB5 fallback (the post-budget label).**
+Neon's verdict on v0.3: once these four land, freeze and start the Quint models; no further design review round is needed. **The CTO signed off on the NB5 fallback (D45) and froze v0.3.1 on 2026-12-05.**
