@@ -24,6 +24,13 @@ Specification → cross-model review → freeze → formal models (Quint, then L
 
 Every invariant and theorem gets falsifiable vacuity witnesses.
 
+## License
+
+- **Code** (formal models, tools and implementation, as they're added): [Apache License 2.0](LICENSE).
+- **Specification and documentation** (`SPEC.md`, `docs/`): [Creative Commons Attribution 4.0](LICENSE-docs).
+
+Copyright 2026 The Research Provenance Ledger Authors.
+
 ---
 
 Built by [Stationhouse](https://stationhouse.ai), an open-source AI lab.
