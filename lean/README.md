@@ -12,37 +12,66 @@ lake env lean AxiomCheck.lean   # every theorem: propext and Quot.sound only
 |---|---|
 | `ProvenanceLedger/Log.lean` | The transparency log's model (`spec/quint/log.qnt`): its seven invariants, proved for every reachable state with no bound. A checkpoint's root is idealised as its history, so a consistency proof is `prefixOf`. |
 | `ProvenanceLedger/Merkle.lean` | The Merkle bridge: the real proofs give that `prefixOf`. |
-| `ProvenanceLedger/Witness/*.lean` | For every theorem with hypotheses, a satisfying instance (`wit`) and a counterexample for each dropped hypothesis (`drop_`, built with `weaken%`). |
+| `ProvenanceLedger/Witness/Log.lean`, `ProvenanceLedger/Witness/Merkle.lean` | For every theorem with hypotheses, a satisfying instance (`wit`) and a counterexample for each dropped hypothesis (`drop_`, built with `weaken%`). |
+| `MerkleVectors.lean` | `lake exe merkle-vectors`: the conformance vectors the Rust tests check `tlog_core` against. |
 
-## The Merkle bridge
+## The Merkle bridge (SPEC §20 O27)
 
-`Merkle.lean` ports the verifiers that `crates/rpl-tlog` calls in Cloudflare Azul's `tlog_core`
-(the revision the workspace `Cargo.toml` pins), keeping their loops and bit tests:
+`ProvenanceLedger/Merkle.lean` ports the verifiers that `crates/rpl-tlog` calls in Cloudflare
+Azul's `tlog_core` (the revision the workspace `Cargo.toml` pins), keeping their loops and bit
+tests:
 
 - `verify_consistency_proof`, which runs `verify_subtree_consistency_proof` over the subtree
-  `[0, m)` (RFC 9162 §2.1.4.2, as generalised in draft-ietf-plants-merkle-tree-certs §4.3.2);
+  `[0, m)` (RFC 9162 §2.1.4.2, as generalised in draft-davidben-tls-merkle-tree-certs-06
+  §4.3.2);
 - `verify_inclusion_proof`, which runs `evaluate_subtree_inclusion_proof` over `[0, n)`
-  (RFC 9162 §2.1.3.2);
+  (RFC 9162 §2.1.3.2, as generalised in draft-ietf-plants-merkle-tree-certs-03 §4.3.2);
 
-with RFC 6962 §2.1's tree hash `MTH`, audit path `PATH` and consistency proof `PROOF`, and Azul's
-`consistency_proof` convention for `m = 0`. The module doc lists where the Lean differs from the
-Rust, and why.
+with RFC 6962 §2.1's tree hash `MTH`, audit path `PATH` and consistency proof `PROOF`, Azul's
+`consistency_proof` convention for `m = 0`, and `crates/rpl-tlog`'s origin check and
+`size = 0 ⇒ root = EMPTY_HASH`. The module doc lists where the Lean differs from the Rust, and
+why.
 
-Over any hash model whose leaf and node hashes are injective (what SPEC §6's A-hash gives), it
-proves:
+Over any hash model whose leaf and node hashes are injective, it proves:
 
 - **consistency soundness**: an accepted proof for `(m, MTH Dm)` against `(n, MTH Dn)`, with
   `m = |Dm|` and `n = |Dn|`, gives `Dm = Dn.take m`;
-- **consistency completeness**: `PROOF(m, Dn)` is accepted for every `m ≤ n`;
+- **consistency completeness**: Azul's `consistency_proof` (the empty proof for `m = 0`,
+  `PROOF(m, Dn)` otherwise) is accepted for every `m ≤ n`, and RFC 6962's `PROOF(m, Dn)` for
+  every `0 < m ≤ n`;
 - **inclusion soundness and completeness**: an accepted proof of `(i, leaf d)` against
   `(n, MTH Dn)` gives `Dn[i] = d`, and `PATH(i, Dn)` is accepted;
 - **the bridge**: for checkpoints whose size is their history's length and whose root is its
-  `MTH`, some proof from `a` to `b` is accepted iff the log model's `prefixOf a b`.
+  `MTH`, some proof from `a` to `b` is accepted iff the log model's `prefixOf a b`; on signed
+  heads with origins, iff the same origin and `prefixOf`;
+- **arbitrary signed heads** (O27 (2)), whose roots need not be the tree hash of any history:
+  `Extends` (what `verify_extends` checks) is reflexive on well-formed heads, transitive, and
+  satisfies `prefix_chain`, and an index binds one entry, within a head and along `Extends`.
 
-The theorems need only injectivity: the verifier is given both tree sizes, which fix the trees'
-shapes. RFC 6962's domain separation (a leaf never hashes as a node) is what binds a root to its
-size; `Witness/Merkle.lean` shows a checkpoint whose size is not its history's length passing in
-an injective model without it.
+What the hash assumptions buy: (a) leaf and node injectivity suffice whenever the sizes are bound
+to histories (`Wf`), and on arbitrary heads; (b) RFC 6962's domain separation (a leaf never
+hashes as a node, `CollisionFree`) makes a root determine its history, size included
+(`mth_inj`), so the old checkpoint of the bridge need not be `Wf`, and it is what protects wire
+checkpoints from leaf/node aliasing (`ProvenanceLedger/Witness/Merkle.lean` shows, without it, a
+one-entry head opening a synthetic entry); (c) `Wf` on the new checkpoint stays, because the
+model's `Cp` pairs a size with an arbitrary history.
 
-`Witness/Merkle.lean` also runs the ported verifiers (`#guard`) on the free hash model over every
-pair of histories in `{0, 1}^n` for `n ≤ 8`, every `m ≤ n` and every `i < n`.
+## Conformance of the Rust to the model
+
+`ProvenanceLedger/Witness/Merkle.lean` runs the Lean verifiers (`#guard`) against the Lean proof
+builders over every pair of histories in `{0, 1}^n` for `n ≤ 8`. The Rust is checked against the
+Lean model by `crates/rpl-tlog/tests/merkle_vectors.rs`: `lake exe merkle-vectors` writes
+`crates/rpl-tlog/tests/vectors/merkle.txt` from the Lean port (honest proofs over every pair of
+histories in `{0, 1}^n`, `n ≤ 4`; the proof builders over `{0, 1}^n`, `n ≤ 6`; truncated,
+extended, reordered and corrupted proofs, wrong tree sizes, out-of-range indexes), and the test
+checks that `tlog_core`'s verifiers, `rpl-tlog`'s `verify_extends` and `tlog_core`'s proof
+builders, on SHA-256, agree with every vector. CI checks the vectors are up to date with the
+model:
+
+```sh
+cd lean
+lake exe merkle-vectors --check ../crates/rpl-tlog/tests/vectors/merkle.txt
+```
+
+The SHA-256 encoding itself (`record_hash`, `node_hash`, `EMPTY_HASH`) is outside the model;
+`tlog_core`'s own tests check it, among them its Merkle Tree Certificates subtree test vectors.
