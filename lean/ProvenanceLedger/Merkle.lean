@@ -1,7 +1,7 @@
 import ProvenanceLedger.Log
 
 /-!
-# The Merkle bridge: RFC 6962 / RFC 9162 proofs give the log model's prefix relation
+# The Merkle bridge: RFC 6962 / RFC 9162 proofs give the log model's prefix relation (O27)
 
 A model of the Merkle proofs the Rust verifier (`crates/rpl-tlog`) checks with Cloudflare Azul's
 `tlog_core` (the revision `Cargo.toml` pins), proved sound and complete under a collision-free
@@ -17,12 +17,18 @@ checkpoint's root is idealised as its history. SPEC §6's A-hash is the assumpti
   `m = 0`, `PROOF(m, D[n])` otherwise.
 - `verifyInclusion`: Azul's `verify_inclusion_proof`, which evaluates
   `evaluate_subtree_inclusion_proof` (RFC 9162 §2.1.3.2, as generalised in
-  draft-ietf-plants-merkle-tree-certs §4.3.2) over the subtree `[0, tree_size)` and compares the
-  result with the root (`evaluateSubtreeInclusion`, `inclusionLoop`, `shiftUntilLsbF`).
+  draft-ietf-plants-merkle-tree-certs-03 §4.3.2) over the subtree `[0, tree_size)` and compares
+  the result with the root (`evaluateSubtreeInclusion`, `inclusionLoop`, `shiftUntilLsbF`).
 - `verifyConsistency`: Azul's `verify_consistency_proof`, its `m = 0` case and then
   `verify_subtree_consistency_proof` over the subtree `[0, m)` (RFC 9162 §2.1.4.2's bit
-  manipulation, as generalised in the same draft) (`verifySubtreeConsistency`, `shiftUntilEq`,
-  `shiftWhileLsb`, `consistencyFrom`, `consistencyLoop`, `shiftUntilLsbS`).
+  manipulation, as generalised in draft-davidben-tls-merkle-tree-certs-06 §4.3.2)
+  (`verifySubtreeConsistency`, `shiftUntilEq`, `shiftWhileLsb`, `consistencyFrom`,
+  `consistencyLoop`, `shiftUntilLsbS`).
+- `Head`, `Extends`, `Includes`: what `crates/rpl-tlog` checks around `tlog_core`. A signed tree
+  head is `(origin, size, root)`, well-formed when `size = 0 ⇒ root = EMPTY_HASH`;
+  `verify_extends` compares origins (and sizes) before `verify_consistency_proof`, and
+  `receipt_status` compares origins (and checks `leaf_index < size`, which an accepted inclusion
+  proof implies) before `verify_inclusion_proof`.
 
 The Lean follows the Rust line by line, with the Rust's step comments. Where it differs:
 
@@ -45,24 +51,48 @@ The Lean follows the Rust line by line, with the Rust's step comments. Where it 
 `leaf a ≠ node x y`, and `empty` unlike every `leaf` and `node`. The free algebra `Term` is an
 instance (`Term.collisionFree`), so the hypotheses are satisfiable.
 
-**Only `LeafInj` and `NodeInj` are used.** Both verifiers are given the tree sizes, and the
-statements bind each size to its history (`m = |Dm|`, `n = |Dn|`); the sizes fix the trees'
-shapes, so injectivity alone peels a root back to its leaves. Domain separation is what makes a
-root determine its size; here the sizes are given. `Witness/Merkle.lean` shows where that matters:
-in an injective model without domain separation (`noSep`, where a leaf hashes as a node), a
-checkpoint whose size is not its history's length passes (`accepts_iff_prefixOf_cp.drop_ha`). In
-the bridge, `Wf` (size = history length) is what stands in for domain separation.
+What each part of `CollisionFree` buys:
+
+- **`LeafInj` and `NodeInj` suffice when the sizes are bound.** Both verifiers are given the tree
+  sizes; when a statement binds each size to a history (`m = |Dm|`, `n = |Dn|`, or `Wf`), the
+  sizes fix the trees' shapes, and injectivity alone peels a root back to its leaves. Every theorem
+  below except `mth_inj` and `accepts_iff_prefixOf_of_collisionFree` assumes at most these, and
+  the wire-head theorems need only `NodeInj` (with `LeafInj` for entry binding).
+- **Domain separation makes the root determine the history, size included.** Under
+  `CollisionFree`, `mth` is injective across all lengths (`mth_inj`), so the old checkpoint of the
+  bridge need not be `Wf` (`accepts_iff_prefixOf_of_collisionFree`). Without it, roots alias
+  across sizes: in an injective model where a leaf hashes as a node (`noSep` in
+  `Witness/Merkle.lean`), `[99]` and `[0, 1]` share a root, a checkpoint whose size is not its
+  history's length passes (`accepts_iff_prefixOf_cp.drop_ha`), and the head of `[0, 1]` signed
+  with size `1` opens index `0` as the synthetic entry `99` (`noSep_alias`). On the wire, where
+  a sequencer signs any `(size, root)`, this is the protection against leaf/node aliasing.
+- **`Wf` on the new checkpoint stays.** The model's `Cp` pairs a size with an arbitrary history,
+  and a new checkpoint whose size is not its history's length is no tree head of that history
+  (`accepts_iff_prefixOf_of_collisionFree.drop_hb`).
 
 ## Theorems
 
-| Brief item | Lean | Hypotheses |
+SPEC §20's O27 is (1) the equivalences on tree heads of entry lists and (2) the `prefixOf` axioms
+and unique entry binding over arbitrary well-formed tree heads.
+
+| O27 | Lean | Hypotheses |
 |---|---|---|
 | (1) consistency soundness | `consistency_sound`: an accepted proof for `(|Dm|, MTH Dm)` against `(|Dn|, MTH Dn)` gives `Dm = Dn.take |Dm|` (so `|Dm| ≤ |Dn|`; `m = 0` and `m = n`, Azul's special cases, are covered) | `LeafInj`, `NodeInj` |
-| (2) consistency completeness | `consistency_complete` (Azul's convention, every `m ≤ n`), `rfcProof_complete` (RFC 6962's `PROOF`, `0 < m ≤ n`) | none |
-| (3) inclusion soundness, completeness | `inclusion_sound` (an accepted proof of `(i, leaf d)` against `(|Dn|, MTH Dn)` gives `Dn[i]? = some d`, so `i < |Dn|`), `inclusion_complete` (`PATH(i, Dn)` is accepted) | `LeafInj`, `NodeInj`; none |
-| (4) the bridge | `accepts_iff_prefixOf` (histories: a proof from `cpOf a` to `cpOf b` is accepted iff `prefixOf (cpOf a) (cpOf b)`), `accepts_iff_prefixOf_cp` (well-formed `Cp`s), `accepts_iff_consistent` (the model's `consistent`), `accepts_iff_prefixOf_of_collisionFree` (the bundled model) | `LeafInj`, `NodeInj`, `Wf` |
+| (1) consistency completeness | `consistency_complete` (Azul's convention, every `m ≤ n`), `rfcProof_complete` (RFC 6962's `PROOF`, `0 < m ≤ n`) | none |
+| (1) inclusion soundness, completeness | `inclusion_sound` (an accepted proof of `(i, leaf d)` against `(|Dn|, MTH Dn)` gives `Dn[i]? = some d`, so `i < |Dn|`), `inclusion_complete` (`PATH(i, Dn)` is accepted) | `LeafInj`, `NodeInj`; none |
+| (1) the bridge | `accepts_iff_prefixOf` (histories: a proof from `cpOf a` to `cpOf b` is accepted iff `prefixOf (cpOf a) (cpOf b)`), `accepts_iff_prefixOf_cp` (well-formed `Cp`s), `accepts_iff_consistent` (the model's `consistent`); on wire heads with origins, `extends_headOf_iff`, `includes_headOf_iff`, `extends_headOf_iff_prefixOf` | `LeafInj`, `NodeInj`, `Wf` |
+| (1) the bridge, domain-separated | `accepts_iff_prefixOf_of_collisionFree` (only the new checkpoint `Wf`), from `mth_inj` | `CollisionFree`, `Wf` |
+| (2) reflexivity | `extends_refl`: a well-formed head extends itself | head `WellFormed` |
+| (2) transitivity | `extends_trans` | `NodeInj` |
+| (2) `prefix_chain` | `extends_prefix_chain`: two heads extending a third extend one another, one way or the other | `NodeInj` |
+| (2) unique entry binding | `includes_unique` (within a head), `includes_of_extends` (an entry of `a` is an entry of every head extending `a`, at the same index), `extends_includes_unique` (so the index binds one entry in both) | `LeafInj`, `NodeInj` (`includes_of_extends`: `NodeInj`) |
 
-`consistency_iff` and `inclusion_iff` state (1)–(3) as equivalences over any leaf type.
+`consistency_iff` and `inclusion_iff` state (1) as equivalences over any leaf type. The (2)
+theorems hold for **arbitrary** heads: a root need not be the tree hash of any history (a
+sequencer may sign any `(size, root)`, and a well-formed size-`0` head extends to every
+well-formed head of its log), so
+they are what a client may assume about heads it has only seen proofs for. Transitivity and
+`prefix_chain` need no well-formedness; reflexivity needs it for the empty tree.
 
 ## How the proofs go
 
@@ -75,6 +105,15 @@ definitions' side, `path_step`, `subproof_pair` and `subproof_odd` express `PATH
 level by level: a consistency proof is, after the shifts over the trailing ones of `m − 1`, the
 old tree's last full node (omitted when it is the whole old tree) followed by that node's
 audit path in the new tree.
+
+For arbitrary roots there are no lists of leaves. `NodeAt`, `PathAt` and `ExtAt` are the
+verifiers' relations top-down, on hashes: they split a root at the largest power of two below the
+size and never decompose a hash they do not need, so an opaque perfect subtree is fine.
+`nodeAt_up` and `pathAt_up` relate a level to the level above (the hash-level `pair`), which gives
+`inclusionLoop_iff` and `consistencyLoop_iff`, and then `verifyConsistency_iff` (`ExtAt`, RFC
+6962's `SUBPROOF` recursion on hashes) and `verifyInclusion_iff_nodeAt`. `ExtAt` is transitive
+and chains (`extAt_trans`, `extAt_chain`), and carries nodes along (`nodeAt_of_extAt`), by
+induction on the top-down split.
 
 Core Lean and `Std` only, no Mathlib. Every theorem depends on `propext` and `Quot.sound` only
 (`AxiomCheck.lean`); `natLawfulBEq` keeps `Nat`'s `==` lemmas off `Classical.choice`.
@@ -1446,14 +1485,1009 @@ theorem accepts_iff_consistent (hl : H.LeafInj) (hn : H.NodeInj) {a b : Cp} (ha 
       consistent a b := by
   rw [accepts_iff_prefixOf_cp hl hn ha hb, accepts_iff_prefixOf_cp hl hn hb ha]; rfl
 
-/-- The bundled hash model of SPEC §6 A-hash gives the bridge (it needs only two of its five
-clauses). -/
-theorem accepts_iff_prefixOf_of_collisionFree (hH : H.CollisionFree) {a b : Cp} (ha : Wf a)
-    (hb : Wf b) :
-    (∃ proof, verifyConsistency H proof b.size (mth H b.root) a.size (mth H a.root) = true) ↔
-      prefixOf a b :=
-  accepts_iff_prefixOf_cp hH.leafInj hH.nodeInj ha hb
-
 end Bridge
+
+/-! ## Arbitrary roots: the verifiers' relations, top-down
+
+A wire checkpoint's root need not be the tree hash of any history: a sequencer may sign any
+`(size, root)`. For arbitrary roots, the verifiers are characterised top-down, on hashes, by
+three relations over the RFC 6962 shape of a tree with last index `t` (size `t + 1`) at some
+level:
+
+- `NodeAt t f r R`: in a tree with root `R`, the node at index `f` is `r`;
+- `PathAt t s fr sr ra rb`: the tree with root `rb` has node `sr` at index `s`, and the tree with
+  last index `s` and root `ra`, whose last node is `fr`, shares everything left of index `s` with
+  it (the consistency loop's state);
+- `ExtAt t s ra rb`: the tree with last index `s` and root `ra` is a prefix of the tree with root
+  `rb` (RFC 6962's `SUBPROOF` recursion, over hashes).
+
+Each splits the root at the largest power of two below the size and never decomposes a hash it
+does not need to, so a perfect subtree whose hash is opaque (not known to be a `node`) is
+fine. `nodeAt_up` and `pathAt_up` relate a level to the level above, as `pair` does for lists;
+`inclusionLoop_iff` and `consistencyLoop_iff` then characterise the loops, and
+`verifyConsistency_iff` and `verifyInclusion_iff_nodeAt` the verifiers. -/
+
+section Arbitrary
+
+variable {α β : Type} (H : HashModel α β)
+
+/-- In the tree with last index `t` and root `R`, the node at index `f` is `r`. -/
+def NodeAt : Nat → Nat → β → β → Prop
+  | 0, f, r, R => f = 0 ∧ r = R
+  | t + 1, f, r, R =>
+    ∃ x y, R = H.node x y ∧
+      (f < maxPow2 (t + 2) ∧ NodeAt (maxPow2 (t + 2) - 1) f r x ∨
+        maxPow2 (t + 2) ≤ f ∧ NodeAt (t + 1 - maxPow2 (t + 2)) (f - maxPow2 (t + 2)) r y)
+termination_by t => t
+decreasing_by
+  · have := maxPow2_lt (n := t + 2) (by omega); omega
+  · have := maxPow2_pos (t + 2); omega
+
+theorem nodeAt_zero {f : Nat} {r R : β} : NodeAt H 0 f r R ↔ f = 0 ∧ r = R := by
+  rw [NodeAt]
+
+theorem nodeAt_pos {t f : Nat} {r R : β} (ht : 0 < t) :
+    NodeAt H t f r R ↔ ∃ x y, R = H.node x y ∧
+      (f < maxPow2 (t + 1) ∧ NodeAt H (maxPow2 (t + 1) - 1) f r x ∨
+        maxPow2 (t + 1) ≤ f ∧ NodeAt H (t - maxPow2 (t + 1)) (f - maxPow2 (t + 1)) r y) := by
+  obtain ⟨t, rfl⟩ : ∃ t', t = t' + 1 := ⟨t - 1, by omega⟩
+  rw [NodeAt]
+
+/-- One level up from node `f` of a level with last index `t`: its parent is `node c r` (an odd
+`f`, the sibling `c` on the left), `node r c` (an even `f` short of `t`), or `r` itself (an even
+`f = t`, unpaired). -/
+def UpStep (f t : Nat) (r r' : β) : Prop :=
+  f % 2 = 1 ∧ (∃ c, r' = H.node c r) ∨ f % 2 = 0 ∧ f < t ∧ (∃ c, r' = H.node r c) ∨
+    f % 2 = 0 ∧ f = t ∧ r' = r
+
+theorem upStep_congr {f t f' t' : Nat} (h1 : f % 2 = f' % 2)
+    (h2 : f % 2 = 0 → (f < t ↔ f' < t')) (h3 : f % 2 = 0 → (f = t ↔ f' = t')) :
+    UpStep H f t = UpStep H f' t' := by
+  funext r r'
+  apply propext
+  simp only [UpStep]
+  constructor
+  · rintro (⟨a, b⟩ | ⟨a, b, c⟩ | ⟨a, b, c⟩)
+    · exact .inl ⟨by omega, b⟩
+    · exact .inr (.inl ⟨by omega, (h2 a).1 b, c⟩)
+    · exact .inr (.inr ⟨by omega, (h3 a).1 b, c⟩)
+  · rintro (⟨a, b⟩ | ⟨a, b, c⟩ | ⟨a, b, c⟩)
+    · exact .inl ⟨by omega, b⟩
+    · exact .inr (.inl ⟨by omega, (h2 (by omega)).2 b, c⟩)
+    · exact .inr (.inr ⟨by omega, (h3 (by omega)).2 b, c⟩)
+
+/-- A node and its parent: `NodeAt` one level up. -/
+theorem nodeAt_up : ∀ {t f : Nat} {r R : β}, f ≤ t →
+    (NodeAt H t f r R ↔ ∃ r', UpStep H f t r r' ∧ NodeAt H (t / 2) (f / 2) r' R) := by
+  intro t
+  induction t using Nat.strongRecOn with
+  | _ t ih =>
+    intro f r R hf
+    by_cases h0 : t = 0
+    · subst h0
+      obtain rfl : f = 0 := by omega
+      rw [nodeAt_zero, show (0 : Nat) / 2 = 0 from rfl]
+      constructor
+      · rintro ⟨-, rfl⟩; exact ⟨r, .inr (.inr ⟨rfl, rfl, rfl⟩), (nodeAt_zero H).2 ⟨rfl, rfl⟩⟩
+      · rintro ⟨r', ⟨h, -⟩ | ⟨-, h, -⟩ | ⟨-, -, rfl⟩, hr⟩
+        · exact (by omega : False).elim
+        · exact (by omega : False).elim
+        · exact ⟨rfl, ((nodeAt_zero H).1 hr).2⟩
+    have ht : 0 < t := by omega
+    by_cases h1 : t = 1
+    · subst h1
+      have hk : maxPow2 2 = 1 := rfl
+      rw [nodeAt_pos H ht, hk]
+      simp only [show (1 : Nat) - 1 = 0 from rfl, show (1 : Nat) / 2 = 0 from rfl, nodeAt_zero]
+      constructor
+      · rintro ⟨x, y, rfl, ⟨hf1, h0, rfl⟩ | ⟨hf1, h0, rfl⟩⟩
+        · exact ⟨_, .inr (.inl ⟨by omega, by omega, y, rfl⟩), by omega, rfl⟩
+        · exact ⟨_, .inl ⟨by omega, x, rfl⟩, by omega, rfl⟩
+      · rintro ⟨r', ⟨hp, c, rfl⟩ | ⟨hp, hlt, c, rfl⟩ | ⟨hp, he, rfl⟩, h0, rfl⟩
+        · exact ⟨c, r, rfl, .inr ⟨by omega, by omega, rfl⟩⟩
+        · exact ⟨r, c, rfl, .inl ⟨by omega, by omega, rfl⟩⟩
+        · exact (by omega : False).elim
+    have h3 : 3 ≤ t + 1 := by omega
+    obtain ⟨hev, hhalf⟩ := maxPow2_half h3
+    have hk := maxPow2_lt (n := t + 1) (by omega)
+    have h2k := le_two_mul_maxPow2 (t + 1)
+    have hk0 := maxPow2_pos (t + 1)
+    rw [nodeAt_pos H ht]
+    have hup : ∀ r', NodeAt H (t / 2) (f / 2) r' R ↔ ∃ x y, R = H.node x y ∧
+        (f / 2 < maxPow2 (t + 1) / 2 ∧ NodeAt H (maxPow2 (t + 1) / 2 - 1) (f / 2) r' x ∨
+          maxPow2 (t + 1) / 2 ≤ f / 2 ∧
+            NodeAt H (t / 2 - maxPow2 (t + 1) / 2) (f / 2 - maxPow2 (t + 1) / 2) r' y) := by
+      intro r'
+      rw [nodeAt_pos H (by omega), show t / 2 + 1 = (t + 1 + 1) / 2 by omega, hhalf]
+    simp only [hup]
+    generalize maxPow2 (t + 1) = k at *
+    by_cases hfk : f < k
+    · have hk1 : 0 < k - 1 := by omega
+      have e := fun (x : β) => ih (k - 1) (by omega) (f := f) (r := r) (R := x) (by omega)
+      rw [show (k - 1) / 2 = k / 2 - 1 by omega,
+        upStep_congr H (f' := f) (t' := t) rfl
+          (fun _ => ⟨fun _ => by omega, fun _ => by omega⟩)
+          (fun _ => ⟨fun _ => by omega, fun _ => by omega⟩)] at e
+      constructor
+      · rintro ⟨x, y, rfl, ⟨-, hx⟩ | ⟨h, -⟩⟩
+        · obtain ⟨r', hu, hr'⟩ := (e x).1 hx
+          exact ⟨r', hu, x, y, rfl, .inl ⟨by omega, hr'⟩⟩
+        · exact (by omega : False).elim
+      · rintro ⟨r', hu, x, y, rfl, ⟨-, hx⟩ | ⟨h, -⟩⟩
+        · exact ⟨x, y, rfl, .inl ⟨hfk, (e x).2 ⟨r', hu, hx⟩⟩⟩
+        · exact (by omega : False).elim
+    · by_cases htk : t - k = 0
+      · obtain rfl : f = t := by omega
+        have hu : ∀ r', UpStep H f f r r' ↔ r' = r := by
+          intro r'; simp only [UpStep]; constructor
+          · rintro (⟨h, -⟩ | ⟨-, h, -⟩ | ⟨-, -, h⟩)
+            · exact (by omega : False).elim
+            · exact (by omega : False).elim
+            · exact h
+          · intro h; exact .inr (.inr ⟨by omega, by simp, h⟩)
+        simp only [hu, exists_eq_left, htk, show f / 2 - k / 2 = 0 by omega]
+        constructor
+        · rintro ⟨x, y, rfl, ⟨h, -⟩ | ⟨-, hy⟩⟩
+          · exact (by omega : False).elim
+          · exact ⟨x, y, rfl, .inr ⟨by omega, hy⟩⟩
+        · rintro ⟨x, y, rfl, ⟨h, -⟩ | ⟨-, hy⟩⟩
+          · exact (by omega : False).elim
+          · exact ⟨x, y, rfl, .inr ⟨by omega, hy⟩⟩
+      · have e := fun (y : β) => ih (t - k) (by omega) (f := f - k) (r := r) (R := y)
+          (by omega)
+        rw [show (t - k) / 2 = t / 2 - k / 2 by omega, show (f - k) / 2 = f / 2 - k / 2 by omega,
+          upStep_congr H (f' := f) (t' := t) (by omega)
+            (fun _ => ⟨fun _ => by omega, fun _ => by omega⟩)
+            (fun _ => ⟨fun _ => by omega, fun _ => by omega⟩)] at e
+        constructor
+        · rintro ⟨x, y, rfl, ⟨h, -⟩ | ⟨-, hy⟩⟩
+          · exact (by omega : False).elim
+          · obtain ⟨r', hu, hr'⟩ := (e y).1 hy
+            exact ⟨r', hu, x, y, rfl, .inr ⟨by omega, hr'⟩⟩
+        · rintro ⟨r', hu, x, y, rfl, ⟨h, -⟩ | ⟨-, hy⟩⟩
+          · exact (by omega : False).elim
+          · exact ⟨x, y, rfl, .inr ⟨by omega, (e y).2 ⟨r', hu, hy⟩⟩⟩
+
+/-- The consistency loop's state at a level with last index `t`: the tree with root `rb` has
+node `sr` at index `s`, and the tree with last index `s`, root `ra` and last node `fr` shares
+with it everything left of index `s`. -/
+def PathAt : Nat → Nat → β → β → β → β → Prop
+  | 0, s, fr, sr, ra, rb => s = 0 ∧ fr = ra ∧ sr = rb
+  | t + 1, s, fr, sr, ra, rb =>
+    ∃ x y, rb = H.node x y ∧
+      (s < maxPow2 (t + 2) ∧ PathAt (maxPow2 (t + 2) - 1) s fr sr ra x ∨
+        maxPow2 (t + 2) ≤ s ∧ ∃ ra', ra = H.node x ra' ∧
+          PathAt (t + 1 - maxPow2 (t + 2)) (s - maxPow2 (t + 2)) fr sr ra' y)
+termination_by t => t
+decreasing_by
+  · have := maxPow2_lt (n := t + 2) (by omega); omega
+  · have := maxPow2_pos (t + 2); omega
+
+theorem pathAt_zero {s : Nat} {fr sr ra rb : β} :
+    PathAt H 0 s fr sr ra rb ↔ s = 0 ∧ fr = ra ∧ sr = rb := by
+  rw [PathAt]
+
+theorem pathAt_pos {t s : Nat} {fr sr ra rb : β} (ht : 0 < t) :
+    PathAt H t s fr sr ra rb ↔ ∃ x y, rb = H.node x y ∧
+      (s < maxPow2 (t + 1) ∧ PathAt H (maxPow2 (t + 1) - 1) s fr sr ra x ∨
+        maxPow2 (t + 1) ≤ s ∧ ∃ ra', ra = H.node x ra' ∧
+          PathAt H (t - maxPow2 (t + 1)) (s - maxPow2 (t + 1)) fr sr ra' y) := by
+  obtain ⟨t, rfl⟩ : ∃ t', t = t' + 1 := ⟨t - 1, by omega⟩
+  rw [PathAt]
+
+/-- One level up from the consistency loop's state: both last nodes take the left sibling (an
+odd `s`), the new one takes the right sibling (an even `s` short of `t`), or neither moves (an
+even `s = t`). -/
+def UpStep2 (s t : Nat) (fr sr fr' sr' : β) : Prop :=
+  s % 2 = 1 ∧ (∃ c, fr' = H.node c fr ∧ sr' = H.node c sr) ∨
+    s % 2 = 0 ∧ s < t ∧ fr' = fr ∧ (∃ c, sr' = H.node sr c) ∨
+    s % 2 = 0 ∧ s = t ∧ fr' = fr ∧ sr' = sr
+
+theorem upStep2_congr {s t s' t' : Nat} (h1 : s % 2 = s' % 2)
+    (h2 : s % 2 = 0 → (s < t ↔ s' < t')) (h3 : s % 2 = 0 → (s = t ↔ s' = t')) :
+    UpStep2 H s t = UpStep2 H s' t' := by
+  funext fr sr fr' sr'
+  apply propext
+  simp only [UpStep2]
+  constructor
+  · rintro (⟨a, b⟩ | ⟨a, b, c⟩ | ⟨a, b, c⟩)
+    · exact .inl ⟨by omega, b⟩
+    · exact .inr (.inl ⟨by omega, (h2 a).1 b, c⟩)
+    · exact .inr (.inr ⟨by omega, (h3 a).1 b, c⟩)
+  · rintro (⟨a, b⟩ | ⟨a, b, c⟩ | ⟨a, b, c⟩)
+    · exact .inl ⟨by omega, b⟩
+    · exact .inr (.inl ⟨by omega, (h2 (by omega)).2 b, c⟩)
+    · exact .inr (.inr ⟨by omega, (h3 (by omega)).2 b, c⟩)
+
+/-- The consistency loop's state and its parent: `PathAt` one level up. -/
+theorem pathAt_up : ∀ {t s : Nat} {fr sr ra rb : β}, s ≤ t →
+    (PathAt H t s fr sr ra rb ↔
+      ∃ fr' sr', UpStep2 H s t fr sr fr' sr' ∧ PathAt H (t / 2) (s / 2) fr' sr' ra rb) := by
+  intro t
+  induction t using Nat.strongRecOn with
+  | _ t ih =>
+    intro s fr sr ra rb hs
+    by_cases h0 : t = 0
+    · subst h0
+      obtain rfl : s = 0 := by omega
+      rw [pathAt_zero, show (0 : Nat) / 2 = 0 from rfl]
+      constructor
+      · rintro ⟨-, rfl, rfl⟩
+        exact ⟨fr, sr, .inr (.inr ⟨rfl, rfl, rfl, rfl⟩), (pathAt_zero H).2 ⟨rfl, rfl, rfl⟩⟩
+      · rintro ⟨fr', sr', ⟨h, -⟩ | ⟨-, h, -⟩ | ⟨-, -, rfl, rfl⟩, hr⟩
+        · exact (by omega : False).elim
+        · exact (by omega : False).elim
+        · exact ⟨rfl, ((pathAt_zero H).1 hr).2⟩
+    have ht : 0 < t := by omega
+    by_cases h1 : t = 1
+    · subst h1
+      have hk : maxPow2 2 = 1 := rfl
+      rw [pathAt_pos H ht, hk]
+      simp only [show (1 : Nat) - 1 = 0 from rfl, show (1 : Nat) / 2 = 0 from rfl, pathAt_zero]
+      constructor
+      · rintro ⟨x, y, rfl, ⟨hs1, h0, rfl, rfl⟩ | ⟨hs1, ra', rfl, h0, rfl, rfl⟩⟩
+        · exact ⟨_, _, .inr (.inl ⟨by omega, by omega, rfl, y, rfl⟩), by omega, rfl, rfl⟩
+        · exact ⟨_, _, .inl ⟨by omega, x, rfl, rfl⟩, by omega, rfl, rfl⟩
+      · rintro ⟨fr', sr', ⟨hp, c, rfl, rfl⟩ | ⟨hp, hlt, rfl, c, rfl⟩ | ⟨hp, he, -⟩, h0, rfl, rfl⟩
+        · exact ⟨c, sr, rfl, .inr ⟨by omega, fr, rfl, by omega, rfl, rfl⟩⟩
+        · exact ⟨sr, c, rfl, .inl ⟨by omega, by omega, rfl, rfl⟩⟩
+        · exact (by omega : False).elim
+    have h3 : 3 ≤ t + 1 := by omega
+    obtain ⟨hev, hhalf⟩ := maxPow2_half h3
+    have hk := maxPow2_lt (n := t + 1) (by omega)
+    have h2k := le_two_mul_maxPow2 (t + 1)
+    have hk0 := maxPow2_pos (t + 1)
+    rw [pathAt_pos H ht]
+    have hup : ∀ fr' sr', PathAt H (t / 2) (s / 2) fr' sr' ra rb ↔ ∃ x y, rb = H.node x y ∧
+        (s / 2 < maxPow2 (t + 1) / 2 ∧
+            PathAt H (maxPow2 (t + 1) / 2 - 1) (s / 2) fr' sr' ra x ∨
+          maxPow2 (t + 1) / 2 ≤ s / 2 ∧ ∃ ra', ra = H.node x ra' ∧
+            PathAt H (t / 2 - maxPow2 (t + 1) / 2) (s / 2 - maxPow2 (t + 1) / 2) fr' sr'
+              ra' y) := by
+      intro fr' sr'
+      rw [pathAt_pos H (by omega), show t / 2 + 1 = (t + 1 + 1) / 2 by omega, hhalf]
+    simp only [hup]
+    generalize maxPow2 (t + 1) = k at *
+    by_cases hsk : s < k
+    · have e := fun (x : β) => ih (k - 1) (by omega) (s := s) (fr := fr) (sr := sr) (ra := ra)
+        (rb := x) (by omega)
+      rw [show (k - 1) / 2 = k / 2 - 1 by omega,
+        upStep2_congr H (s' := s) (t' := t) rfl
+          (fun _ => ⟨fun _ => by omega, fun _ => by omega⟩)
+          (fun _ => ⟨fun _ => by omega, fun _ => by omega⟩)] at e
+      constructor
+      · rintro ⟨x, y, rfl, ⟨-, hx⟩ | ⟨h, -⟩⟩
+        · obtain ⟨fr', sr', hu, hr'⟩ := (e x).1 hx
+          exact ⟨fr', sr', hu, x, y, rfl, .inl ⟨by omega, hr'⟩⟩
+        · exact (by omega : False).elim
+      · rintro ⟨fr', sr', hu, x, y, rfl, ⟨-, hx⟩ | ⟨h, -⟩⟩
+        · exact ⟨x, y, rfl, .inl ⟨hsk, (e x).2 ⟨fr', sr', hu, hx⟩⟩⟩
+        · exact (by omega : False).elim
+    · by_cases htk : t - k = 0
+      · obtain rfl : s = t := by omega
+        have hu : ∀ fr' sr', UpStep2 H s s fr sr fr' sr' ↔ fr' = fr ∧ sr' = sr := by
+          intro fr' sr'; simp only [UpStep2]; constructor
+          · rintro (⟨h, -⟩ | ⟨-, h, -⟩ | ⟨-, -, h⟩)
+            · exact (by omega : False).elim
+            · exact (by omega : False).elim
+            · exact h
+          · intro h; exact .inr (.inr ⟨by omega, by simp, h⟩)
+        simp only [hu, htk, show s / 2 - k / 2 = 0 by omega]
+        constructor
+        · rintro ⟨x, y, rfl, ⟨h, -⟩ | ⟨-, ra', rfl, hy⟩⟩
+          · exact (by omega : False).elim
+          · exact ⟨fr, sr, ⟨rfl, rfl⟩, x, y, rfl, .inr ⟨by omega, ra', rfl, hy⟩⟩
+        · rintro ⟨fr', sr', ⟨rfl, rfl⟩, x, y, rfl, ⟨h, -⟩ | ⟨-, ra', rfl, hy⟩⟩
+          · exact (by omega : False).elim
+          · exact ⟨x, y, rfl, .inr ⟨by omega, ra', rfl, hy⟩⟩
+      · have e := fun (ra' y : β) => ih (t - k) (by omega) (s := s - k) (fr := fr) (sr := sr)
+          (ra := ra') (rb := y) (by omega)
+        rw [show (t - k) / 2 = t / 2 - k / 2 by omega, show (s - k) / 2 = s / 2 - k / 2 by omega,
+          upStep2_congr H (s' := s) (t' := t) (by omega)
+            (fun _ => ⟨fun _ => by omega, fun _ => by omega⟩)
+            (fun _ => ⟨fun _ => by omega, fun _ => by omega⟩)] at e
+        constructor
+        · rintro ⟨x, y, rfl, ⟨h, -⟩ | ⟨-, ra', rfl, hy⟩⟩
+          · exact (by omega : False).elim
+          · obtain ⟨fr', sr', hu, hr'⟩ := (e ra' y).1 hy
+            exact ⟨fr', sr', hu, x, y, rfl, .inr ⟨by omega, ra', rfl, hr'⟩⟩
+        · rintro ⟨fr', sr', hu, x, y, rfl, ⟨h, -⟩ | ⟨-, ra', rfl, hy⟩⟩
+          · exact (by omega : False).elim
+          · exact ⟨x, y, rfl, .inr ⟨by omega, ra', rfl, (e ra' y).2 ⟨fr', sr', hu, hy⟩⟩⟩
+
+/-- **The inclusion loop, for arbitrary hashes**: some proof takes node `f` (hash `r`) of a
+level with last index `t` to the root `R` iff `NodeAt t f r R`. -/
+theorem inclusionLoop_iff : ∀ {t f : Nat} {r R : β}, f ≤ t →
+    ((∃ p, inclusionLoop H p f t r = some R) ↔ NodeAt H t f r R) := by
+  intro t
+  induction t using Nat.strongRecOn with
+  | _ t ih =>
+    intro f r R hf
+    by_cases ht : t = 0
+    · subst ht
+      obtain rfl : f = 0 := by omega
+      rw [nodeAt_zero]
+      constructor
+      · rintro ⟨_ | ⟨c, p⟩, h⟩
+        · simp only [inclusionLoop_nil, ite_true, Option.some.injEq] at h; exact ⟨rfl, h⟩
+        · simp [inclusionLoop_zero] at h
+      · rintro ⟨-, rfl⟩; exact ⟨[], rfl⟩
+    rw [nodeAt_up H hf]
+    have hih := fun r' => ih (t / 2) (by omega) (f := f / 2) (r := r') (R := R) (by omega)
+    simp only [← hih]
+    constructor
+    · rintro ⟨_ | ⟨c, p⟩, h⟩
+      · simp [inclusionLoop_nil, ht] at h
+      · rcases Nat.mod_two_eq_zero_or_one f with hp | hp
+        · by_cases hft : f = t
+          · rw [inclusionLoop_even H hp hft] at h
+            exact ⟨r, .inr (.inr ⟨hp, hft, rfl⟩), _, h⟩
+          · rw [inclusionLoop_right H ht hp hft] at h
+            exact ⟨_, .inr (.inl ⟨hp, by omega, c, rfl⟩), p, h⟩
+        · rw [inclusionLoop_odd H ht hp] at h
+          exact ⟨_, .inl ⟨hp, c, rfl⟩, p, h⟩
+    · rintro ⟨r', ⟨hp, c, rfl⟩ | ⟨hp, hlt, c, rfl⟩ | ⟨hp, hft, rfl⟩, p, h⟩
+      · exact ⟨c :: p, by rw [inclusionLoop_odd H ht hp]; exact h⟩
+      · exact ⟨c :: p, by rw [inclusionLoop_right H ht hp (by omega)]; exact h⟩
+      · exact ⟨p, by rw [inclusionLoop_even H hp hft]; exact h⟩
+
+/-- **The consistency loop, for arbitrary hashes**: some proof takes the state
+`(s, t, f_r, s_r)` to `(ra, rb)` iff `PathAt t s fr sr ra rb`. -/
+theorem consistencyLoop_iff : ∀ {t s : Nat} {fr sr ra rb : β}, s ≤ t →
+    ((∃ p, consistencyLoop H p 0 s t fr sr = some (ra, rb)) ↔ PathAt H t s fr sr ra rb) := by
+  intro t
+  induction t using Nat.strongRecOn with
+  | _ t ih =>
+    intro s fr sr ra rb hs
+    by_cases ht : t = 0
+    · subst ht
+      obtain rfl : s = 0 := by omega
+      rw [pathAt_zero]
+      constructor
+      · rintro ⟨_ | ⟨c, p⟩, h⟩
+        · simp only [consistencyLoop_nil, ite_true, Option.some.injEq, Prod.mk.injEq] at h
+          exact ⟨rfl, h⟩
+        · simp [consistencyLoop_zero] at h
+      · rintro ⟨-, rfl, rfl⟩; exact ⟨[], rfl⟩
+    rw [pathAt_up H hs]
+    have hih := fun fr' sr' => ih (t / 2) (by omega) (s := s / 2) (fr := fr') (sr := sr')
+      (ra := ra) (rb := rb) (by omega)
+    simp only [← hih]
+    constructor
+    · rintro ⟨_ | ⟨c, p⟩, h⟩
+      · simp [consistencyLoop_nil, ht] at h
+      · rcases Nat.mod_two_eq_zero_or_one s with hp | hp
+        · by_cases hst : s = t
+          · rw [consistencyLoop_even H hp hst] at h
+            exact ⟨fr, sr, .inr (.inr ⟨hp, hst, rfl, rfl⟩), _, h⟩
+          · rw [consistencyLoop_right H ht hp hst] at h
+            exact ⟨_, _, .inr (.inl ⟨hp, by omega, rfl, c, rfl⟩), p, h⟩
+        · rw [consistencyLoop_odd H ht hp] at h
+          exact ⟨_, _, .inl ⟨hp, c, rfl, rfl⟩, p, h⟩
+    · rintro ⟨fr', sr', ⟨hp, c, rfl, rfl⟩ | ⟨hp, hlt, rfl, c, rfl⟩ | ⟨hp, hst, rfl, rfl⟩, p, h⟩
+      · exact ⟨c :: p, by rw [consistencyLoop_odd H ht hp]; exact h⟩
+      · exact ⟨c :: p, by rw [consistencyLoop_right H ht hp (by omega)]; exact h⟩
+      · exact ⟨p, by rw [consistencyLoop_even H hp hst]; exact h⟩
+
+/-- The tree with last index `s` and root `ra` is a prefix of the tree with last index `t` and
+root `rb`: RFC 6962's `SUBPROOF` recursion, over hashes. -/
+def ExtAt : Nat → Nat → β → β → Prop
+  | 0, s, ra, rb => s = 0 ∧ ra = rb
+  | t + 1, s, ra, rb => s = t + 1 ∧ ra = rb ∨ s < t + 1 ∧
+    ∃ x y, rb = H.node x y ∧
+      (s < maxPow2 (t + 2) ∧ ExtAt (maxPow2 (t + 2) - 1) s ra x ∨
+        maxPow2 (t + 2) ≤ s ∧ ∃ ra', ra = H.node x ra' ∧
+          ExtAt (t + 1 - maxPow2 (t + 2)) (s - maxPow2 (t + 2)) ra' y)
+termination_by t => t
+decreasing_by
+  · have := maxPow2_lt (n := t + 2) (by omega); omega
+  · have := maxPow2_pos (t + 2); omega
+
+theorem extAt_self {t : Nat} {ra rb : β} : ExtAt H t t ra rb ↔ ra = rb := by
+  cases t with
+  | zero => rw [ExtAt]; simp
+  | succ t =>
+    rw [ExtAt]
+    constructor
+    · rintro (⟨-, h⟩ | ⟨h, -⟩)
+      · exact h
+      · exact (by omega : False).elim
+    · intro h; exact .inl ⟨rfl, h⟩
+
+theorem extAt_lt {t s : Nat} {ra rb : β} (hst : s < t) :
+    ExtAt H t s ra rb ↔ ∃ x y, rb = H.node x y ∧
+      (s < maxPow2 (t + 1) ∧ ExtAt H (maxPow2 (t + 1) - 1) s ra x ∨
+        maxPow2 (t + 1) ≤ s ∧ ∃ ra', ra = H.node x ra' ∧
+          ExtAt H (t - maxPow2 (t + 1)) (s - maxPow2 (t + 1)) ra' y) := by
+  obtain ⟨t, rfl⟩ : ∃ t', t = t' + 1 := ⟨t - 1, by omega⟩
+  rw [ExtAt]
+  constructor
+  · rintro (⟨h, -⟩ | ⟨-, h⟩)
+    · exact (by omega : False).elim
+    · exact h
+  · intro h; exact .inr ⟨hst, h⟩
+
+theorem extAt_le {t s : Nat} {ra rb : β} (h : ExtAt H t s ra rb) : s ≤ t := by
+  cases t with
+  | zero => rw [ExtAt] at h; omega
+  | succ t => rw [ExtAt] at h; rcases h with ⟨e, -⟩ | ⟨h, -⟩ <;> omega
+
+/-- An odd `s`: the old tree's last node and its left neighbour are full in both trees, so the
+relation is the same one level up (the verifier's first shifts). -/
+theorem extAt_odd : ∀ {t s : Nat} {ra rb : β}, s % 2 = 1 → s ≤ t →
+    (ExtAt H t s ra rb ↔ ExtAt H (t / 2) (s / 2) ra rb) := by
+  intro t
+  induction t using Nat.strongRecOn with
+  | _ t ih =>
+    intro s ra rb hs hst
+    rcases Nat.eq_or_lt_of_le hst with rfl | hlt
+    · rw [extAt_self, extAt_self]
+    have h3 : 3 ≤ t + 1 := by omega
+    obtain ⟨hev, hhalf⟩ := maxPow2_half h3
+    have hk := maxPow2_lt (n := t + 1) (by omega)
+    have h2k := le_two_mul_maxPow2 (t + 1)
+    have hk0 := maxPow2_pos (t + 1)
+    rw [extAt_lt H hlt, extAt_lt H (by omega), show t / 2 + 1 = (t + 1 + 1) / 2 by omega, hhalf]
+    generalize maxPow2 (t + 1) = k at *
+    by_cases hsk : s < k
+    · have e := fun (x : β) => ih (k - 1) (by omega) (s := s) (ra := ra) (rb := x) hs (by omega)
+      rw [show (k - 1) / 2 = k / 2 - 1 by omega] at e
+      constructor
+      · rintro ⟨x, y, rfl, ⟨-, hx⟩ | ⟨h, -⟩⟩
+        · exact ⟨x, y, rfl, .inl ⟨by omega, (e x).1 hx⟩⟩
+        · exact (by omega : False).elim
+      · rintro ⟨x, y, rfl, ⟨-, hx⟩ | ⟨h, -⟩⟩
+        · exact ⟨x, y, rfl, .inl ⟨hsk, (e x).2 hx⟩⟩
+        · exact (by omega : False).elim
+    · have e := fun (ra' y : β) => ih (t - k) (by omega) (s := s - k) (ra := ra') (rb := y)
+        (by omega) (by omega)
+      rw [show (t - k) / 2 = t / 2 - k / 2 by omega, show (s - k) / 2 = s / 2 - k / 2 by omega] at e
+      constructor
+      · rintro ⟨x, y, rfl, ⟨h, -⟩ | ⟨-, ra', rfl, hy⟩⟩
+        · exact (by omega : False).elim
+        · exact ⟨x, y, rfl, .inr ⟨by omega, ra', rfl, (e ra' y).1 hy⟩⟩
+      · rintro ⟨x, y, rfl, ⟨h, -⟩ | ⟨-, ra', rfl, hy⟩⟩
+        · exact (by omega : False).elim
+        · exact ⟨x, y, rfl, .inr ⟨by omega, ra', rfl, (e ra' y).2 hy⟩⟩
+
+/-- An even `s` (short of `t`, or `0`): the prefix relation is the loop's relation started from
+one node `h`, the old tree's last node (the verifier's start). -/
+theorem extAt_iff_pathAt : ∀ {t s : Nat} {ra rb : β}, s % 2 = 0 → s < t ∨ s = 0 →
+    (ExtAt H t s ra rb ↔ ∃ h, PathAt H t s h h ra rb) := by
+  intro t
+  induction t using Nat.strongRecOn with
+  | _ t ih =>
+    intro s ra rb hs hst
+    by_cases ht : t = 0
+    · subst ht
+      obtain rfl : s = 0 := by omega
+      rw [extAt_self]
+      simp only [pathAt_zero, true_and]
+      constructor
+      · rintro rfl; exact ⟨ra, rfl, rfl⟩
+      · rintro ⟨h, rfl, rfl⟩; rfl
+    have hlt : s < t := by omega
+    have hk := maxPow2_lt (n := t + 1) (by omega)
+    have h2k := le_two_mul_maxPow2 (t + 1)
+    have hk0 := maxPow2_pos (t + 1)
+    have hkev : 2 ≤ maxPow2 (t + 1) → maxPow2 (t + 1) % 2 = 0 := fun h2 => by
+      rcases Nat.lt_or_ge (t + 1) 3 with h3 | h3
+      · have : maxPow2 (t + 1) = 1 := by rw [show t + 1 = 2 by omega]; rfl
+        omega
+      · exact (maxPow2_half h3).1
+    rw [extAt_lt H hlt]
+    simp only [pathAt_pos H (by omega : 0 < t)]
+    generalize maxPow2 (t + 1) = k at *
+    by_cases hsk : s < k
+    · have e := fun (x : β) => ih (k - 1) (by omega) (s := s) (ra := ra) (rb := x) hs
+        (by rcases Nat.lt_or_ge k 2 with h | h
+            · exact .inr (by omega)
+            · have := hkev h; exact .inl (by omega))
+      constructor
+      · rintro ⟨x, y, rfl, ⟨-, hx⟩ | ⟨h, -⟩⟩
+        · obtain ⟨h, hh⟩ := (e x).1 hx
+          exact ⟨h, x, y, rfl, .inl ⟨hsk, hh⟩⟩
+        · exact (by omega : False).elim
+      · rintro ⟨h, x, y, rfl, ⟨-, hx⟩ | ⟨h', -⟩⟩
+        · exact ⟨x, y, rfl, .inl ⟨hsk, (e x).2 ⟨h, hx⟩⟩⟩
+        · exact (by omega : False).elim
+    · have hk2 : 2 ≤ k := by
+        rcases Nat.lt_or_ge k 2 with h | h
+        · exact (by omega : False).elim
+        · exact h
+      have := hkev hk2
+      have e := fun (ra' y : β) => ih (t - k) (by omega) (s := s - k) (ra := ra') (rb := y)
+        (by omega) (by omega)
+      constructor
+      · rintro ⟨x, y, rfl, ⟨h, -⟩ | ⟨-, ra', rfl, hy⟩⟩
+        · exact (by omega : False).elim
+        · obtain ⟨h, hh⟩ := (e ra' y).1 hy
+          exact ⟨h, x, y, rfl, .inr ⟨by omega, ra', rfl, hh⟩⟩
+      · rintro ⟨h, x, y, rfl, ⟨h', -⟩ | ⟨-, ra', rfl, hy⟩⟩
+        · exact (by omega : False).elim
+        · exact ⟨x, y, rfl, .inr ⟨by omega, ra', rfl, (e ra' y).2 ⟨h, hy⟩⟩⟩
+
+theorem pathAt_zero_fr : ∀ {t : Nat} {fr sr ra rb : β}, PathAt H t 0 fr sr ra rb → fr = ra := by
+  intro t
+  induction t using Nat.strongRecOn with
+  | _ t ih =>
+    intro fr sr ra rb h
+    by_cases ht : t = 0
+    · subst ht; exact ((pathAt_zero H).1 h).2.1
+    rw [pathAt_pos H (by omega)] at h
+    have hk := maxPow2_lt (n := t + 1) (by omega)
+    obtain ⟨x, y, -, ⟨-, hx⟩ | ⟨h, -⟩⟩ := h
+    · exact ih _ (by omega) hx
+    · have := maxPow2_pos (t + 1); exact (by omega : False).elim
+
+/-- The verifier from its shifts on, for arbitrary hashes (`s < t`): some proof is accepted iff
+`ExtAt t s ra rb`. -/
+theorem consistencyFrom_iff [DecidableEq β] : ∀ {s t : Nat} {ra rb : β}, s < t →
+    ((∃ p, consistencyFrom H p (shiftWhileLsb 0 s t) ra rb = true) ↔ ExtAt H t s ra rb) := by
+  intro s
+  induction s using Nat.strongRecOn with
+  | _ s ih =>
+    intro t ra rb hst
+    rcases Nat.mod_two_eq_zero_or_one s with hp | hp
+    · rw [shiftWhileLsb_even hp, extAt_iff_pathAt H hp (.inl hst)]
+      by_cases hs0 : s = 0
+      · subst hs0
+        simp only [consistencyFrom_zero, consistencyLoop_iff H (Nat.zero_le t)]
+        constructor
+        · intro hp; exact ⟨ra, hp⟩
+        · rintro ⟨h, hh⟩
+          have := pathAt_zero_fr H hh
+          subst this
+          exact hh
+      · simp only [consistencyFrom_pos H _ t _ _ hs0]
+        constructor
+        · rintro ⟨p, c, rest, -, hl⟩; exact ⟨c, (consistencyLoop_iff H (by omega)).1 ⟨rest, hl⟩⟩
+        · rintro ⟨h, hh⟩
+          obtain ⟨rest, hl⟩ := (consistencyLoop_iff H (by omega)).2 hh
+          exact ⟨h :: rest, h, rest, rfl, hl⟩
+    · rw [shiftWhileLsb_odd hp, extAt_odd H hp (by omega)]
+      exact ih (s / 2) (by omega) (by omega)
+
+/-- **Consistency, for arbitrary roots** (`0 < m ≤ n`): some proof from `(m, ra)` to `(n, rb)`
+is accepted iff `ExtAt (n − 1) (m − 1) ra rb`. -/
+theorem verifyConsistency_iff [DecidableEq β] {m n : Nat} {ra rb : β} (h0 : 0 < m)
+    (hmn : m ≤ n) :
+    (∃ p, verifyConsistency H p n rb m ra = true) ↔ ExtAt H (n - 1) (m - 1) ra rb := by
+  simp only [verifyConsistency_pos H _ _ _ h0 hmn]
+  split
+  next he =>
+    rw [← he, extAt_self]
+    simp only [consistencyFrom_eq_iff]
+    constructor
+    · rintro ⟨-, -, h⟩; exact h
+    · intro h; exact ⟨[], rfl, h⟩
+  next => exact consistencyFrom_iff H (by omega)
+
+/-- Azul's `m = 0` case. -/
+theorem verifyConsistency_zero_iff [DecidableEq β] {n : Nat} {ra rb : β} :
+    (∃ p, verifyConsistency H p n rb 0 ra = true) ↔ ra = H.empty ∧ (n = 0 → rb = H.empty) := by
+  simp only [verifyConsistency, ite_true]
+  constructor
+  · rintro ⟨p, h⟩
+    simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true', Bool.and_eq_false_iff,
+      bne_eq_false_iff_eq] at h
+    refine ⟨h.1.2, fun hn => ?_⟩
+    rcases h.2 with h | h
+    · exact absurd hn (by simpa using h)
+    · exact h
+  · rintro ⟨rfl, hn⟩
+    refine ⟨[], ?_⟩
+    by_cases h : n = 0
+    · simp [h, hn h]
+    · simp [h]
+
+/-- **Inclusion, for arbitrary roots**: some proof of `(i, lh)` against `(n, R)` is accepted iff
+`i < n` and `NodeAt (n − 1) i lh R`. -/
+theorem verifyInclusion_iff_nodeAt [DecidableEq β] {n i : Nat} {R lh : β} :
+    (∃ p, verifyInclusion H p n R i lh = true) ↔ i < n ∧ NodeAt H (n - 1) i lh R := by
+  simp only [verifyInclusion_iff]
+  constructor
+  · rintro ⟨p, hi, hp⟩; exact ⟨hi, (inclusionLoop_iff H (by omega)).1 ⟨p, hp⟩⟩
+  · rintro ⟨hi, h⟩
+    obtain ⟨p, hp⟩ := (inclusionLoop_iff H (by omega)).2 h
+    exact ⟨p, hi, hp⟩
+
+theorem maxPow2_between {M N : Nat} (h1 : maxPow2 N < M) (h2 : M ≤ N) :
+    maxPow2 M = maxPow2 N := by
+  have h2k := le_two_mul_maxPow2 N
+  rw [maxPow2_eq_pow N] at h1 h2k ⊢
+  exact maxPow2_eq h1 (by omega)
+
+theorem extAt_trans (hn : H.NodeInj) : ∀ {t3 t2 s : Nat} {r1 r2 r3 : β},
+    ExtAt H t2 s r1 r2 → ExtAt H t3 t2 r2 r3 → ExtAt H t3 s r1 r3 := by
+  intro t3
+  induction t3 using Nat.strongRecOn with
+  | _ t3 ih =>
+    intro t2 s r1 r2 r3 h12 h23
+    have hs2 := extAt_le H h12
+    rcases Nat.eq_or_lt_of_le (extAt_le H h23) with rfl | hlt
+    · rw [← (extAt_self H).1 h23]; exact h12
+    have hk := maxPow2_lt (n := t3 + 1) (by omega)
+    have hk0 := maxPow2_pos (t3 + 1)
+    rw [extAt_lt H hlt] at h23
+    rw [extAt_lt H (by omega)]
+    obtain ⟨x, y, rfl, ⟨ht2k, hx⟩ | ⟨hkt2, r2', rfl, hy⟩⟩ := h23
+    · exact ⟨x, y, rfl, .inl ⟨by omega, ih _ (by omega) h12 hx⟩⟩
+    · rcases Nat.eq_or_lt_of_le hs2 with rfl | hs2lt
+      · rw [(extAt_self H).1 h12]; exact ⟨x, y, rfl, .inr ⟨hkt2, r2', rfl, hy⟩⟩
+      · rw [extAt_lt H hs2lt, maxPow2_between (by omega) (by omega : t2 + 1 ≤ t3 + 1)] at h12
+        obtain ⟨x', y', he, ⟨hsk, hx'⟩ | ⟨hks, r1', rfl, hy'⟩⟩ := h12
+        · obtain ⟨rfl, rfl⟩ := hn he
+          exact ⟨x, y, rfl, .inl ⟨hsk, hx'⟩⟩
+        · obtain ⟨rfl, rfl⟩ := hn he
+          exact ⟨x, y, rfl, .inr ⟨hks, r1', rfl, ih _ (by omega) hy' hy⟩⟩
+
+theorem extAt_chain (hn : H.NodeInj) : ∀ {t s1 s2 : Nat} {r1 r2 r : β},
+    ExtAt H t s1 r1 r → ExtAt H t s2 r2 r → s1 ≤ s2 → ExtAt H s2 s1 r1 r2 := by
+  intro t
+  induction t using Nat.strongRecOn with
+  | _ t ih =>
+    intro s1 s2 r1 r2 r h1 h2 hle
+    rcases Nat.eq_or_lt_of_le (extAt_le H h2) with rfl | hlt
+    · rw [(extAt_self H).1 h2]; exact h1
+    have hk := maxPow2_lt (n := t + 1) (by omega)
+    have hk0 := maxPow2_pos (t + 1)
+    rw [extAt_lt H hlt] at h2
+    rw [extAt_lt H (by omega)] at h1
+    obtain ⟨x, y, rfl, ⟨hs2k, hx2⟩ | ⟨hks2, r2', rfl, hy2⟩⟩ := h2
+    · obtain ⟨x', y', he, ⟨-, hx1⟩ | ⟨h, -⟩⟩ := h1
+      · obtain ⟨rfl, rfl⟩ := hn he
+        exact ih _ (by omega) hx1 hx2 hle
+      · exact (by omega : False).elim
+    · obtain ⟨x', y', he, ⟨hs1k, hx1⟩ | ⟨hks1, r1', rfl, hy1⟩⟩ := h1
+      · obtain ⟨rfl, rfl⟩ := hn he
+        rw [extAt_lt H (by omega), maxPow2_between (by omega) (by omega : s2 + 1 ≤ t + 1)]
+        exact ⟨x, r2', rfl, .inl ⟨hs1k, hx1⟩⟩
+      · obtain ⟨rfl, rfl⟩ := hn he
+        have := ih _ (by omega) hy1 hy2 (by omega)
+        rcases Nat.eq_or_lt_of_le hle with rfl | hlt'
+        · rw [extAt_self]; rw [extAt_self] at this; rw [this]
+        · rw [extAt_lt H hlt', maxPow2_between (by omega) (by omega : s2 + 1 ≤ t + 1)]
+          exact ⟨x, r2', rfl, .inr ⟨hks1, r1', rfl, this⟩⟩
+
+theorem nodeAt_unique (hn : H.NodeInj) : ∀ {t f : Nat} {r1 r2 R : β},
+    NodeAt H t f r1 R → NodeAt H t f r2 R → r1 = r2 := by
+  intro t
+  induction t using Nat.strongRecOn with
+  | _ t ih =>
+    intro f r1 r2 R h1 h2
+    by_cases ht : t = 0
+    · subst ht
+      rw [nodeAt_zero] at h1 h2
+      rw [h1.2, h2.2]
+    have hk := maxPow2_lt (n := t + 1) (by omega)
+    have hk0 := maxPow2_pos (t + 1)
+    rw [nodeAt_pos H (by omega)] at h1 h2
+    obtain ⟨x, y, rfl, ⟨hf, hx⟩ | ⟨hf, hy⟩⟩ := h1 <;>
+      obtain ⟨x', y', he, ⟨hf', hx'⟩ | ⟨hf', hy'⟩⟩ := h2 <;> obtain ⟨rfl, rfl⟩ := hn he
+    · exact ih _ (by omega) hx hx'
+    · exact (by omega : False).elim
+    · exact (by omega : False).elim
+    · exact ih _ (by omega) hy hy'
+
+theorem nodeAt_le : ∀ {t f : Nat} {r R : β}, NodeAt H t f r R → f ≤ t := by
+  intro t
+  induction t using Nat.strongRecOn with
+  | _ t ih =>
+    intro f r R h
+    by_cases ht : t = 0
+    · subst ht; rw [nodeAt_zero] at h; omega
+    have hk := maxPow2_lt (n := t + 1) (by omega)
+    have hk0 := maxPow2_pos (t + 1)
+    rw [nodeAt_pos H (by omega)] at h
+    obtain ⟨x, y, -, ⟨hf, -⟩ | ⟨hf, hy⟩⟩ := h
+    · omega
+    · have := ih _ (by omega) hy; omega
+
+/-- A node of the old tree is the same node of the new tree. -/
+theorem nodeAt_of_extAt (hn : H.NodeInj) : ∀ {t s f : Nat} {l ra rb : β},
+    ExtAt H t s ra rb → NodeAt H s f l ra → NodeAt H t f l rb := by
+  intro t
+  induction t using Nat.strongRecOn with
+  | _ t ih =>
+    intro s f l ra rb he hl
+    have hf := nodeAt_le H hl
+    rcases Nat.eq_or_lt_of_le (extAt_le H he) with rfl | hlt
+    · rw [← (extAt_self H).1 he]; exact hl
+    have hk := maxPow2_lt (n := t + 1) (by omega)
+    have hk0 := maxPow2_pos (t + 1)
+    rw [extAt_lt H hlt] at he
+    rw [nodeAt_pos H (by omega)]
+    obtain ⟨x, y, rfl, ⟨hsk, hx⟩ | ⟨hks, ra', rfl, hy⟩⟩ := he
+    · exact ⟨x, y, rfl, .inl ⟨by omega, ih _ (by omega) hx hl⟩⟩
+    · rw [nodeAt_pos H (by omega), maxPow2_between (by omega) (by omega : s + 1 ≤ t + 1)] at hl
+      obtain ⟨x', y', he', ⟨hfk, hx'⟩ | ⟨hfk, hy'⟩⟩ := hl <;> obtain ⟨rfl, rfl⟩ := hn he'
+      · exact ⟨x, y, rfl, .inl ⟨hfk, hx'⟩⟩
+      · exact ⟨x, y, rfl, .inr ⟨hfk, ih _ (by omega) hy hy'⟩⟩
+
+theorem drop_take_eq {γ : Type} : ∀ (L : List γ) (m n : Nat),
+    (L.take n).drop m = (L.drop m).take (n - m)
+  | [], m, n => by simp
+  | _ :: _, 0, n => by simp
+  | _ :: _, _ + 1, 0 => by simp
+  | a :: L, m + 1, n + 1 => by
+    simp only [List.take_succ_cons, List.drop_succ_cons, Nat.add_sub_add_right]
+    exact drop_take_eq L m n
+
+/-- A prefix of a history's tree is the tree of the history's prefix. -/
+theorem extAt_mth (hn : H.NodeInj) : ∀ {t : Nat} {L : List α} {s : Nat} {ra : β},
+    L.length = t + 1 → ExtAt H t s ra (mth H L) → ra = mth H (L.take (s + 1)) := by
+  intro t
+  induction t using Nat.strongRecOn with
+  | _ t ih =>
+    intro L s ra hL he
+    rcases Nat.eq_or_lt_of_le (extAt_le H he) with rfl | hlt
+    · rw [(extAt_self H).1 he, List.take_of_length_le (by omega)]
+    have hk := maxPow2_lt (n := t + 1) (by omega)
+    have hk0 := maxPow2_pos (t + 1)
+    rw [extAt_lt H hlt, mth_split H (by omega : 2 ≤ L.length), hL] at he
+    obtain ⟨x, y, he', ⟨hsk, hx⟩ | ⟨hks, ra', rfl, hy⟩⟩ := he <;> obtain ⟨rfl, rfl⟩ := hn he'
+    · rw [ih _ (by omega) (by simp; omega) hx, List.take_take,
+        show min (s + 1) (maxPow2 (t + 1)) = s + 1 by omega]
+    · rw [ih _ (by omega) (by simp; omega) hy,
+        mth_split H (D := L.take (s + 1)) (by simp; omega)]
+      have hl : (L.take (s + 1)).length = s + 1 := by simp; omega
+      rw [hl, maxPow2_between (by omega) (by omega : s + 1 ≤ t + 1), List.take_take,
+        show min (maxPow2 (t + 1)) (s + 1) = maxPow2 (t + 1) by omega, drop_take_eq,
+        show s + 1 - maxPow2 (t + 1) = s - maxPow2 (t + 1) + 1 by omega]
+
+/-- Under `CollisionFree`, `MTH` is injective across all lengths: a root determines its history,
+size included. -/
+theorem mth_inj (hH : H.CollisionFree) : ∀ {A B : List α}, mth H A = mth H B → A = B := by
+  intro A
+  induction hA : A.length using Nat.strongRecOn generalizing A with
+  | _ n ih =>
+    intro B h
+    match A, B with
+    | [], [] => rfl
+    | [], [_] => exact absurd (by simpa [mth_nil, mth_single] using h) (hH.empty_ne_leaf _)
+    | [], _ :: _ :: _ =>
+      rw [mth_nil, mth_split H (by simp)] at h; exact absurd h (hH.empty_ne_node _ _)
+    | [_], [] => exact absurd (by simpa [mth_nil, mth_single] using h.symm) (hH.empty_ne_leaf _)
+    | [a], [b] => rw [mth_single, mth_single] at h; rw [hH.leafInj h]
+    | [_], _ :: _ :: _ =>
+      rw [mth_single, mth_split H (by simp)] at h; exact absurd h (hH.leaf_ne_node _ _ _)
+    | _ :: _ :: _, [] =>
+      rw [mth_nil, mth_split H (by simp)] at h; exact absurd h.symm (hH.empty_ne_node _ _)
+    | _ :: _ :: _, [_] =>
+      rw [mth_single, mth_split H (by simp)] at h; exact absurd h.symm (hH.leaf_ne_node _ _ _)
+    | a :: a' :: A, b :: b' :: B =>
+      generalize hA' : a :: a' :: A = A₀ at *
+      generalize hB' : b :: b' :: B = B₀ at *
+      have h2A : 2 ≤ A₀.length := by subst hA'; simp
+      have h2B : 2 ≤ B₀.length := by subst hB'; simp
+      rw [mth_split H h2A, mth_split H h2B] at h
+      obtain ⟨e1, e2⟩ := hH.nodeInj h
+      have hkA := maxPow2_lt h2A
+      have hkA0 := maxPow2_pos A₀.length
+      have t1 := ih (A₀.take _).length (by simp; omega) rfl e1
+      have t2 := ih (A₀.drop _).length (by simp; omega) rfl e2
+      rw [← List.take_append_drop (maxPow2 A₀.length) A₀,
+        ← List.take_append_drop (maxPow2 B₀.length) B₀, t1, t2]
+
+end Arbitrary
+
+/-! ## Wire tree heads (SPEC §20 O27 (2))
+
+`Head` is a signed tree head as `crates/rpl-tlog` reads it: the log's origin line, the tree size
+and the root, which need not be the tree hash of any history. Its only well-formedness is
+`crates/rpl-tlog`'s: the empty tree's root is the empty hash. `Extends a b` is what
+`verify_extends` checks (same origin, then `verify_consistency_proof`), and `Includes a i d` what
+`receipt_status` checks once the origins match (`verify_inclusion_proof` with the leaf hash of
+`d`). Over arbitrary well-formed heads, `Extends` is reflexive and transitive and satisfies
+`prefix_chain` (`Log.lean`'s `prefixOf` axioms: `extends_refl`, `extends_trans`,
+`extends_prefix_chain`), and an index binds one entry, within a head (`includes_unique`) and
+along `Extends` (`includes_of_extends`, `extends_includes_unique`). None of this shows that a
+head's entries exist: a sequencer may sign a root no one can open and extend it with accepted
+proofs. Availability is the business of monitors and tile downloads, not of proof
+verification. -/
+
+section Wire
+
+variable {α β : Type} [DecidableEq β] (H : HashModel α β)
+
+/-- A signed tree head: origin line, tree size, root hash. -/
+structure Head (β : Type) where
+  origin : String
+  size : Nat
+  root : β
+
+/-- `crates/rpl-tlog`'s well-formedness: `size = 0 ⇒ root = EMPTY_HASH`. -/
+def Head.WellFormed (a : Head β) : Prop := a.size = 0 → a.root = H.empty
+
+/-- `verify_extends(a, b, proof)` accepts for some proof: the same log, and an accepted
+consistency proof from `a` to `b`. -/
+def Extends (a b : Head β) : Prop :=
+  a.origin = b.origin ∧ ∃ proof, verifyConsistency H proof b.size b.root a.size a.root = true
+
+/-- Some inclusion proof of entry `d` at index `i` is accepted against `a`. -/
+def Includes (a : Head β) (i : Nat) (d : α) : Prop :=
+  ∃ proof, verifyInclusion H proof a.size a.root i (H.leaf d) = true
+
+theorem extends_iff {a b : Head β} : Extends H a b ↔ a.origin = b.origin ∧
+    (a.size = 0 ∧ a.root = H.empty ∧ (b.size = 0 → b.root = H.empty) ∨
+      0 < a.size ∧ a.size ≤ b.size ∧ ExtAt H (b.size - 1) (a.size - 1) a.root b.root) := by
+  unfold Extends
+  apply and_congr_right
+  intro _
+  by_cases h0 : a.size = 0
+  · rw [h0, verifyConsistency_zero_iff]
+    constructor
+    · intro h; exact .inl ⟨rfl, h⟩
+    · rintro (⟨-, h⟩ | ⟨h, -⟩)
+      · exact h
+      · exact (by omega : False).elim
+  · by_cases hmn : a.size ≤ b.size
+    · rw [verifyConsistency_iff H (by omega) hmn]
+      constructor
+      · intro h; exact .inr ⟨by omega, hmn, h⟩
+      · rintro (⟨h, -⟩ | ⟨-, -, h⟩)
+        · exact (h0 h).elim
+        · exact h
+    · constructor
+      · rintro ⟨p, hp⟩
+        rw [verifyConsistency_gt H _ _ _ (by omega)] at hp; cases hp
+      · rintro (⟨h, -⟩ | ⟨-, h, -⟩)
+        · exact (h0 h).elim
+        · exact (hmn h).elim
+
+theorem includes_iff {a : Head β} {i : Nat} {d : α} :
+    Includes H a i d ↔ i < a.size ∧ NodeAt H (a.size - 1) i (H.leaf d) a.root :=
+  verifyInclusion_iff_nodeAt H
+
+/-- **Reflexivity**, for a well-formed head (no hash hypothesis). -/
+theorem extends_refl {a : Head β} (ha : a.WellFormed H) : Extends H a a := by
+  rw [extends_iff]
+  refine ⟨rfl, ?_⟩
+  by_cases h0 : a.size = 0
+  · exact .inl ⟨h0, ha h0, fun _ => ha h0⟩
+  · exact .inr ⟨by omega, Nat.le_refl _, (extAt_self H).2 rfl⟩
+
+/-- **Transitivity**, for arbitrary heads, under `NodeInj`. -/
+theorem extends_trans (hn : H.NodeInj) {a b c : Head β} (hab : Extends H a b)
+    (hbc : Extends H b c) : Extends H a c := by
+  rw [extends_iff] at hab hbc ⊢
+  obtain ⟨o1, hab⟩ := hab
+  obtain ⟨o2, hbc⟩ := hbc
+  refine ⟨o1.trans o2, ?_⟩
+  rcases hab with ⟨ha0, har, hb0⟩ | ⟨ha0, hab, he1⟩
+  · refine .inl ⟨ha0, har, fun hc0 => ?_⟩
+    rcases hbc with ⟨-, -, h⟩ | ⟨hb, hbc, -⟩
+    · exact h hc0
+    · exact (by omega : False).elim
+  · rcases hbc with ⟨hb0, -⟩ | ⟨-, hbc, he2⟩
+    · exact (by omega : False).elim
+    · exact .inr ⟨ha0, by omega, extAt_trans H hn he1 he2⟩
+
+/-- **`prefix_chain`**, for arbitrary heads, under `NodeInj`: two heads that both extend to a
+third extend one another, one way or the other. -/
+theorem extends_prefix_chain (hn : H.NodeInj) {a b c : Head β} (hac : Extends H a c)
+    (hbc : Extends H b c) : Extends H a b ∨ Extends H b a := by
+  have key : ∀ {a b : Head β}, Extends H a c → Extends H b c → a.size ≤ b.size →
+      Extends H a b := by
+    intro a b hac hbc hle
+    rw [extends_iff] at hac hbc ⊢
+    obtain ⟨o1, hac⟩ := hac
+    obtain ⟨o2, hbc⟩ := hbc
+    refine ⟨o1.trans o2.symm, ?_⟩
+    rcases hac with ⟨ha0, har, -⟩ | ⟨ha0, -, he1⟩
+    · refine .inl ⟨ha0, har, fun hb0 => ?_⟩
+      rcases hbc with ⟨-, h, -⟩ | ⟨hb, -⟩
+      · exact h
+      · exact (by omega : False).elim
+    · rcases hbc with ⟨hb0, -⟩ | ⟨-, -, he2⟩
+      · exact (by omega : False).elim
+      · exact .inr ⟨ha0, hle, extAt_chain H hn he1 he2 (by omega)⟩
+  rcases Nat.le_total a.size b.size with h | h
+  · exact .inl (key hac hbc h)
+  · exact .inr (key hbc hac h)
+
+/-- **Unique entry binding within a head**, for an arbitrary head, under `LeafInj` and
+`NodeInj`. -/
+theorem includes_unique (hl : H.LeafInj) (hn : H.NodeInj) {a : Head β} {i : Nat} {d₁ d₂ : α}
+    (h₁ : Includes H a i d₁) (h₂ : Includes H a i d₂) : d₁ = d₂ := by
+  rw [includes_iff] at h₁ h₂
+  exact hl (nodeAt_unique H hn h₁.2 h₂.2)
+
+/-- An entry included in a head is included, at the same index, in every head extending it. -/
+theorem includes_of_extends (hn : H.NodeInj) {a b : Head β} {i : Nat} {d : α}
+    (hab : Extends H a b) (h : Includes H a i d) : Includes H b i d := by
+  rw [extends_iff] at hab
+  rw [includes_iff] at h ⊢
+  rcases hab.2 with ⟨ha0, -⟩ | ⟨ha0, hle, he⟩
+  · exact (by omega : False).elim
+  · exact ⟨by omega, nodeAt_of_extAt H hn he h.2⟩
+
+/-- **Unique entry binding along `Extends`**, for arbitrary heads, under `LeafInj` and
+`NodeInj`: an index of `a` (so below `a.size`) binds the same entry in `a` and in every head
+extending it. -/
+theorem extends_includes_unique (hl : H.LeafInj) (hn : H.NodeInj) {a b : Head β} {i : Nat}
+    {d₁ d₂ : α} (hab : Extends H a b) (h₁ : Includes H a i d₁) (h₂ : Includes H b i d₂) :
+    d₁ = d₂ :=
+  includes_unique H hl hn (includes_of_extends H hn hab h₁) h₂
+
+/-- The head of a history `D` of the log named `o`: what an honest sequencer signs. -/
+def headOf (o : String) (D : List α) : Head β := ⟨o, D.length, mth H D⟩
+
+omit [DecidableEq β] in
+theorem headOf_wellFormed (o : String) (D : List α) : (headOf H o D).WellFormed H := by
+  intro h
+  simp only [headOf, List.length_eq_zero_iff] at h ⊢
+  rw [h, mth_nil]
+
+/-- Heads of histories: `Extends` is the same log and the prefix order (SPEC §20 O27 (1)). -/
+theorem extends_headOf_iff (hl : H.LeafInj) (hn : H.NodeInj) (o o' : String) (A B : List α) :
+    Extends H (headOf H o A) (headOf H o' B) ↔ o = o' ∧ A <+: B :=
+  and_congr Iff.rfl (consistency_iff hl hn A B)
+
+/-- Heads of histories: `Includes` is the entry at the index (SPEC §20 O27 (1)). -/
+theorem includes_headOf_iff (hl : H.LeafInj) (hn : H.NodeInj) (o : String) (D : List α)
+    (i : Nat) (d : α) : Includes H (headOf H o D) i d ↔ D[i]? = some d :=
+  inclusion_iff hl hn D i d
+
+end Wire
+
+/-! ## Wire heads and the log model (`Log.lean`)
+
+The model's checkpoint `Cp` has no origin (one log). A wire head is `Log.lean`'s `cpOf` of its
+history, signed under an origin: `Extends` between heads of histories is the same origin and
+`prefixOf`. Under `CollisionFree`, the root alone determines the history (`mth_inj`), so the old
+checkpoint need not be `Wf`. -/
+
+section WireBridge
+
+open ProvenanceLedger.Log
+
+variable {β : Type} [DecidableEq β] {H : HashModel Int β}
+
+/-- **The bridge**, on wire heads of histories: `Extends` iff the same origin and `prefixOf`. -/
+theorem extends_headOf_iff_prefixOf (hl : H.LeafInj) (hn : H.NodeInj) (o o' : String)
+    (a b : List Int) :
+    Extends H (headOf H o a) (headOf H o' b) ↔ o = o' ∧ prefixOf (cpOf a) (cpOf b) := by
+  rw [extends_headOf_iff H hl hn, cpOf_prefixOf]
+
+/-- Under the bundled hash model of SPEC §6 A-hash, only the new checkpoint needs `Wf`: the old
+checkpoint's root determines its history, size included. -/
+theorem accepts_iff_prefixOf_of_collisionFree (hH : H.CollisionFree) {a b : Cp} (hb : Wf b) :
+    (∃ proof, verifyConsistency H proof b.size (mth H b.root) a.size (mth H a.root) = true) ↔
+      prefixOf a b := by
+  obtain ⟨m, R⟩ := a
+  obtain ⟨n, L⟩ := b
+  simp only [Wf] at hb
+  subst hb
+  simp only [prefixOf]
+  by_cases h0 : m = 0
+  · subst h0
+    rw [verifyConsistency_zero_iff]
+    constructor
+    · rintro ⟨h, -⟩
+      rw [← mth_nil H] at h
+      exact ⟨Nat.zero_le _, by rw [mth_inj H hH h]; rfl⟩
+    · rintro ⟨-, h⟩
+      simp only [List.take_zero] at h
+      subst h
+      refine ⟨mth_nil H, fun hn => ?_⟩
+      rw [List.length_eq_zero_iff.1 hn, mth_nil]
+  by_cases hmn : m ≤ L.length
+  · rw [verifyConsistency_iff H (by omega) hmn]
+    constructor
+    · intro he
+      have := extAt_mth H hH.nodeInj (by omega) he
+      rw [show m - 1 + 1 = m by omega] at this
+      exact ⟨hmn, (mth_inj H hH this).symm⟩
+    · rintro ⟨-, rfl⟩
+      have hc := consistency_complete H (m := m) (Dn := L) hmn
+      exact (verifyConsistency_iff H (by omega) hmn).1 ⟨_, hc⟩
+  · constructor
+    · rintro ⟨p, hp⟩
+      rw [verifyConsistency_gt H _ _ _ (by omega)] at hp; cases hp
+    · rintro ⟨h, -⟩; exact (hmn h).elim
+
+end WireBridge
 
 end ProvenanceLedger.Merkle

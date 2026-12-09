@@ -41,6 +41,30 @@ open ProvenanceLedger.Merkle in
 #print axioms accepts_iff_prefixOf_cp
 open ProvenanceLedger.Merkle in
 #print axioms accepts_iff_consistent
+open ProvenanceLedger.Merkle in
+#print axioms consistency_iff
+open ProvenanceLedger.Merkle in
+#print axioms inclusion_iff
+open ProvenanceLedger.Merkle in
+#print axioms accepts_iff_prefixOf
+open ProvenanceLedger.Merkle in
+#print axioms accepts_iff_prefixOf_of_collisionFree
+open ProvenanceLedger.Merkle in
+#print axioms mth_inj
+open ProvenanceLedger.Merkle in
+#print axioms extends_refl
+open ProvenanceLedger.Merkle in
+#print axioms extends_trans
+open ProvenanceLedger.Merkle in
+#print axioms extends_prefix_chain
+open ProvenanceLedger.Merkle in
+#print axioms includes_unique
+open ProvenanceLedger.Merkle in
+#print axioms includes_of_extends
+open ProvenanceLedger.Merkle in
+#print axioms extends_includes_unique
+open ProvenanceLedger.Merkle in
+#print axioms extends_headOf_iff_prefixOf
 
 open Lean Elab Command in
 /-- Checks every theorem declared in a `ProvenanceLedger` module against the allowed axioms. -/
