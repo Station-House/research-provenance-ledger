@@ -2,7 +2,7 @@
 //!
 //! `tests/vectors/merkle.txt` is written by `lake exe merkle-vectors` from the Lean port of
 //! `verify_consistency_proof`, `verify_inclusion_proof` and RFC 6962's proof builders, on the free
-//! hash model; CI checks it is up to date with the model (`lake exe merkle-vectors --check`). This
+//! hash model; CI checks it is up to date with the model (`lake exe merkle-vectors --check <file>`). This
 //! test computes every case with SHA-256 and checks that `tlog_core` gives the model's verdict, and
 //! builds the model's proof. The format is in `lean/MerkleVectors.lean`.
 

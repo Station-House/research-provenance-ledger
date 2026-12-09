@@ -120,6 +120,9 @@ def main (args : List String) : IO UInt32 := do
       IO.eprintln s!"{path}: out of date; regenerate with `lake exe merkle-vectors {path}`"
       return 1
   | [path] =>
+    if path.startsWith "-" then
+      IO.eprintln "usage: merkle-vectors [--check] <file>"
+      return 2
     IO.FS.writeFile path MerkleVectors.render
     IO.println s!"{path}: {MerkleVectors.lines.length} vectors"
     return 0
