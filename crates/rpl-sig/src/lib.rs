@@ -68,6 +68,8 @@
 extern crate alloc;
 
 mod backend;
+#[cfg(test)]
+mod kat_tests;
 
 use alloc::vec::Vec;
 use core::fmt;

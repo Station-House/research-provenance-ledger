@@ -58,6 +58,11 @@ pub(crate) trait MlDsa87 {
     /// decode under `sigDecode` (including every `HintBitUnpack` check) and re-encode to the same
     /// bytes.
     fn verify(pk: &[u8; ML_PK_LEN], msg: &[u8], ctx: &[u8], sig: &[u8; ML_SIG_LEN]) -> bool;
+
+    /// A signing key from a FIPS 204 `skEncode` encoding, for the ACVP known-answer tests (which
+    /// give expanded keys, not seeds). `None` if the bytes have the wrong length.
+    #[cfg(test)]
+    fn kat_signing_key_from_expanded(sk: &[u8]) -> Option<Self::SigningKey>;
 }
 
 /// An SLH-DSA parameter set (FIPS 205, Table 2).

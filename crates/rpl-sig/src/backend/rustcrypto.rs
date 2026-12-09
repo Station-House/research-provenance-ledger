@@ -73,6 +73,13 @@ impl MlDsa87 for RustCryptoMlDsa87 {
         }
         vk.verify_with_context(msg, ctx, &sigma)
     }
+
+    #[cfg(test)]
+    fn kat_signing_key_from_expanded(sk: &[u8]) -> Option<Self::SigningKey> {
+        let enc = ml_dsa::ExpandedSigningKeyBytes::<P87>::try_from(sk).ok()?;
+        #[allow(deprecated)] // `skDecode`: only the ACVP vectors use expanded keys
+        Some(ExpandedSigningKey::<P87>::from_expanded(&enc))
+    }
 }
 
 /// SLH-DSA from the `slh-dsa` crate.
