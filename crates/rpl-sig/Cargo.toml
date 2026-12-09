@@ -1,0 +1,32 @@
+[package]
+name = "rpl-sig"
+description = "Strict composite post-quantum signature: ML-DSA-87 (FIPS 204) and SLH-DSA (FIPS 205), both of which must verify"
+version = "0.1.0"
+edition.workspace = true
+# The RustCrypto `ml-dsa` and `slh-dsa` crates need Rust 1.87.
+rust-version = "1.87"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = ["rustcrypto"]
+# The RustCrypto backend (`ml-dsa`, `slh-dsa`). Exactly one backend must be enabled.
+rustcrypto = ["dep:ml-dsa", "dep:slh-dsa"]
+
+[dependencies]
+# `ml-dsa` >= 0.1.2: earlier versions are affected by CVE-2026-24850.
+ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc", "rand_core", "zeroize"], optional = true }
+# `slh-dsa`'s own `alloc` feature is left off: it fails to build without `pkcs8/alloc`, and this
+# crate does its own allocation.
+slh-dsa = { version = "0.2.0", default-features = false, features = ["zeroize"], optional = true }
+rand_core = { version = "0.10", default-features = false }
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+proptest = "1"
+rand = "0.10"
+sha2.workspace = true
+
+[lints]
+workspace = true
