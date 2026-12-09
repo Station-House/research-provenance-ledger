@@ -17,10 +17,56 @@ jobs:
         run: npm i -g @informalsystems/quint@0.35.0
       - name: Typecheck
         run: cd spec/quint && quint typecheck log.qnt
-      # `quint test` runs on Quint's default Rust backend
+      # `quint test` and `quint run` use Quint's default Rust backend
       - name: Test every module
         run: |
           cd spec/quint
           for m in log log_k1 log_v2 log_rely; do
             quint test --main="$m" log.qnt
           done
+      - name: Smoke-simulate inv on every instance
+        run: |
+          cd spec/quint
+          for m in log log_k1 log_v2 log_rely; do
+            quint run --verbosity=1 --main="$m" --invariant=inv \
+              --max-samples=5000 --max-steps=40 log.qnt
+          done
+      - name: Replay vacuity witnesses (each must violate)
+        run: |
+          cd spec/quint
+          check_wit() {
+            local mod="$1" wit="$2" samples="$3" steps="$4" seed="$5"
+            local out rc
+            set +e
+            out=$(quint run --verbosity=1 --main="$mod" --invariant="$wit" \
+              --max-samples="$samples" --max-steps="$steps" --seed="$seed" log.qnt 2>&1)
+            rc=$?
+            set -e
+            if [ "$rc" -ne 0 ] && echo "$out" | grep -q "\[violation\]"; then
+              echo "ok (violated as expected): $mod::$wit"
+            else
+              echo "FAIL: expected violation for $mod::$wit (rc=$rc)"
+              echo "$out" | tail -n 20
+              exit 1
+            fi
+          }
+          check_wit log wit_rollbackSeen 20000 30 0x3f9baf66bce68722
+          check_wit log wit_rollbackShorter 20000 30 0xa2744995825d0e86
+          check_wit log wit_accepted 20000 30 0xe63230ff9934e608
+          check_wit log wit_splitChecked 20000 30 0x13449c68f6194198
+          check_wit log wit_splitUnmirrored 20000 30 0x58cdc764bb9f3564
+          check_wit log wit_mirrorForked 20000 30 0x74a8eae8abbce16b
+          check_wit log wit_mirrorForkCompared 20000 30 0xc26fc1b9cf3a390a
+          check_wit log wit_intermediateVerified 20000 30 0xf626ad18db6c67f
+          check_wit log wit_compareAhead 20000 30 0x5972a9c580eb0b63
+          check_wit log wit_equivocation 20000 30 0x81ec7b37c4466894
+          check_wit log wit_equivFewerThanK 20000 30 0x4471a121ff2ea548
+          check_wit log_k1 wit_equivNoneCompromised 20000 30 0x51b83c826cedb850
+          check_wit log_v2 wit_equivThree 1000000 60 0xdebdc0f07568c78d
+          check_wit log_v2 wit_equivTwoBlocked 1000000 60 0xb1a91754f2fe3f35
+          check_wit log_v2 wit_oneWithheldCosigned 20000 30 0xbeda8c5801faecdf
+          check_wit log_v2 wit_twoWithheldStalled 20000 30 0x854bfb3c045633bc
+          check_wit log_rely wit_actDelayed 20000 30 0xa9feed6b5c61f7f6
+          check_wit log_rely wit_relyWaiting 20000 30 0x515af20b8d94bfac
+          check_wit log_rely wit_relyForkBlocked 20000 30 0xb5feb86120410856
+          check_wit log_rely wit_actChain 20000 30 0xa95b69783c165d52

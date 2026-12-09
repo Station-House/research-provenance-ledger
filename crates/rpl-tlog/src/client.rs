@@ -7,7 +7,7 @@
 //! |---|---|
 //! | `serve(c, cp)` | [`ClientState::serve`] |
 //! | `compare(c)` | [`ClientState::compare`] |
-//! | `dispatch` (the relying party's mirror rule) | [`ClientState::gate`] |
+//! | `relyServe` / `act` (the relying party's mirror rule) | [`ClientState::gate`] |
 //! | `proof(a, b)` | [`extends`], a checked RFC 6962 consistency proof |
 //!
 //! Beyond the model, [`ClientState::compare`] also pins the mirror's history using a compact
@@ -916,9 +916,9 @@ impl ClientState {
         }
     }
 
-    /// The relying party's rule (the model's `dispatch`): act on `cp` only once the last
-    /// comparison found a mirrored checkpoint equal to or extending it, and never after an alarm.
-    /// Call [`ClientState::compare`] first, with the current mirror.
+    /// The relying party's rule (the model's `act`, after `relyServe`): act on `cp` only once the
+    /// last comparison found a mirrored checkpoint equal to or extending it, and never after an
+    /// alarm. Call [`ClientState::compare`] first, with the current mirror.
     ///
     /// If `cp` names another log or clashes with the mirrored history, the resulting alarm is
     /// recorded (sticky) before returning [`Gate::Refuse`].
