@@ -27,3 +27,5 @@ jobs:
         run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
       - name: wasm32 build (Workers)
         run: cargo build --target wasm32-unknown-unknown -p rpl-tlog
+      - name: wasm32 build (Workers), rpl-sig
+        run: cargo build --target wasm32-unknown-unknown -p rpl-sig
