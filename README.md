@@ -13,7 +13,9 @@ The ledger guarantees **process integrity**: nobody, the operator included, can 
 
 **Specification v0.3.1, frozen (tag `spec-v0.3.1`).** It went through three cross-model review rounds (`docs/reviews/`).
 
-**Implementation:** [`crates/rpl-tlog`](crates/rpl-tlog) is the verifier library for the log (checkpoints, k-of-n witness cosignatures, the client's rollback, split-view and mirror checks, the relying party's gate, receipts), built on Cloudflare's [Azul](https://github.com/cloudflare/azul) C2SP crates. Its API is at v0.2.0 (`tlog-api-v0.2.0`); the parts still marked `todo!()` (tile reading in `tiles`) come next, with the sequencer. The formal models (Quint, then Lean) come next to it.
+**Formal models:** the transparency log's model (Quint, [`spec/quint/log.qnt`](spec/quint/log.qnt)) and its unbounded Lean proofs ([`lean/`](lean/), stdlib only: rollback and split-view detection, mirror forks, k-of-n equivocation, stall, no false alarm, and the relying party's mirror rule). The models of the ledger's own records (runs, lineage, custody, disclosure) come next.
+
+**Implementation:** [`crates/rpl-tlog`](crates/rpl-tlog) is the verifier library for the log (checkpoints, k-of-n witness cosignatures, the client's rollback, split-view and mirror checks, the relying party's gate, receipts), built on Cloudflare's [Azul](https://github.com/cloudflare/azul) C2SP crates, following the log model action for action. Its API is at v0.2.0 (`tlog-api-v0.2.0`); tile reading (`tiles`) comes next, with the sequencer.
 
 | Document | What it is |
 |---|---|
