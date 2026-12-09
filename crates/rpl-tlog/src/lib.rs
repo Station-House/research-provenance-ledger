@@ -15,8 +15,9 @@
 //! - [`witness`]: opening a checkpoint signed by the log and cosigned by at least `k` of `n`
 //!   witnesses, with fault-tolerant signature verification, key rotation, and cosignature
 //!   timestamps;
-//! - [`client`]: the verifier's state machine, one-to-one with the model's `serve`, `compare` and
-//!   `dispatch` actions (plus the compact SHA-256 mirror pin, proof planning, and overdue timer);
+//! - [`client`]: the verifier's state machine, one-to-one with the model's `serve`, `compare`,
+//!   `relyServe` and `act` actions (plus the compact SHA-256 mirror pin, proof planning, and
+//!   overdue timer);
 //! - [`time`]: what a cosigned checkpoint proves about time (the strict beacon-margin check);
 //! - [`receipt`]: signed `rpl-receipt/v1` inclusion receipts, term checks, and the maximum merge
 //!   delay;

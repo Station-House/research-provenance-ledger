@@ -12,14 +12,20 @@ depend on `propext` and `Quot.sound` only. It fails on any other axiom (`Classic
 open ProvenanceLedger.Log
 
 #print axioms log_inv
-#print axioms equiv_bound_ok
+#print axioms accepted_chain
 #print axioms log_rollback
 #print axioms log_split
 #print axioms log_mirror
+#print axioms honest_consistent
 #print axioms log_equiv
+#print axioms equiv_bound
+#print axioms equiv_bound_of_lt
+#print axioms equiv_bound_ok
 #print axioms log_stall
 #print axioms noFalseAlarm
 #print axioms relyMirrored
+#print axioms relyMirrored_now
+#print axioms rely_split
 
 open ProvenanceLedger.Merkle in
 #print axioms consistency_sound
