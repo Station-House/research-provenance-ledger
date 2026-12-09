@@ -19,8 +19,10 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (serde feature)
+        run: cargo clippy --all-targets --features serde -- -D warnings
       - name: Test
-        run: cargo test
+        run: cargo test --features serde
       - name: Docs
         run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
       - name: wasm32 build (Workers)
