@@ -26,3 +26,5 @@ jobs:
         run: cd lean && lake build --wfail
       - name: Axiom check (propext and Quot.sound only)
         run: cd lean && lake env lean -DwarningAsError=true AxiomCheck.lean
+      - name: Merkle conformance vectors are up to date with the model
+        run: cd lean && lake exe merkle-vectors --check ../crates/rpl-tlog/tests/vectors/merkle.txt
