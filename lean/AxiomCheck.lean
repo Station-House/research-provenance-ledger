@@ -1,0 +1,45 @@
+import ProvenanceLedger
+
+/-!
+# Axiom check
+
+`lake env lean AxiomCheck.lean` (after `lake build`) prints the axioms of the log's main theorems,
+then checks every theorem of the `ProvenanceLedger` modules: each may depend on `propext` and
+`Quot.sound` only. It fails on any other axiom (`Classical.choice`, `sorryAx`,
+`Lean.ofReduceBool`, …).
+-/
+
+open ProvenanceLedger.Log
+
+#print axioms log_inv
+#print axioms equiv_bound_ok
+#print axioms log_rollback
+#print axioms log_split
+#print axioms log_mirror
+#print axioms log_equiv
+#print axioms log_stall
+#print axioms noFalseAlarm
+#print axioms relyMirrored
+
+open Lean Elab Command in
+/-- Checks every theorem declared in a `ProvenanceLedger` module against the allowed axioms. -/
+elab "#check_axioms" : command => do
+  let env ← getEnv
+  let allowed : List Name := [``propext, ``Quot.sound]
+  let mut count : Nat := 0
+  let mut bad : Array String := #[]
+  for (mod, idx) in env.header.moduleNames.toList.zipIdx do
+    unless (`ProvenanceLedger).isPrefixOf mod do continue
+    for c in env.header.moduleData[idx]!.constNames do
+      let some (.thmInfo _) := env.find? c | continue
+      if c.isInternal then continue
+      count := count + 1
+      let axs ← liftCoreM (collectAxioms c)
+      for a in axs do
+        unless allowed.contains a do bad := bad.push s!"{c}: {a}"
+  if count == 0 then throwError "no theorems found"
+  unless bad.isEmpty do
+    throwError "axioms outside propext and Quot.sound:\n{String.intercalate "\n" bad.toList}"
+  logInfo m!"{count} theorems checked: propext and Quot.sound only"
+
+#check_axioms
