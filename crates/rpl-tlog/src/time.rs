@@ -7,22 +7,32 @@
 //! witness can only push the latest timestamp later, which makes [`committed_before`] fail: a
 //! liveness cost, as withholding is, never a safety one.
 
+// TODO(O23): add median `T_ckpt` and the beacon upper-bound window check once the even-count rule
+// is finalised alongside the Lean proof for O23.
+
 use crate::{UnixMillis, witness::CosignedCheckpoint};
 
-/// Whether the entries of `cp` were committed at least `margin_ms` before `deadline`, as the
-/// witnesses' clocks say: `latest cosignature timestamp + margin_ms ≤ deadline`.
+/// Whether every honest cosigner's clock at cosigning was strictly more than `margin_ms` before
+/// `deadline`.
 ///
-/// The beacon check is `committed_before(cp, round_time(r), margin)` for the first checkpoint
-/// including the record that names round `r`: a record that names a beacon round already public
-/// when it was committed fails. (SPEC §7.6 and O3 state the bound strictly, `>`; pass
-/// `margin + 1` for that form.) `None` if `cp` carries no cosignatures, which proves nothing
-/// about time (v1, unwitnessed).
+/// A C2SP `cosignature/v1` timestamp of `t` seconds means the witness's clock read in
+/// `[t · 1000, t · 1000 + 999]` ms. Taking the upper end of that second, the check is
+/// `latest_cosign_time + 999 + margin_ms < deadline` in checked arithmetic; overflow returns
+/// `Some(false)`.
+///
+/// The beacon check (SPEC §7.6, O3) is `committed_before(cp, round_time(r), margin_ms)` for the
+/// first checkpoint including the record that names round `r`, where `margin_ms` is `P_clock_skew`
+/// (or `Δ_R`). Returns `None` if `cp` carries no cosignatures, which proves nothing about time
+/// (v1, unwitnessed).
 #[must_use]
 pub fn committed_before(
     cp: &CosignedCheckpoint,
     deadline: UnixMillis,
     margin_ms: u64,
 ) -> Option<bool> {
-    cp.latest_cosign_time()
-        .map(|t| t.saturating_add(margin_ms) <= deadline)
+    cp.latest_cosign_time().map(|t| {
+        t.checked_add(999)
+            .and_then(|upper| upper.checked_add(margin_ms))
+            .is_some_and(|bound| bound < deadline)
+    })
 }

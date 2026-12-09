@@ -13,19 +13,25 @@
 //! - [`checkpoint`]: checkpoints and the consistency check between two of them (the model's
 //!   `proof(a, b)`), on top of `tlog_core`'s RFC 6962 proofs;
 //! - [`witness`]: opening a checkpoint signed by the log and cosigned by at least `k` of `n`
-//!   witnesses, with every cosignature's timestamp;
+//!   witnesses, with fault-tolerant signature verification, key rotation, and cosignature
+//!   timestamps;
 //! - [`client`]: the verifier's state machine, one-to-one with the model's `serve`, `compare` and
-//!   `dispatch` actions (plus the mirror-head pin, which the model assumes);
-//! - [`time`]: what a cosigned checkpoint proves about time (the beacon-margin check);
-//! - [`receipt`]: signed inclusion receipts and the maximum merge delay;
+//!   `dispatch` actions (plus the compact SHA-256 mirror pin, proof planning, and overdue timer);
+//! - [`time`]: what a cosigned checkpoint proves about time (the strict beacon-margin check);
+//! - [`receipt`]: signed `rpl-receipt/v1` inclusion receipts, term checks, and the maximum merge
+//!   delay;
 //! - [`mirror`]: the checkpoint mirror's interface;
 //! - [`tiles`]: reading a tiled log through any tile source;
 //! - [`api`]: the sequencer's submission API (`add-entry`);
-//! - [`memlog`]: an in-memory reference log, for tests and for conformance against the model.
+//! - [`memlog`]: an in-memory reference log, kept public as the reference fixture for tests and
+//!   conformance against the model.
 //!
-//! **Status: API skeleton** (`tlog-api-v0.1.0`). Signatures are what dependants pin to. Bodies
-//! marked `todo!()` come in later releases; the checkpoint, witness, client and time modules are
-//! implemented and tested.
+//! **Status: API v0.2.0** (`tlog-api-v0.2.0`). Signatures are what dependants pin to. The
+//! `checkpoint`, `witness`, `client`, `time`, `receipt`, and `memlog` modules are implemented and
+//! tested; tile-reading bodies in [`tiles`] marked `todo!()` come in a later release.
+//!
+//! Enable the optional `serde` feature for `Serialize` / `Deserialize` on [`ClientSnapshot`],
+//! [`Checkpoint`], [`Alarm`], and [`Receipt`].
 
 pub mod api;
 pub mod checkpoint;
@@ -37,12 +43,28 @@ pub mod tiles;
 pub mod time;
 pub mod witness;
 
+#[cfg(feature = "serde")]
+pub(crate) mod hash_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use tlog_core::Hash;
+
+    pub fn serialize<S: Serializer>(hash: &Hash, serializer: S) -> Result<S::Ok, S::Error> {
+        hash.0.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Hash, D::Error> {
+        <[u8; 32]>::deserialize(deserializer).map(Hash)
+    }
+}
+
 pub use checkpoint::{Checkpoint, verify_extends};
 pub use client::{
-    Alarm, ClientSnapshot, ClientState, CompareVerdict, ConsistencyProofs, Gate, MissingProof,
-    ProofCache, ServeOutcome,
+    Alarm, ClientSnapshot, ClientState, CompareError, CompareVerdict, ConsistencyProofs, Gate,
+    MissingProof, ProofCache, ServeOutcome,
 };
-pub use signed_note::KeyName;
+pub use receipt::{Receipt, ReceiptError, ReceiptStatus, receipt_status};
+pub use signed_note::{KeyName, NoteSigner, NoteVerifier};
+pub use tiles::TileError;
 pub use tlog_core::{EMPTY_HASH, Hash, LeafIndex, Proof, TlogError, record_hash};
 pub use witness::{CosignedCheckpoint, WitnessError, WitnessPolicy};
 

@@ -13,7 +13,7 @@ The ledger guarantees **process integrity**: nobody, the operator included, can 
 
 **Specification v0.3.1, frozen (tag `spec-v0.3.1`).** It went through three cross-model review rounds (`docs/reviews/`).
 
-**Implementation:** [`crates/rpl-tlog`](crates/rpl-tlog) is the verifier library for the log (checkpoints, k-of-n witness cosignatures, the client's rollback, split-view and mirror checks, the relying party's gate, receipts), built on Cloudflare's [Azul](https://github.com/cloudflare/azul) C2SP crates. Its API skeleton is tagged `tlog-api-v0.1.0`; the parts marked `todo!()` (tile reading, receipt signatures) come next, with the sequencer. The formal models (Quint, then Lean) come next to it.
+**Implementation:** [`crates/rpl-tlog`](crates/rpl-tlog) is the verifier library for the log (checkpoints, k-of-n witness cosignatures, the client's rollback, split-view and mirror checks, the relying party's gate, receipts), built on Cloudflare's [Azul](https://github.com/cloudflare/azul) C2SP crates. Its API is at v0.2.0 (`tlog-api-v0.2.0`); the parts still marked `todo!()` (tile reading in `tiles`) come next, with the sequencer. The formal models (Quint, then Lean) come next to it.
 
 | Document | What it is |
 |---|---|

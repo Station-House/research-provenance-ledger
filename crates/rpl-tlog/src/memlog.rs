@@ -1,5 +1,7 @@
 //! An in-memory reference log: the Merkle tree of a list of entries, with real RFC 6962 proofs.
-//! For tests and conformance against the model; not a sequencer.
+//!
+//! Kept public intentionally as the reference log fixture for tests and for conformance against
+//! the formal model (`spec/quint/log.qnt`); not a production sequencer.
 
 use tlog_core::{
     Hash, HashReader, LeafIndex, Proof, TlogError, consistency_proof, inclusion_proof, record_hash,

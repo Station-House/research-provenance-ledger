@@ -8,15 +8,22 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+serde = ["dep:serde"]
+
 [dependencies]
+base64.workspace = true
+serde = { workspace = true, optional = true }
+sha2.workspace = true
 tlog_core.workspace = true
 tlog_checkpoint.workspace = true
+tlog_cosignature.workspace = true
 signed_note.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 ed25519-dalek = "3.0.0"
-tlog_cosignature.workspace = true
 
 [lints]
 workspace = true

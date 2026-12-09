@@ -9,12 +9,14 @@ use tlog_core::{EMPTY_HASH, Hash, verify_consistency_proof};
 /// a real SHA-256 Merkle root, and the consistency relation is a checked proof
 /// ([`verify_extends`]).
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Checkpoint {
     /// The log's origin line (C2SP `tlog-checkpoint`), which names the log.
     pub origin: String,
     /// The number of entries in the tree.
     pub size: u64,
     /// The Merkle tree hash of the first `size` entries.
+    #[cfg_attr(feature = "serde", serde(with = "crate::hash_serde"))]
     pub root: Hash,
 }
 
@@ -47,14 +49,12 @@ impl Checkpoint {
 /// and the first `old.size` entries of `new`'s tree hash to `old.root`.
 ///
 /// This is the model's `proof(old, new)` (`prefixOf`). Equal sizes need equal roots and an empty
-/// proof; the empty tree is extended by every checkpoint of its log.
+/// proof; an empty tree (`size == 0`) must have root [`EMPTY_HASH`] and is extended by every valid
+/// checkpoint of its log.
 #[must_use]
 pub fn verify_extends(old: &Checkpoint, new: &Checkpoint, proof: &[Hash]) -> bool {
     if old.origin != new.origin || old.size > new.size {
         return false;
-    }
-    if old.size == new.size {
-        return proof.is_empty() && old.root == new.root;
     }
     verify_consistency_proof(proof, new.size, new.root, old.size, old.root).is_ok()
 }
