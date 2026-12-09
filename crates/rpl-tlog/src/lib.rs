@@ -4,7 +4,7 @@
 //! `signed-note`, `tlog-cosignature`), as the Research Provenance Ledger specifies it (SPEC §7)
 //! and following its log model action for action (`spec/quint/log.qnt`, with Lean proofs of
 //! rollback, split view, mirror fork, k-of-n equivocation, stall, no false alarm and the relying
-//! party's mirror gate; the model lands in this repository next).
+//! party's mirror gate; the model is in `spec/quint/` and `lean/`).
 //!
 //! Every log built on this crate stores **opaque entries**: what an entry means is the
 //! application's business (the ledger's records, or any other tenant's). The crate is
@@ -15,8 +15,9 @@
 //! - [`witness`]: opening a checkpoint signed by the log and cosigned by at least `k` of `n`
 //!   witnesses, with fault-tolerant signature verification, key rotation, and cosignature
 //!   timestamps;
-//! - [`client`]: the verifier's state machine, one-to-one with the model's `serve`, `compare` and
-//!   `dispatch` actions (plus the compact SHA-256 mirror pin, proof planning, and overdue timer);
+//! - [`client`]: the verifier's state machine, one-to-one with the model's `serve`, `compare`,
+//!   `relyServe` and `act` actions (plus the compact SHA-256 mirror pin, proof planning, and
+//!   overdue timer);
 //! - [`time`]: what a cosigned checkpoint proves about time (the strict beacon-margin check);
 //! - [`receipt`]: signed `rpl-receipt/v1` inclusion receipts, term checks, and the maximum merge
 //!   delay;
