@@ -1,0 +1,27 @@
+[package]
+name = "rpl-tlog"
+description = "Verifier library for C2SP tiled transparency logs: checkpoints, k-of-n witness cosignatures, the client's rollback, split-view and mirror checks, receipts and the relying-party gate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+tlog_core.workspace = true
+tlog_checkpoint.workspace = true
+signed_note.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+ed25519-dalek = "3.0.0"
+tlog_cosignature.workspace = true
+
+[lints]
+workspace = true
+
+# Browser and Workers builds: Azul's ed25519 stack pulls in getrandom, which needs its JS backend
+# on wasm32-unknown-unknown. This crate draws no randomness itself.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
