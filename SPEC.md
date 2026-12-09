@@ -1,6 +1,8 @@
 # Research Provenance Ledger: design specification
 
-**Version 0.3.1 (FROZEN, tag `spec-v0.3.1`) · 2026-12-05 · the CTO, with Claude (the orchestrator)**
+**Version 0.3.2 (a patch on the frozen v0.3.1, tag `spec-v0.3.1`) · 2026-12-09 · the CTO, with Claude (the orchestrator)**
+
+**v0.3.2** (D46–D49, Appendix E) comes from the first formal models. A-log is now a theorem: the log model and its unbounded Lean proofs are in this repository (O26), bridged to real Merkle proofs by O27. The beacon check reads the latest attestation time, and before partner witnesses exist, checkpoint time comes from public RFC 3161 timestamp authorities, so deployment doesn't wait on witness agreements.
 
 **Frozen by the CTO on 2026-12-05.** Changes from here on come through the formal models' findings, as patch versions. v0.1 had a cross-model review (Neon, `docs/reviews/gemini-spec-v0.1.md`), and v0.2 a confirmation round (`docs/reviews/gemini-spec-v0.2-confirm.md`); this version applies both, plus the four items from the second confirmation round (`docs/reviews/gemini-spec-v0.3-confirm.md`). Appendices B, C and D map each finding to its fix. It comes from the design brainstorm in `docs/brainstorm.html`, which keeps the decision history and diagrams. Where the two disagree, this document wins.
 
@@ -8,7 +10,7 @@
 - Rulings marked *the CTO* are decided. New proposals are marked *the orchestrator's reading* until confirmed.
 - IDs: `D` decision, `G` guarantee, `A` assumption, `X` defection, `E` disclosure rule, `O` formal obligation, `P_` parameter.
 - Every number this design introduces is a named parameter in Appendix A. **Hard bounds** are constants that no `ParamChange` can cross (§7.5).
-- **Time** always means checkpoint time `T_ckpt` (§7.2) or drand round time, never a time an operator wrote into a record.
+- **Time** always means checkpoint time `T_ckpt`, a checkpoint's latest attestation time `T_late` (both §7.2), or drand round time, never a time an operator wrote into a record.
 - **Edges point from child to parent** (`model —trained_on→ dataset`). "Descendant of X" means "reaches X by following lineage edges."
 - Sections marked **[stub]** wait on outside work and say what they wait on.
 
@@ -129,10 +131,11 @@ An unknown unknown should surface as a violated assumption.
 
 | ID | Assumption | Used by |
 |---|---|---|
-| A-log | The log is append-only and doesn't equivocate. Proved for the engine's log model; imported after that corpus freezes (D3) | G1, G3, G6, §15, §16 |
+| A-log | The log is append-only and doesn't equivocate. **Proved, no longer assumed (D46):** the log model's invariants hold on every reachable state (O26, `spec/quint/log.qnt`, `lean/ProvenanceLedger/Log.lean`), given A-hash, A-sig, A-mirror and A-witness; O27 bridges the model's ideal root to RFC 6962 proofs | G1, G3, G6, §15, §16 |
 | A-mirror | Mirrors are operated by witnesses or other independent parties; the operator has no admin or rewrite rights | G1 |
 | A-witness | Fewer than `min(2·P_k_wit − P_n_wit, P_k_wit / 2)` witnesses collude; at least `P_k_wit` are live; honest witnesses' clocks are within `P_clock_skew` of true time | G1, A-clock, O3, O15 |
 | A-clock | Checkpoint time `T_ckpt` (§7.2) is within `P_clock_skew` of true time | G6, O3, O9, O15, every deadline |
+| A-tsa | Before partner witnesses (§7.2): fewer than `P_k_tsa` of the listed timestamp authorities issue a wrong time; their clocks are within `P_clock_skew` of true time and their keys are unforgeable | O3, G6, every deadline during the timestamp-authority phase |
 | A-beacon | drand round *r* is unpredictable before its scheduled time | G3, O3, §12 |
 | A-hash, A-sig | SHA-256 is collision-resistant; signatures are unforgeable. Post-quantum migration is open (Q7) | all |
 | A-id | The identity provider is **operator-run**. Its stated Sybil cost `P_sybil` binds contributors, not the operator. Security-relevant budgets don't depend on it (D44) | XE, `P_qhold`, O5 |
@@ -156,21 +159,30 @@ An unknown unknown should surface as a violated assumption.
 - **Content lives off the log:** records carry metadata and salted content digests; payloads live in content-addressed storage. Off-log content can be taken down (erasure, legal) without breaking log consistency. The digest and the fact that it existed remain.
 - **Salting:** every commitment is `H(content ‖ metadata ‖ salt)` with a high-entropy salt sealed or kept alongside the content, so low-entropy content can't be brute-forced from its digest.
 - Signed inclusion receipts with maximum merge delay `P_mmd`. Censorship after a receipt is an attributable fault (O9a).
-- **Import plan (D3):** the log model, its non-equivocation proofs and the tlog Rust implementation move here from the consensus engine repository after that repository's proof corpus freezes. Until then, A-log.
+- **Import (D3, done in v0.3.2, D46):** the log model and its non-equivocation proofs are in `spec/quint/log.qnt` and `lean/` (O26); the verifier is `crates/rpl-tlog`, built on Cloudflare Azul's C2SP crates. The tlog Rust is built here; the consensus engine depends on it.
 
 ### 7.2 Time
 - Witnesses cosign with C2SP `cosignature/v1` timestamps, and refuse checkpoints whose claimed time is outside `P_clock_skew` of their own clock.
-- **`T_ckpt`** of a checkpoint is the median of its witness cosignature timestamps. It lies between honest timestamps whenever `2·f_wit < P_k_wit` (O23). During single-witness bootstrap, it's that witness's timestamp, and this is stated as a bootstrap residual.
+- **Attestations.** A checkpoint's time attestations are its witnesses' cosignature timestamps. **Before partner witnesses exist** (the timestamp-authority phase, D48), they are RFC 3161 timestamp tokens over the hash of the signed checkpoint note, from the authorities listed in `P_tsa_list`. A checkpoint counts only with tokens from at least `P_k_tsa` of them (A-tsa). The list changes only by `ParamChange` (§7.5), so the operator can't pick authorities checkpoint by checkpoint. Timestamp authorities attest time only: they don't check consistency, so in this phase G1 rests on clients' checkpoint caches and the mirror (§7.3).
+- **Granularity.** Cosignature timestamps are whole seconds (C2SP). A timestamp of `t` seconds means a clock reading in `[t, t + 1)`, and every check rounds in the safe direction: a lower bound on when something existed uses `t + 1 s`.
+- **`T_ckpt`** of a checkpoint is the median of its attestation times. It lies between honest timestamps whenever `2·f_wit < P_k_wit` (O23). During single-witness bootstrap, it's that witness's timestamp, and this is stated as a bootstrap residual.
+- **`T_late`** of a checkpoint is its latest attestation time. With fewer than `P_k_wit` colluding witnesses (or fewer than `P_k_tsa` faulty authorities), at least one attestation is honest, so everything in the checkpoint existed by `T_late + 1 s`. Unlike `T_ckpt`, this holds even when up to `P_k_wit − 1` signers collude; a colluder can only push `T_late` later, which makes checks fail (a liveness cost), never pass (D47).
 - A record's time is the `T_ckpt` of the first checkpoint that includes it. **No guarantee reads a time field written by the operator.**
 
 ### 7.3 Mirrors
 - Each witness publishes the checkpoints it cosigns to a mirror it operates, or to an independent append-only service. The operator has submit rights at most, and never admin rights (A-mirror).
 - The verifier CLI checks consistency proofs, pins the last mirror head it saw, and treats a checkpoint as unverified until it is mirrored, alarming after `P_seal + P_mmd`.
+- **Before partner witnesses** (D49, *the orchestrator's reading* of D48's condition that deployment never waits on partner agreements): the mirror is an operator-hosted public repository, or an existing public append-only transparency service, until independent parties operate mirrors. A client that pinned a mirror head detects a rewrite of what it saw; a first-time reader of an operator-hosted mirror can't (§21).
 
 ### 7.4 Witnesses
 - k-of-n C2SP `tlog-witness` cosigning: `P_k_wit` of `P_n_wit`, with `2·P_k_wit > P_n_wit`.
 - Two inconsistent cosigned checkpoints need the sequencer's key plus at least `2·P_k_wit − P_n_wit` witness keys. Median time needs an honest majority of signers, `2·f_wit < P_k_wit`. **So the tolerated collusion is `f_wit < min(2·P_k_wit − P_n_wit, P_k_wit / 2)`**, and liveness tolerates `P_n_wit − P_k_wit` unavailable. For example, 4-of-5 tolerates 1 colluding and 1 unavailable.
-- **Bootstrap:** one external witness plus its mirror already makes equivocation require that witness's collusion.
+- **Bootstrap**, in order:
+  1. the timestamp-authority phase (§7.2), with no witnesses;
+  2. one external witness plus its mirror, which already makes equivocation require that witness's collusion;
+  3. k-of-n.
+
+  Witnesses may come from partners or from an existing public witness network, if it accepts this log. Deployment doesn't wait on either (D48).
 
 ### 7.5 Parameter changes
 - `ParamChange` records take effect at least `P_param_delay` seals after inclusion, and `P_param_delay ≥ P_param_delay_min` is a hard bound.
@@ -180,10 +192,10 @@ An unknown unknown should surface as a violated assumption.
 
 ### 7.6 Randomness
 drand, through a two-stage seal:
-1. A record names a future round `r`, with `round_time(r) > T_ckpt(record) + P_clock_skew` and `round_time(r) ≤ T_ckpt(record) + P_beacon_lag`.
+1. A record names a future round `r`, with `round_time(r) > T_late(record) + 1 s + P_clock_skew` and `round_time(r) ≤ T_ckpt(record) + P_beacon_lag`. The lower bound reads the latest attestation (D47); the upper bound, which only limits how far ahead a record may look, reads the median.
 2. The beacon record is appended once `r` is published.
 
-Witnesses stay hash-only. **Verifiers, replayers and custodians' services reject as invalid** any record whose named round violates these bounds against its own `T_ckpt` (O3).
+Witnesses stay hash-only. **Verifiers, replayers and custodians' services reject as invalid** any record whose named round violates these bounds against its own checkpoint's `T_late` and `T_ckpt` (O3). Here `T_late(record)` and `T_ckpt(record)` are those of the first checkpoint that includes the record.
 
 ### 7.7 Triggers for replicated BFT
 Any of these is a trigger:
@@ -471,7 +483,7 @@ Quint first (bounded) for protocol behaviour, then Lean (unbounded). **Every obl
 |---|---|---|
 | O1 | Run-family completeness: a result's displayed N equals `max(Σ planned_n, number of dispatches)` under its declaration, live, including failed, overdue and never-launched slots | Quint → Lean |
 | O2 | Ordering: declaration before dispatch request before dispatch before outcome; one outcome per dispatch | Quint → Lean |
-| O3 | Unpredictability: every seed or sample beacon round `r` satisfies `round_time(r) > T_ckpt(commitment) + P_clock_skew` (and `≤ … + P_beacon_lag`), where the commitment is the irrevocable dispatch request or the outcome | Quint → Lean |
+| O3 | Unpredictability: every seed or sample beacon round `r` satisfies `round_time(r) > T_late(commitment) + 1 s + P_clock_skew` and `round_time(r) ≤ T_ckpt(commitment) + P_beacon_lag`, where the commitment is the irrevocable dispatch request or the outcome (D47) | Quint → Lean |
 | O4 | Taint is exact along taint-propagating edges, in both directions | Lean |
 | O5 | Replayer independence over key-rotation classes, within `P_lineage_excl_depth`, with the external-pool fallback | Quint → Lean |
 | O6 | Contamination: a model's training lineage (taint-propagating edges, plus trajectories from `evaluated_on`) contains no item of an **active** holdout of the target benchmark, mapped across commitment, bundle and item digests | Lean |
@@ -493,7 +505,9 @@ Quint first (bounded) for protocol behaviour, then Lean (unbounded). **Every obl
 | O21 | A plan with a dispatch request is revealed by its last outcome or `T_ckpt(dispatch_request) + P_beacon_lag + P_run_timeout[class]`; a result citing an unrevealed plan is rejected | Quint |
 | O22a | Security (unconditional): over an item set's whole lifetime, `grade` runs reaching `P_k_cust` releases number ≤ `P_qhold_global`, across all identities and whether or not results were published; at the cap, grading releases stop and the set reveals | Quint |
 | O22b | UX (conditional): whenever the fresh pool is non-empty, reaching `P_qhold_global` rotates to a fresh set; otherwise submissions run on the retired set labelled *post-budget*. No submission is refused | Quint |
-| O23 | Time accuracy: if `2·f_wit < P_k_wit`, then `T_ckpt` lies between the minimum and maximum honest cosignature timestamps | Lean |
+| O23 | Time accuracy: if `2·f_wit < P_k_wit`, then `T_ckpt` lies between the minimum and maximum honest cosignature timestamps; and if `f_wit < P_k_wit`, then `T_late` is no earlier than some honest cosignature timestamp | Lean |
+| O26 | Log integrity (G1; A-log as a theorem): the client's accepted checkpoints form a prefix chain; a rollback is alarmed; of two checked clients holding inconsistent checkpoints, one alarms; a forked mirror is alarmed; two inconsistent `P_k_wit`-cosigned checkpoints need at least `2·P_k_wit − P_n_wit` compromised witnesses; more than `P_n_wit − P_k_wit` withholding witnesses stall the log; an honest log raises no alarm; a relying party acts only on a checkpoint mirrored when it acted, on an unforked mirror | **Proved** (Quint + Lean, `spec/quint/log.qnt`, `lean/ProvenanceLedger/Log.lean`) |
+| O27 | Merkle bridge: under A-hash (domain-separated, collision-free hashing), a consistency proof accepted by the verifier (C2SP / RFC 9162, as `crates/rpl-tlog` runs it) from tree head `a` to `b` exists iff `a`'s entries are a prefix of `b`'s, and an accepted inclusion proof places exactly that entry at that index | Lean |
 | O24 | Mutually attested handoff: a solve VM encrypts its output only to a key attested by an unquarantined approved `grade` measurement for the same dispatch; a grade VM grades only an output encrypted to its attested key and signed by a solve attestation for the same dispatch | Quint |
 | O25 | Quarantine: a single-custodian quarantine blocks releases to that measurement until `P_k_cust` custodians override it; quarantines reach custodians without the sequencer | Quint |
 
@@ -522,6 +536,8 @@ Quint first (bounded) for protocol behaviour, then Lean (unbounded). **Every obl
 - TEE breaks under physical access (mitigated by D32).
 - Image flaws until revoked (A-eval-image).
 - Single-witness time during bootstrap.
+- **Timestamp-authority phase** (D48): time rests on `P_k_tsa` public timestamp authorities, not partner witnesses; the operator chooses the list, through `ParamChange`. Timestamp authorities don't check consistency.
+- **Operator-hosted mirror before partners** (D49): a first-time reader can't detect a rewrite of a mirror the operator administers; clients that pinned a head can. Closed by independent mirrors.
 - During custody bootstrap with `P_k_cust < 2`, the operator can block held-out reveals (not disclosure seals or plan seals, which are always published).
 - Results after a global-budget exhaustion with an empty fresh pool are labelled post-budget and carry no secrecy bound.
 - The operator can front-run before a receipt (XF).
@@ -574,6 +590,10 @@ Tombstones: Q1 was decided as D15; Q2 was resolved in §16; Q5 was resolved in �
 | D43 | Security and hazard seals posted under one-time keys, with sealed lineage; recipient lists committed, revealed at deadline; sensitive-run mode | the CTO (v0.2 review) |
 | D44 | Global per-benchmark held-out budget; the identity provider is acknowledged as operator-run. Condition: no meaningful friction or slowdown, so exhaustion triggers rotation, never a lockout | the CTO (v0.2 review) |
 | D45 | If the fresh pool is empty at the cap, submissions run on the retired set labelled *post-budget*; never refused | the CTO (freeze) |
+| D46 | A-log becomes a theorem: the log model and its unbounded proofs live in this repository (O26), with a Merkle bridge to real proofs (O27); this repository's copy is canonical and the consensus engine depends on it | the CTO (2026-12-09) |
+| D47 | O3's lower bound reads the latest attestation time `T_late` (plus 1 s and `P_clock_skew`), safe while fewer than `P_k_wit` witnesses collude; the upper bound and every other deadline keep the median `T_ckpt` | the CTO (2026-12-09), World A |
+| D48 | Before partner witnesses, time comes from public RFC 3161 timestamp authorities (`P_k_tsa` of `P_tsa_list`); a public witness network is tried in parallel; a self-run witness is only a fallback, stated as a residual. Condition: deploying the ledger never waits on partner agreements | the CTO (2026-12-09) |
+| D49 | Before independent mirrors, the mirror may be operator-hosted (or an existing public append-only service), stated as a residual | the orchestrator's reading of D48's condition |
 
 The v0.2 fixes to Neon's other findings are corrections consistent with these rulings (the CTO approved them as a set, 2026-12-05). Appendix B maps them. The v0.3 fixes to the confirmation round (Appendix C) are likewise corrections within these rulings. NB5's post-budget fallback was confirmed by the CTO as D45.
 
@@ -586,7 +606,9 @@ The v0.2 fixes to Neon's other findings are corrections consistent with these ru
 | `P_seal` | Ledger seal period | TBD (minutes), within `[P_seal_min, P_seal_max]` |
 | `P_seal_min` / `P_seal_max` | **Hard bounds** on `P_seal` | TBD |
 | `P_mmd` | Maximum merge delay | TBD |
-| `P_clock_skew` | Allowed witness clock skew | TBD (seconds) |
+| `P_clock_skew` | Allowed clock skew of witnesses and timestamp authorities | TBD (seconds) |
+| `P_tsa_list` | Public RFC 3161 timestamp authorities used before partner witnesses (D48) | TBD; changes only by `ParamChange` |
+| `P_k_tsa` | Timestamp tokens a checkpoint needs in the timestamp-authority phase | TBD, at least 2 |
 | `P_beacon_lag` | Furthest future beacon round a record may name | TBD |
 | `P_param_delay` | Seals before a parameter change takes effect | TBD, ≥ `P_param_delay_min` |
 | `P_param_delay_min` | **Hard bound** on `P_param_delay` | TBD |
@@ -676,3 +698,14 @@ The v0.2 fixes to Neon's other findings are corrections consistent with these ru
 | NNm1 O18 under one-time keys; O12 time ordering | O18 detection at reveal; O12 uses checkpoint sequence numbers |
 
 Neon's verdict on v0.3: once these four land, freeze and start the Quint models; no further design review round is needed. **The CTO signed off on the NB5 fallback (D45) and froze v0.3.1 on 2026-12-05.**
+
+## Appendix E: v0.3.2 changes (from the first formal models)
+
+| Change | Where | Decision |
+|---|---|---|
+| A-log proved: the log model and its unbounded Lean proofs are in this repository | §6, §7.1, O26 | D46 |
+| Merkle bridge to RFC 6962 proofs added as an obligation | O27 | D46 |
+| O3's lower bound reads `T_late`; `T_late` defined; whole-second rounding stated | §7.2, §7.6, O3, O23, conventions | D47 |
+| Timestamp-authority phase before partner witnesses; `A-tsa`; `P_tsa_list`, `P_k_tsa` | §6, §7.2, §7.4, §21, Appendix A | D48 |
+| Operator-hosted mirror before independent mirrors, as a residual | §7.3, §21 | D49 |
+
