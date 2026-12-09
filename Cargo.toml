@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = ["crates/rpl-tlog"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/Station-House/research-provenance-ledger"
+authors = ["The Research Provenance Ledger Authors"]
+
+# Cloudflare Azul's C2SP crates (BSD-3-Clause). Version 0.4.0 isn't on crates.io, so they're pinned
+# to one commit; bump the rev deliberately, never float it.
+[workspace.dependencies]
+base64 = "0.22"
+serde = { version = "1.0", features = ["derive"] }
+sha2 = "0.11"
+tlog_core = { git = "https://github.com/cloudflare/azul", rev = "21edb38f86711e82ae70872eda15037e7f4a2c2d" }
+tlog_checkpoint = { git = "https://github.com/cloudflare/azul", rev = "21edb38f86711e82ae70872eda15037e7f4a2c2d" }
+tlog_cosignature = { git = "https://github.com/cloudflare/azul", rev = "21edb38f86711e82ae70872eda15037e7f4a2c2d" }
+signed_note = { git = "https://github.com/cloudflare/azul", rev = "21edb38f86711e82ae70872eda15037e7f4a2c2d" }
+thiserror = "2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
