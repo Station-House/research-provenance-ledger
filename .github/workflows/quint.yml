@@ -1,0 +1,26 @@
+name: Quint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Quint
+        run: npm i -g @informalsystems/quint@0.35.0
+      - name: Typecheck
+        run: cd spec/quint && quint typecheck log.qnt
+      # `quint test` runs on Quint's default Rust backend
+      - name: Test every module
+        run: |
+          cd spec/quint
+          for m in log log_k1 log_v2 log_rely; do
+            quint test --main="$m" log.qnt
+          done

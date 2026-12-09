@@ -11,7 +11,7 @@ The ledger guarantees **process integrity**: nobody, the operator included, can 
 
 ## Status
 
-**Specification v0.3.1, frozen (tag `spec-v0.3.1`).** It went through three cross-model review rounds (`docs/reviews/`). Formal models are next; nothing is implemented yet.
+**Specification v0.3.1, frozen (tag `spec-v0.3.1`).** It went through three cross-model review rounds (`docs/reviews/`). Formal models are next; nothing is implemented yet. The log model (Quint) and its unbounded Lean proofs are in [`spec/quint/`](spec/quint/) and [`lean/`](lean/).
 
 | Document | What it is |
 |---|---|
