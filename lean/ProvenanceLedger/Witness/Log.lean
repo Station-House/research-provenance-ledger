@@ -107,6 +107,16 @@ def splitHalfSt : State := runFrom init0
    .compare 2]
 theorem splitHalfReach : Reachable 3 splitHalfSt := reach_run (.init _ _) (by decide)
 
+/-- `log.qnt`'s `wit_splitUnmirrored`: only client 2's view is mirrored, both clients compare;
+only client 1 alarms (client 2 does not), showing `log_split`'s disjunction cannot be strengthened
+to a conjunction. -/
+def splitOneAlarmSt : State := runFrom init0
+  [.extend [] 0, .fork [0] 0 1, .sign [0], .sign [1], .serve 1 c0, .serve 2 c1, .publish c1,
+   .compare 2, .compare 1]
+theorem splitOneAlarmReach : Reachable 3 splitOneAlarmSt := reach_run (.init _ _) (by decide)
+#guard splitOneAlarmSt.alarm 1 && !splitOneAlarmSt.alarm 2 &&
+  !(c0 ∈ splitOneAlarmSt.mirror)
+
 /-- `mirrorForkTest`: client 1 holds `[0]`, mirrored and consistent with every mirrored
 checkpoint, but the mirror holds `[0, 0]` and `[0, 1]`: comparing alarms. -/
 def mirrorForkSt : State := runFrom init0
@@ -135,9 +145,7 @@ which stays at three. -/
 def equivTwoSt : State := runFrom (initWithW (· < 2) (fun _ => false)) (forkActs ++
   [.cosign 0 c0, .cosign 1 c0, .cosign 2 c0, .cosign 3 c0, .cosign 0 c1, .cosign 1 c1,
    .cosign 4 c1])
-#guard runOk 5 (initWithW (· < 2) (fun _ => false)) (forkActs ++
-  [.cosign 0 c0, .cosign 1 c0, .cosign 2 c0, .cosign 3 c0, .cosign 0 c1, .cosign 1 c1,
-   .cosign 4 c1])
+theorem equivTwoReach : Reachable 5 equivTwoSt := reach_run (.init _ _) (by decide)
 #guard cnt 5 (cosigners equivTwoSt c1) == 3 && !decide (Enabled 5 equivTwoSt (.cosign 2 c1))
 
 /-- `stallTest`: witnesses 3 and 4 withhold; the other three cosign `[0]`, which stays below 4. -/
@@ -176,6 +184,30 @@ def actSt : State := runFrom init0
   [.extend [] 0, .sign [0], .relyServe c0, .extend [0] 0, .sign [0, 0], .publish c00, .act]
 theorem actReach : Reachable 1 actSt := reach_run (.init _ _) (by decide)
 #guard actSt.acted && actSt.relyWaited
+
+/-- The relying party was served `[0]`, which is not mirrored yet (has not acted). -/
+def relyWaitSt : State := runFrom init0 [.extend [] 0, .sign [0], .relyServe c0]
+theorem relyWaitReach : Reachable 1 relyWaitSt := reach_run (.init _ _) (by decide)
+
+/-- The relying party acted on `[0]` (mirrored); client 1 holds `[1]` and compared (alarm). -/
+def relySplitSt : State := runFrom init0
+  (forkActs ++ [.relyServe c0, .publish c0, .act, .serve 1 c1, .compare 1])
+theorem relySplitReach : Reachable 1 relySplitSt := reach_run (.init _ _) (by decide)
+
+/-- The relying party holds `[0]` (not acted); client 1 holds `[1]` (mirrored) and compared cleanly. -/
+def relyUnactedSt : State := runFrom init0
+  (forkActs ++ [.relyServe c0, .serve 1 c1, .publish c1, .compare 1])
+theorem relyUnactedReach : Reachable 1 relyUnactedSt := reach_run (.init _ _) (by decide)
+
+/-- The relying party acted on `[0]` (mirrored); client 1 holds `[1]` but has not compared yet. -/
+def relyUncheckedSt : State := runFrom init0
+  (forkActs ++ [.relyServe c0, .publish c0, .act, .serve 1 c1])
+theorem relyUncheckedReach : Reachable 1 relyUncheckedSt := reach_run (.init _ _) (by decide)
+
+/-- Honest run: relying party acted on `[0]`, client 1 holds `[0]` and compared cleanly. -/
+def relyHonestSt : State := runFrom init0
+  [.extend [] 0, .sign [0], .relyServe c0, .publish c0, .act, .serve 1 c0, .compare 1]
+theorem relyHonestReach : Reachable 1 relyHonestSt := reach_run (.init _ _) (by decide)
 
 /-- `log.qnt`'s `wit_actChain`: the relying party acts with `[0]` and `[0, 0]` both mirrored
 (`actLen = 2`), two distinct checkpoints on one chain. -/
@@ -418,6 +450,12 @@ theorem log_split.wit : splitSt.alarm 1 = true ∨ splitSt.alarm 2 = true :=
   log_split (x := c0) (y := c1) splitReach (by decide) (by decide) (by decide) (by decide)
     (by decide)
 
+/-- `wit_splitUnmirrored`: only client 2's view is mirrored, so only client 1 alarms (`∧` would
+fail). -/
+theorem log_split.wit_one_alarm : splitOneAlarmSt.alarm 1 = true ∨ splitOneAlarmSt.alarm 2 = true :=
+  log_split (x := c0) (y := c1) splitOneAlarmReach (by decide) (by decide) (by decide) (by decide)
+    (by decide)
+
 theorem log_split.drop_h : ¬ weaken% log_split h := by
   intro h
   have := h (N := 0) (s := badSt) (c1 := 0) (c2 := 0) (x := c0) (y := c1) (by decide) (by decide)
@@ -580,7 +618,8 @@ theorem noFalseAlarm.drop_hcons : ¬ weaken% noFalseAlarm hcons := by
   revert this; decide
 
 /-- `actDelayedTest`. -/
-theorem relyMirrored.wit : actSt.relyCp ≠ GENESIS ∧ mirrored actSt actSt.relyCp ∧
+theorem relyMirrored.wit : actSt.relyCp ≠ GENESIS ∧
+    (∃ m ∈ actSt.mirror.take actSt.actLen.toNat, prefixOf actSt.relyCp m) ∧
     0 ≤ actSt.actLen ∧
     ∀ m ∈ actSt.mirror.take actSt.actLen.toNat,
       ∀ m' ∈ actSt.mirror.take actSt.actLen.toNat, consistent m m' :=
@@ -589,7 +628,8 @@ theorem relyMirrored.wit : actSt.relyCp ≠ GENESIS ∧ mirrored actSt actSt.rel
 /-- `wit_actChain`: the fork clause over `[0]` and `[0, 0]`, two distinct mirrored
 checkpoints (`actLen = 2`). -/
 theorem relyMirrored.wit_chain : actChainSt.relyCp ≠ GENESIS ∧
-    mirrored actChainSt actChainSt.relyCp ∧ 0 ≤ actChainSt.actLen ∧
+    (∃ m ∈ actChainSt.mirror.take actChainSt.actLen.toNat, prefixOf actChainSt.relyCp m) ∧
+    0 ≤ actChainSt.actLen ∧
     ∀ m ∈ actChainSt.mirror.take actChainSt.actLen.toNat,
       ∀ m' ∈ actChainSt.mirror.take actChainSt.actLen.toNat, consistent m m' :=
   relyMirrored actChainReach (by decide)
@@ -604,6 +644,55 @@ theorem relyMirrored.drop_hd : ¬ weaken% relyMirrored hd := by
   have := (h (N := 0) (s := init0) (.init _ _)).1
   revert this; decide
 
+theorem relyMirrored_now.wit : mirrored actSt actSt.relyCp :=
+  relyMirrored_now actReach (by decide)
+
+theorem relyMirrored_now.drop_h : ¬ weaken% relyMirrored_now h := by
+  intro h
+  have := h (N := 0) (s := { badSt with relyCp := c0, mirror := [] }) (by decide)
+  revert this; decide
+
+theorem relyMirrored_now.drop_hd : ¬ weaken% relyMirrored_now hd := by
+  intro h
+  have := h (N := 1) (s := relyWaitSt) relyWaitReach
+  revert this; decide
+
+/-- Relying party acted on `[0]`, client 1 holds `[1]` and compared: client 1 alarmed. -/
+theorem rely_split.wit : relySplitSt.alarm 1 = true :=
+  rely_split (x := c1) relySplitReach (by decide) (by decide) (by decide) (by decide)
+
+theorem rely_split.drop_h : ¬ weaken% rely_split h := by
+  intro h
+  have := h (N := 0) (s := { badSt with relyCp := c0 }) (c := 0) (x := c1)
+    (by decide) (by decide) (by decide) (by decide)
+  revert this; decide
+
+/-- Relying party has not acted: client 1 compared cleanly with `[1]` mirrored. -/
+theorem rely_split.drop_hd : ¬ weaken% rely_split hd := by
+  intro h
+  have := h (N := 1) (s := relyUnactedSt) (c := 1) (x := c1) relyUnactedReach
+    (by decide) (by decide) (by decide)
+  revert this; decide
+
+/-- Client 1 has not compared yet: no alarm. -/
+theorem rely_split.drop_hc : ¬ weaken% rely_split hc := by
+  intro h
+  have := h (N := 1) (s := relyUncheckedSt) (c := 1) (x := c1) relyUncheckedReach
+    (by decide) (by decide) (by decide)
+  revert this; decide
+
+theorem rely_split.drop_hx : ¬ weaken% rely_split hx := by
+  intro h
+  have := h (N := 1) (s := relyHonestSt) (c := 1) (x := c1) relyHonestReach
+    (by decide) (by decide) (by decide)
+  revert this; decide
+
+theorem rely_split.drop_hxy : ¬ weaken% rely_split hxy := by
+  intro h
+  have := h (N := 1) (s := relyHonestSt) (c := 1) (x := c0) relyHonestReach
+    (by decide) (by decide) (by decide)
+  revert this; decide
+
 theorem log_inv.wit : inv 3 2 splitSt := log_inv splitReach
 
 theorem log_inv.drop_h : ¬ weaken% log_inv h := by
@@ -613,20 +702,20 @@ theorem log_inv.drop_h : ¬ weaken% log_inv h := by
 
 /-! ## SPEC §7.4's witness constraint -/
 
-/-- SPEC §7.4's 4-of-5, tolerating one colluding and one unavailable witness. -/
+/-- SPEC §7.4's 4-of-5 example, tolerating one colluding and one unavailable witness. -/
 def witness4of5 : WitnessParams := ⟨5, 4, 1, 1⟩
 
 -- Each clause of `WitnessOk` but `2k > n` (implied by `f < 2k − n`,
--- `WitnessOk_majority_redundant`) fails alone: `1 ≤ f`, `f < 2k − n`, `2f < k`, `k + g ≤ n`.
+-- `WitnessOk_majority_redundant`) fails alone: `f < 2k − n`, `2f < k`, `k + g ≤ n`.
 def clauses (w : WitnessParams) : List Bool :=
-  [decide (w.n < 2 * w.k), decide (1 ≤ w.f), decide (w.f < 2 * w.k - w.n), decide (2 * w.f < w.k),
+  [decide (w.n < 2 * w.k), decide (w.f < 2 * w.k - w.n), decide (2 * w.f < w.k),
    decide (w.k + w.g ≤ w.n)]
-#guard WitnessOk witness4of5 && clauses witness4of5 == [true, true, true, true, true]
-#guard !WitnessOk ⟨5, 4, 0, 1⟩ && clauses ⟨5, 4, 0, 1⟩ == [true, false, true, true, true]
-#guard !WitnessOk ⟨5, 3, 1, 1⟩ && clauses ⟨5, 3, 1, 1⟩ == [true, true, false, true, true]
-#guard !WitnessOk ⟨5, 4, 2, 1⟩ && clauses ⟨5, 4, 2, 1⟩ == [true, true, true, false, true]
-#guard !WitnessOk ⟨5, 4, 1, 2⟩ && clauses ⟨5, 4, 1, 2⟩ == [true, true, true, true, false]
-#guard !WitnessOk ⟨3, 2, 1, 1⟩ && clauses ⟨3, 2, 1, 1⟩ == [true, true, false, false, true]
+#guard WitnessOk witness4of5 && clauses witness4of5 == [true, true, true, true]
+#guard WitnessOk ⟨1, 1, 0, 0⟩ && clauses ⟨1, 1, 0, 0⟩ == [true, true, true, true]
+#guard !WitnessOk ⟨5, 3, 1, 1⟩ && clauses ⟨5, 3, 1, 1⟩ == [true, false, true, true]
+#guard !WitnessOk ⟨5, 4, 2, 1⟩ && clauses ⟨5, 4, 2, 1⟩ == [true, true, false, true]
+#guard !WitnessOk ⟨5, 4, 1, 2⟩ && clauses ⟨5, 4, 1, 2⟩ == [true, true, true, false]
+#guard !WitnessOk ⟨3, 2, 1, 1⟩ && clauses ⟨3, 2, 1, 1⟩ == [true, false, false, true]
 
 theorem ok_WitnessOk.wit : witness4of5.f + 1 ≤ 2 * witness4of5.k - witness4of5.n ∧
     2 * witness4of5.f < witness4of5.k ∧ witness4of5.k + witness4of5.g ≤ witness4of5.n :=
@@ -641,13 +730,14 @@ theorem WitnessOk_majority_redundant.wit : witness4of5.n < 2 * witness4of5.k :=
 theorem WitnessOk_majority_redundant.drop_h : ¬ weaken% WitnessOk_majority_redundant h := by
   intro h; have := h ⟨3, 1, 0, 0⟩; revert this; decide
 
-/-- At SPEC §7.4's 4-of-5, three compromised witnesses equivocate (`equivThreeTest`): more than
-`f = 1`. -/
+/-- At SPEC §7.4's 4-of-5 example, three compromised witnesses equivocate (`equivThreeTest`): more
+than `f = 1`. -/
 theorem equiv_bound_ok.wit : witness4of5.f < cnt witness4of5.n equivThreeSt.compromised :=
   equiv_bound_ok (x := c0) (y := c1) (by decide) equivThreeReach (by decide) (by decide) (by decide)
 
 /-- `equivNoKeyTest` (`log_k1`): at 1-of-2, which fails `WitnessOk`, two honest witnesses
-equivocate. -/
+equivocate. This drops the bundled `WitnessOk` predicate; see `equiv_bound_of_lt` below for the
+minimal-hypothesis form (`f < 2k − n` alone). -/
 theorem equiv_bound_ok.drop_hw : ¬ weaken% equiv_bound_ok hw := by
   intro h
   have := h (w := ⟨2, 1, 0, 0⟩) (s := equivNoKeySt) (x := c0) (y := c1) equivNoKeyReach

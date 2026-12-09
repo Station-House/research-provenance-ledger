@@ -12,14 +12,20 @@ then checks every theorem of the `ProvenanceLedger` modules: each may depend on 
 open ProvenanceLedger.Log
 
 #print axioms log_inv
-#print axioms equiv_bound_ok
+#print axioms accepted_chain
 #print axioms log_rollback
 #print axioms log_split
 #print axioms log_mirror
+#print axioms honest_consistent
 #print axioms log_equiv
+#print axioms equiv_bound
+#print axioms equiv_bound_of_lt
+#print axioms equiv_bound_ok
 #print axioms log_stall
 #print axioms noFalseAlarm
 #print axioms relyMirrored
+#print axioms relyMirrored_now
+#print axioms rely_split
 
 open Lean Elab Command in
 /-- Checks every theorem declared in a `ProvenanceLedger` module against the allowed axioms. -/

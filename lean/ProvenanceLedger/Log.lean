@@ -7,8 +7,10 @@ bound on the run's length, the histories' lengths, the number of branches, clien
 entries, or the witness parameters `N` and `K` (Quint's instances bound all of these, and its
 simulator samples them). This is the model behind SPEC §6's A-log.
 
-"v1" below is the log without witnesses (the sequencer's signature, the clients' consistency
-checks and the mirror, §7.3); "v2" adds k-of-n witness cosignatures (§7.4).
+Two model layers are checked (not SPEC §5's RPL v1): the **unwitnessed layer** (labelled v1 below:
+the sequencer's signature, the clients' consistency checks and the mirror, §7.3) and the
+**witnessed layer** (v2: adding k-of-n witness cosignatures, §7.4). See `spec/quint/README.md`
+("Assumptions and scope") for the full mapping to SPEC §6 assumptions and out-of-model items.
 
 ## The model (`logCore`, read literally)
 
@@ -44,7 +46,7 @@ checks and the mirror, §7.3); "v2" adds k-of-n witness cosignatures (§7.4).
 | `inv_equiv` | `log_equiv` (first conjunct), `honest_consistent` (second conjunct) | full |
 | `inv_noFalseAlarm` | `noFalseAlarm` | full |
 | `inv_v2_stall` | `log_stall` | full |
-| `inv_relyMirrored` | `relyMirrored` (its four clauses) | full |
+| `inv_relyMirrored` | `relyMirrored` (its four clauses, scoped to `mirror.take actLen`), `relyMirrored_now`, `rely_split` (relying party vs. checked client) | full |
 | `inv` | `log_inv` (the seven conjuncts, stated as `log.qnt` states them: `inv_rollback` …) | full |
 
 The step lemmas behind them: `chain_append` (accepting, or an honest witness cosigning, a
@@ -68,9 +70,9 @@ with Quint is **the model's fidelity**: that these actions are `log.qnt`'s (its 
 simulation exercise them, and `Witness/Log.lean` replays `rollbackTest`,
 `intermediateVerifiedTest`, `splitTest`, `mirrorForkTest`, `equivThreeTest`, `equivTwoTest`,
 `stallTest`, `equivNoKeyTest` and `actDelayedTest` here, and checks `actWithheldTest` and
-`actForkedTest` on `Enabled`: all eleven of `log.qnt`'s `run` tests), and the timing the model
-assumes rather than models (the CLI's alarm when the mirror doesn't reach a checkpoint within
-`P_seal + P_mmd`, §7.3). Parameter changes (§7.5) are not part of this model, as in `log.qnt`.
+`actForkedTest` on `Enabled`: all eleven of `log.qnt`'s `run` tests). Out-of-model assumptions
+(timing `P_seal + P_mmd`, proof withholding, receipts, O23 median time, §7.5 parameter changes,
+persistent client cache) are listed in `spec/quint/README.md` ("Assumptions and scope").
 
 ## How the statements read Quint's integers
 
@@ -423,7 +425,9 @@ def inv_v2_stall (N K : Nat) (s : State) : Prop :=
 
 /-- `inv_relyMirrored`. -/
 def inv_relyMirrored (s : State) : Prop :=
-  s.acted = true → s.relyCp ≠ GENESIS ∧ mirrored s s.relyCp ∧ 0 ≤ s.actLen ∧
+  s.acted = true → s.relyCp ≠ GENESIS ∧
+    (∃ i, ∃ (hi : i < s.mirror.length), (i : Int) < s.actLen ∧ prefixOf s.relyCp s.mirror[i]) ∧
+    0 ≤ s.actLen ∧
     ∀ i j (hi : i < s.mirror.length) (hj : j < s.mirror.length),
       (i : Int) < s.actLen → (j : Int) < s.actLen → consistent s.mirror[i] s.mirror[j]
 
@@ -456,7 +460,8 @@ structure Inv (s : State) : Prop where
   cosIss : ∀ wi, ∀ x ∈ s.cosigned wi, x ∈ s.issued
   cosChain : ∀ wi, s.compromised wi = false → (s.cosigned wi).Pairwise prefixOf
   cosWithheld : ∀ wi, s.withheld wi = true → s.cosigned wi = [GENESIS]
-  rely : s.acted = true → s.relyCp ≠ GENESIS ∧ mirrored s s.relyCp ∧ 0 ≤ s.actLen ∧
+  rely : s.acted = true → s.relyCp ≠ GENESIS ∧
+    (∃ m ∈ s.mirror.take s.actLen.toNat, prefixOf s.relyCp m) ∧ 0 ≤ s.actLen ∧
     s.actLen.toNat ≤ s.mirror.length ∧
     ∀ m ∈ s.mirror.take s.actLen.toNat, ∀ m' ∈ s.mirror.take s.actLen.toNat, consistent m m'
 
@@ -503,7 +508,6 @@ theorem Inv.step {N : Nat} {s : State} {a : Action} (hI : Inv s) (he : Enabled N
   | publish cp =>
     have tk : ∀ k, k ≤ s.mirror.length → (s.mirror ++ [cp]).take k = s.mirror.take k :=
       fun k hk => List.take_append_of_le_length hk
-    have hs : ∀ x ∈ s.mirror, x ∈ s.mirror ++ [cp] := fun x hx => List.mem_append_left _ hx
     simp only [apply]
     refine ⟨hI.wf, hI.heldIss, hI.heldNe, hI.heldChain, hI.seenLe, ?_, ?_, ?_, ?_, hI.alarmWhy,
       hI.cosIss, hI.cosChain, hI.cosWithheld, ?_⟩
@@ -519,8 +523,9 @@ theorem Inv.step {N : Nat} {s : State} {a : Action} (hI : Inv s) (he : Enabled N
       simp only [tk _ (hI.cmpLe c)]
       exact hI.forkAlarm c
     · intro hd
-      obtain ⟨h1, ⟨m, hm, hpm⟩, h3, h4, h5⟩ := hI.rely hd
-      refine ⟨h1, ⟨m, hs m hm, hpm⟩, h3, ?_, ?_⟩
+      obtain ⟨h1, h2, h3, h4, h5⟩ := hI.rely hd
+      refine ⟨h1, ?_, h3, ?_, ?_⟩
+      · simp only [tk _ h4]; exact h2
       · simp only [List.length_append]; omega
       · simp only [tk _ h4]; exact h5
   | serve c cp =>
@@ -703,10 +708,11 @@ theorem Inv.step {N : Nat} {s : State} {a : Action} (hI : Inv s) (he : Enabled N
   | act =>
     obtain ⟨h1, _, h3, h4⟩ := he
     refine ⟨hI.1, hI.2, hI.3, hI.4, hI.5, hI.6, hI.7, hI.8, hI.9, hI.10, hI.11,
-      hI.12, hI.13, fun _ => ⟨h1, h3, by simp [apply], by simp [apply], ?_⟩⟩
-    simp only [apply, Int.toNat_natCast, List.take_length]
-    intro m hm m' hm'
-    exact Decidable.byContradiction fun h => h4 ⟨m, hm, m', hm', h⟩
+      hI.12, hI.13, fun _ => ⟨h1, ?_, by simp [apply], by simp [apply], ?_⟩⟩
+    · simp only [apply, Int.toNat_natCast, List.take_length]; exact h3
+    · simp only [apply, Int.toNat_natCast, List.take_length]
+      intro m hm m' hm'
+      exact Decidable.byContradiction fun h => h4 ⟨m, hm, m', hm', h⟩
 
 /-- Every reachable state satisfies `Inv`. -/
 theorem reachable_inv {N : Nat} {s : State} (h : Reachable N s) : Inv s := by
@@ -806,14 +812,49 @@ theorem noFalseAlarm {N : Nat} {s : State} (h : Reachable N s)
     obtain ⟨x, hx, y, hy, hn⟩ := (reachable_inv h).alarmWhy c ha
     exact absurd (hcons x hx y hy) hn
 
-/-- The relying party (`inv_relyMirrored`, its four clauses): it acted only on a mirrored
-checkpoint, having recorded the mirror's length (`0 ≤ actLen`), and the mirror held no two
-inconsistent checkpoints when it did. -/
+/-- The relying party (`inv_relyMirrored`, its four clauses): it acted only on a checkpoint
+covered by the mirror prefix it saw when it acted (`mirror.take actLen`), having recorded that
+length (`0 ≤ actLen`), and that prefix held no two inconsistent checkpoints. -/
 theorem relyMirrored {N : Nat} {s : State} (h : Reachable N s) (hd : s.acted = true) :
-    s.relyCp ≠ GENESIS ∧ mirrored s s.relyCp ∧ 0 ≤ s.actLen ∧
+    s.relyCp ≠ GENESIS ∧ (∃ m ∈ s.mirror.take s.actLen.toNat, prefixOf s.relyCp m) ∧
+      0 ≤ s.actLen ∧
       ∀ m ∈ s.mirror.take s.actLen.toNat, ∀ m' ∈ s.mirror.take s.actLen.toNat, consistent m m' :=
   have r := (reachable_inv h).rely hd
   ⟨r.1, r.2.1, r.2.2.1, r.2.2.2.2⟩
+
+/-- Corollary of `relyMirrored`: once the relying party has acted, its checkpoint is still covered
+by the current mirror (`mirrored s s.relyCp`). -/
+theorem relyMirrored_now {N : Nat} {s : State} (h : Reachable N s) (hd : s.acted = true) :
+    mirrored s s.relyCp := by
+  obtain ⟨_, ⟨m, hm, hp⟩, _, _⟩ := relyMirrored h hd
+  exact ⟨m, List.take_subset _ _ hm, hp⟩
+
+/-- **Relying party vs. client**: if the relying party acted on `relyCp` and a checked client
+holds a checkpoint inconsistent with `relyCp`, that client has raised the alarm. -/
+theorem rely_split {N : Nat} {s : State} {c : Nat} {x : Cp} (h : Reachable N s)
+    (hd : s.acted = true) (hc : s.checked c = true) (hx : x ∈ s.held c)
+    (hxy : ¬ consistent s.relyCp x) : s.alarm c = true := by
+  have hI := reachable_inv h
+  cases ha : s.alarm c with
+  | true => rfl
+  | false =>
+    exfalso
+    obtain ⟨_, ⟨m1, hm1, hp1⟩, _, _, hrm⟩ := hI.rely hd
+    obtain ⟨⟨m2, hm2, hp2⟩, hcm⟩ := hI.verified c hc ha
+    have hx' := prefixOf_trans
+      (le_last (hI.heldChain c) (fun z hz => hI.wf z (hI.heldIss c z hz)) hx) hp2
+    -- core's `List.take_subset_take_left` depends on `Classical.choice`
+    have sub : ∀ {i j : Nat} {m : Cp}, i ≤ j → m ∈ s.mirror.take i → m ∈ s.mirror.take j :=
+      fun {i j m} hle hm => by
+        rw [← Nat.min_eq_left hle, ← List.take_take] at hm
+        exact List.take_subset _ _ hm
+    have hm : consistent m1 m2 := by
+      rcases Nat.le_total s.actLen.toNat (s.cmpLen c).toNat with hle | hle
+      · exact hcm m1 (sub hle hm1) m2 hm2
+      · exact hrm m1 hm1 m2 (sub hle hm2)
+    rcases hm with hm | hm
+    · exact hxy (prefix_chain (prefixOf_trans hp1 hm) hx')
+    · exact hxy (prefix_chain hp1 (prefixOf_trans hx' hm))
 
 /-- **The log's invariant** (`log.qnt`'s `inv`): every reachable state satisfies the seven
 conjuncts, as `log.qnt` states them. -/
@@ -838,8 +879,14 @@ theorem log_inv {N K : Nat} {s : State} (h : Reachable N s) : inv N K s := by
     · exact Or.inl hg
     · exact Or.inr (log_stall h (by omega) hg)
   · intro hd
-    obtain ⟨h1, h2, h3, h4⟩ := relyMirrored h hd
-    exact ⟨h1, h2, h3, fun i j hi hj hid hjd =>
+    obtain ⟨h1, ⟨m, hm, hp⟩, h3, h4⟩ := relyMirrored h hd
+    obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.1 hm
+    have hlen : (s.mirror.take s.actLen.toNat).length = min s.actLen.toNat s.mirror.length :=
+      List.length_take
+    have him : i < s.mirror.length := by omega
+    have hiact : (i : Int) < s.actLen := by omega
+    rw [List.getElem_take] at hp
+    exact ⟨h1, ⟨i, him, hiact, hp⟩, h3, fun i j hi hj hid hjd =>
       h4 _ (memTake _ _ i hi (by omega)) _ (memTake _ _ j hj (by omega))⟩
 
 /-! ## SPEC §7.4's witness constraint -/
@@ -853,11 +900,12 @@ structure WitnessParams where
   g : Nat   -- unavailable witnesses tolerated (liveness)
 deriving Repr, DecidableEq
 
-/-- SPEC §7.4: `2k > n`, `1 ≤ f`, `f < 2k − n` (equivocation needs more than f keys),
+/-- SPEC §7.4: `2k > n`, `f < 2k − n` (equivocation needs more than f keys),
 `2f < k` (the median cosignature time is between honest ones, O23), `n − k ≥ g` (as `k + g ≤ n`,
-the integer reading: with `k > n` no checkpoint gathers `k` cosignatures, whatever `g` is). -/
+the integer reading: with `k > n` no checkpoint gathers `k` cosignatures, whatever `g` is).
+Allows `f = 0` (the bootstrap case, 1-of-1). -/
 def WitnessOk (w : WitnessParams) : Bool :=
-  decide (w.n < 2 * w.k) && decide (1 ≤ w.f) && decide (w.f < 2 * w.k - w.n) &&
+  decide (w.n < 2 * w.k) && decide (w.f < 2 * w.k - w.n) &&
     decide (2 * w.f < w.k) && decide (w.k + w.g ≤ w.n)
 
 /-- What `WitnessOk` gives: two inconsistent checkpoints, each with `k` cosignatures, share at
@@ -868,15 +916,18 @@ theorem ok_WitnessOk {w : WitnessParams} (h : WitnessOk w = true) :
     w.f + 1 ≤ 2 * w.k - w.n ∧ 2 * w.f < w.k ∧ w.k + w.g ≤ w.n := by
   unfold WitnessOk at h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-  obtain ⟨⟨⟨⟨_, _⟩, h3⟩, h4⟩, h5⟩ := h
-  exact ⟨by omega, h4, h5⟩
+  obtain ⟨⟨⟨_, h2⟩, h3⟩, h4⟩ := h
+  exact ⟨by omega, h3, h4⟩
 
 /-- `2k > n` follows from `f < 2k − n`, so it is never the only clause of `WitnessOk` that
 fails. -/
 theorem WitnessOk_majority_redundant (w : WitnessParams) (h : w.f < 2 * w.k - w.n) :
     w.n < 2 * w.k := by omega
 
-/-- SPEC §7.4's 4-of-5: one colluding and one unavailable witness tolerated. -/
+/-- SPEC §7.4's bootstrap case (1-of-1): equivocation requires that witness's collusion (`f = 0`). -/
+theorem witnessOk_bootstrap : WitnessOk ⟨1, 1, 0, 0⟩ = true := by decide
+
+/-- SPEC §7.4's 4-of-5 example: one colluding and one unavailable witness tolerated. -/
 theorem witnessOk_4of5 : WitnessOk ⟨5, 4, 1, 1⟩ = true := by decide
 
 /-- 4-of-5 can't tolerate two colluding witnesses: `2f < k` fails, so two colluders can drag the

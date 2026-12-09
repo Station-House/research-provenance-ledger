@@ -3,9 +3,11 @@
 // witnesses (§7.4), with an adversarial sequencer. `lean/ProvenanceLedger/Log.lean` proves every
 // conjunct of `inv` below for every reachable state, with no bound (SPEC §6, A-log).
 //
-// Two configurations of the log are checked. **v1** is the log without witnesses: the
-// sequencer's signature, the clients' consistency checks and the mirror. **v2** adds k-of-n
-// witness cosignatures (§7.4).
+// Two model layers are checked (not SPEC §5's RPL v1). The **unwitnessed layer** (labelled v1
+// below) is the log without witnesses: the sequencer's signature, the clients' consistency checks
+// and the mirror. The **witnessed layer** (v2) adds k-of-n witness cosignatures (§7.4). See
+// `spec/quint/README.md` ("Assumptions and scope") for the full mapping to SPEC §6 assumptions
+// (`A-hash`, `A-sig`, `A-mirror`, `A-witness`, `A-clock`) and out-of-model items.
 //
 // The sequencer keeps one or more histories (`branches`): honestly one, extended by appends; an
 // adversarial one may rewrite (truncate and append something else) or fork (keep both histories
@@ -25,15 +27,15 @@
 //   hasn't reached yet (every mirrored one a prefix of it) gets no verdict: the CLI waits, and
 //   alarms if the mirror doesn't reach it within `P_seal + P_mmd` (§7.3); that bound alarm is
 //   timing, assumed rather than modelled.
-// - v2 (§7.4): N witnesses cosign; an honest witness cosigns only a consistent extension of the
-//   last checkpoint it cosigned; compromised witnesses cosign anything; a withholding witness
-//   cosigns nothing (`withheld`, unavailable or refusing). A checkpoint counts with K
-//   cosignatures. Two inconsistent K-cosigned checkpoints need 2K − N compromised witnesses.
-//   SPEC §7.4's witnesses are 4-of-5: `log_v2` checks that two compromised witnesses can't
-//   equivocate and three can, and that one withheld cosignature doesn't stall the log and two do.
-//   (SPEC §7.4 tolerates only one colluding witness at 4-of-5, because the median cosignature
-//   time also needs `2·f_wit < K` (O23), which this model doesn't cover; equivocation alone needs
-//   three keys. The Lean proofs state the whole constraint as `WitnessOk`.)
+// - Witnessed layer (§7.4): N witnesses cosign; an honest witness cosigns only a consistent
+//   extension of the last checkpoint it cosigned; compromised witnesses cosign anything; a
+//   withholding witness cosigns nothing (`withheld`, unavailable or refusing). A checkpoint counts
+//   with K cosignatures. Two inconsistent K-cosigned checkpoints need 2K − N compromised witnesses.
+//   At SPEC §7.4's 4-of-5 example, `log_v2` checks that two compromised witnesses can't equivocate
+//   and three can, and that one withheld cosignature doesn't stall the log and two do. (SPEC §7.4
+//   tolerates only one colluding witness at 4-of-5, because the median cosignature time also needs
+//   `2·f_wit < K` (O23), which this model doesn't cover; equivocation alone needs three keys. The
+//   Lean proofs state the whole constraint as `WitnessOk`.)
 // - A relying party is a party that acts on what a checkpoint holds only once that checkpoint is
 //   mirrored. Like the CLI (§7.3), it treats a checkpoint as unverified until a mirrored
 //   checkpoint equals or extends it, and it doesn't act while the mirror itself is forked (two
@@ -155,7 +157,8 @@ module logCore {
         checked' = checked.set(c, checked.get(c) and cp == l),
         alarm' = alarm,
       } else if (proof(cp, l)) all {
-        // an older checkpoint that its latest extends: stale, ignored
+        // an older checkpoint that its latest extends: stale, ignored (pure truncation is
+        // indistinguishable from a stale cache and is left to receipts and the maximum merge delay)
         held' = held, checked' = checked, alarm' = alarm,
       } else all {
         // no consistency proof exists: a rewritten or forked history
@@ -289,11 +292,12 @@ module logCore {
   val inv_v2_stall = withheld.size() > N - K implies
     issued.forall(cp => cp == GENESIS or cosigners(cp).size() < K)
 
-  // the relying party acts only once its checkpoint is mirrored (a mirrored checkpoint equals or
-  // extends it); a withheld checkpoint delays it. And not on a publicly forked mirror: the mirror
-  // held no two inconsistent checkpoints when it acted (so none inconsistent with its checkpoint
-  // either)
-  val inv_relyMirrored = acted implies (relyCp != GENESIS and mirrored(relyCp) and
+  // the relying party acts only once a checkpoint in the mirror prefix it saw (indices < actLen)
+  // equals or extends its checkpoint; a withheld checkpoint delays it. And not on a publicly
+  // forked mirror: that same prefix held no two inconsistent checkpoints when it acted (so none
+  // inconsistent with its checkpoint either)
+  val inv_relyMirrored = acted implies (relyCp != GENESIS and
+    mirror.indices().exists(i => i < actLen and proof(relyCp, mirror[i])) and
     actLen >= 0 and mirror.indices().forall(i => mirror.indices().forall(j =>
       (i < actLen and j < actLen) implies consistent(mirror[i], mirror[j]))))
 
@@ -372,10 +376,10 @@ module logCore {
   val wit_actChain = not(acted and actLen >= 2)
 }
 
-// Three witnesses, a checkpoint counts with two cosignatures. 2-of-3 fails SPEC §7.4's witness
-// constraint whatever collusion it claims to tolerate (2K − N = 1 key, so not even one colluding
-// witness is tolerated): this instance is kept, small, for the v1 properties (rollback, split
-// view, the mirror); v2's configuration is `log_v2`
+// Three witnesses, a checkpoint counts with two cosignatures. 2-of-3 can't tolerate any colluding
+// witness (`f ≥ 1`): `2K − N = 1`, so `f < 2K − N` and `2f < K` both fail at `f ≥ 1`. This
+// instance is kept, small, for the unwitnessed-layer properties (rollback, split view, the
+// mirror); SPEC §7.4's 4-of-5 example is `log_v2`
 module log {
   import logCore(WITNESSES = Set(1, 2, 3), K = 2, N = 3, WITHHELD_CHOICES = Set(Set()), RELYING = false).*
 
@@ -437,9 +441,9 @@ module log_k1 {
       .then(all { assert(not(wit_equivNoneCompromised) and inv), sign([0]) })
 }
 
-// v2 as SPEC §7.4 sets it: 4-of-5, one unavailable witness tolerated. Two compromised witnesses
-// can't equivocate (2K − N = 3 keys are needed) and three can; one withholding witness doesn't
-// stall the log and two do
+// Witnessed layer at SPEC §7.4's 4-of-5 example (one unavailable witness tolerated). Two
+// compromised witnesses can't equivocate (2K − N = 3 keys are needed) and three can; one
+// withholding witness doesn't stall the log and two do
 module log_v2 {
   import logCore(WITNESSES = Set(1, 2, 3, 4, 5), K = 4, N = 5,
                  WITHHELD_CHOICES = Set(Set(), Set(5), Set(4, 5)), RELYING = false).*
@@ -472,7 +476,7 @@ module log_v2 {
       .then(all { assert(cosigners(cpOf([0])).size() == 3 and not(wit_twoWithheldStalled) and inv), sign([0]) })
 }
 
-// The relying party, alongside the clients: one witness, so the v2 part stays trivial
+// The relying party, alongside the clients: one witness, so the witnessed layer stays trivial
 module log_rely {
   import logCore(WITNESSES = Set(1), K = 1, N = 1, WITHHELD_CHOICES = Set(Set()), RELYING = true).*
 
