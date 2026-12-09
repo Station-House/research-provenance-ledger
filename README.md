@@ -15,7 +15,7 @@ The ledger guarantees **process integrity**: nobody, the operator included, can 
 
 **Formal models:** the transparency log's model (Quint, [`spec/quint/log.qnt`](spec/quint/log.qnt)) and its unbounded Lean proofs ([`lean/`](lean/), stdlib only: rollback and split-view detection, mirror forks, k-of-n equivocation, stall, no false alarm, and the relying party's mirror rule). The models of the ledger's own records (runs, lineage, custody, disclosure) come next.
 
-**Implementation:** [`crates/rpl-tlog`](crates/rpl-tlog) is the verifier library for the log (checkpoints, k-of-n witness cosignatures, the client's rollback, split-view and mirror checks, the relying party's gate, receipts), built on Cloudflare's [Azul](https://github.com/cloudflare/azul) C2SP crates, following the log model action for action. Its API is at v0.2.0 (`tlog-api-v0.2.0`); tile reading (`tiles`) comes next, with the sequencer.
+**Implementation:** [`crates/rpl-tlog`](crates/rpl-tlog) is the verifier library for the log (checkpoints, k-of-n witness cosignatures, the client's rollback, split-view and mirror checks, the relying party's gate, receipts, and `tlog-tiles` reading), built on Cloudflare's [Azul](https://github.com/cloudflare/azul) C2SP crates, following the log model action for action. It is at v0.2.1 (v0.2.0 API, with `tiles` implemented); the sequencer comes next.
 
 | Document | What it is |
 |---|---|

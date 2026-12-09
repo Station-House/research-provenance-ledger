@@ -27,9 +27,9 @@
 //! - [`memlog`]: an in-memory reference log, kept public as the reference fixture for tests and
 //!   conformance against the model.
 //!
-//! **Status: API v0.2.0** (`tlog-api-v0.2.0`). Signatures are what dependants pin to. The
-//! `checkpoint`, `witness`, `client`, `time`, `receipt`, and `memlog` modules are implemented and
-//! tested; tile-reading bodies in [`tiles`] marked `todo!()` come in a later release.
+//! **Status: v0.2.1** (compatible with API `tlog-api-v0.2.0`). The `checkpoint`, `witness`,
+//! `client`, `time`, `receipt`, `tiles`, and `memlog` modules are implemented and tested; the
+//! sequencer comes next.
 //!
 //! Enable the optional `serde` feature for `Serialize` / `Deserialize` on [`ClientSnapshot`],
 //! [`Checkpoint`], [`Alarm`], and [`Receipt`].

@@ -7,8 +7,9 @@ use tlog_core::{
     Hash, HashReader, LeafIndex, Proof, TlogError, consistency_proof, inclusion_proof, record_hash,
     stored_hash_count, stored_hashes, tree_hash,
 };
+use tlog_tiles::{PathElem, TlogTile};
 
-use crate::{checkpoint::Checkpoint, client::ConsistencyProofs};
+use crate::{checkpoint::Checkpoint, client::ConsistencyProofs, tiles::TilePath};
 
 /// One history of one log.
 #[derive(Clone, Debug)]
@@ -122,6 +123,51 @@ impl MemLog {
     #[must_use]
     pub fn leaf_hash(&self, index: u64) -> Hash {
         record_hash(&self.entries[usize::try_from(index).expect("fits")])
+    }
+
+    /// All C2SP `tlog-tiles` hash tiles and entry bundles for the first `size` entries.
+    ///
+    /// Returns an empty vector when `size == 0`.
+    ///
+    /// # Panics
+    ///
+    /// If `size` exceeds the log's size or any entry in `0..size` exceeds
+    /// [`crate::api::MAX_ENTRY_LEN`].
+    #[must_use]
+    pub fn tiles_for(&self, size: u64) -> Vec<(TilePath, Vec<u8>)> {
+        assert!(size <= self.size());
+        if size == 0 {
+            return Vec::new();
+        }
+
+        let hash_tiles = TlogTile::new_tiles(0, size);
+        let size_usize = usize::try_from(size).expect("fits");
+        let full_width = TlogTile::FULL_WIDTH as usize;
+        let bundle_count = size_usize.div_ceil(full_width);
+        let mut out = Vec::with_capacity(hash_tiles.len() + bundle_count);
+
+        for tile in hash_tiles {
+            let data = tile
+                .read_data(self)
+                .expect("tile hash data of an in-memory log");
+            out.push((tile.path(), data));
+        }
+
+        for (bundle_idx, chunk) in self.entries[..size_usize].chunks(full_width).enumerate() {
+            let width = u32::try_from(chunk.len()).expect("chunk len <= 256");
+            let tile = TlogTile::new(0, bundle_idx as u64, width, Some(PathElem::Entries));
+            let bundle_len: usize = chunk.iter().map(|e| 2 + e.len()).sum();
+            let mut bundle = Vec::with_capacity(bundle_len);
+            for entry in chunk {
+                let len =
+                    u16::try_from(entry.len()).expect("entry exceeds MAX_ENTRY_LEN (65535 bytes)");
+                bundle.extend_from_slice(&len.to_be_bytes());
+                bundle.extend_from_slice(entry);
+            }
+            out.push((tile.path(), bundle));
+        }
+
+        out
     }
 }
 

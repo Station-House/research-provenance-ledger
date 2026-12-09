@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/rpl-tlog"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -19,6 +19,7 @@ sha2 = "0.11"
 tlog_core = { git = "https://github.com/cloudflare/azul", rev = "21edb38f86711e82ae70872eda15037e7f4a2c2d" }
 tlog_checkpoint = { git = "https://github.com/cloudflare/azul", rev = "21edb38f86711e82ae70872eda15037e7f4a2c2d" }
 tlog_cosignature = { git = "https://github.com/cloudflare/azul", rev = "21edb38f86711e82ae70872eda15037e7f4a2c2d" }
+tlog_tiles = { git = "https://github.com/cloudflare/azul", rev = "21edb38f86711e82ae70872eda15037e7f4a2c2d" }
 signed_note = { git = "https://github.com/cloudflare/azul", rev = "21edb38f86711e82ae70872eda15037e7f4a2c2d" }
 thiserror = "2.0"
 
