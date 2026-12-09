@@ -93,7 +93,8 @@ scoped instance (priority := high) natReflBEq : ReflBEq Nat := natLawfulBEq.toRe
 /-! ## The hash model -/
 
 /-- A hash model: the empty-tree hash, the leaf hash and the interior-node hash of RFC 6962 §2.1
-(`SHA-256()`, `SHA-256(0x00 ‖ d)` and `SHA-256(0x01 ‖ l ‖ r)`), over leaves `α` and hashes `β`. -/
+(`SHA-256()`, `SHA-256(0x00 ‖ d)` and `SHA-256(0x01 ‖ l ‖ r)`), over leaves `α` and hashes
+`β`. -/
 structure HashModel (α β : Type) where
   empty : β
   leaf : α → β
@@ -261,7 +262,8 @@ decreasing_by rw [Nat.shiftRight_eq_div_pow]; omega
 /-- `evaluate_subtree_inclusion_proof`'s `for p in proof` loop (step 4), on the state
 `(f_n, s_n, r)`, followed by step 5; `none` is `Err(InvalidProof)`, and `some r` is the derived
 hash. -/
-def inclusionLoop {α β : Type} (H : HashModel α β) : List β → Nat → Nat → β → Option β
+def inclusionLoop {α β : Type} (H : HashModel α β) :
+    List β → Nat → Nat → β → Option β
   -- 5. If `s_n` is not zero, fail proof evaluation. 6. Return `r`.
   | [], _, sn, r => if sn = 0 then some r else none
   | p :: proof, fn, sn, r =>
@@ -384,8 +386,8 @@ def verifySubtreeConsistency {α β : Type} [DecidableEq β] (H : HashModel α �
 
 /-- `verify_consistency_proof(proof, n, root_hash, m, m_hash)`: Azul's `m = 0` case, then the
 subtree `[0, m)`. `true` is `Ok(())`. -/
-def verifyConsistency {α β : Type} [DecidableEq β] (H : HashModel α β) (proof : List β) (n : Nat)
-    (rootHash : β) (m : Nat) (mHash : β) : Bool :=
+def verifyConsistency {α β : Type} [DecidableEq β] (H : HashModel α β) (proof : List β)
+    (n : Nat) (rootHash : β) (m : Nat) (mHash : β) : Bool :=
   if m = 0 then proof.isEmpty && mHash == H.empty && !(n == 0 && rootHash != H.empty)
   else verifySubtreeConsistency H proof n rootHash 0 m mHash
 
@@ -593,10 +595,14 @@ theorem tree_inj (hn : H.NodeInj) {A B : List β} (hl : A.length = B.length)
             (List.take_append_drop _ _).symm
         _ = B.take (maxPow2 B.length) ++ B.drop (maxPow2 B.length) := by rw [t1, t2]
         _ = B := List.take_append_drop _ _
-    | [], _ :: _, hl => simp only [List.length_cons, List.length_nil] at hl; exact (by omega : False).elim
-    | _ :: _, [], hl => simp only [List.length_cons, List.length_nil] at hl; exact (by omega : False).elim
-    | [_], _ :: _ :: _, hl => simp only [List.length_cons, List.length_nil] at hl; exact (by omega : False).elim
-    | _ :: _ :: _, [_], hl => simp only [List.length_cons, List.length_nil] at hl; exact (by omega : False).elim
+    | [], _ :: _, hl =>
+      simp only [List.length_cons, List.length_nil] at hl; exact (by omega : False).elim
+    | _ :: _, [], hl =>
+      simp only [List.length_cons, List.length_nil] at hl; exact (by omega : False).elim
+    | [_], _ :: _ :: _, hl =>
+      simp only [List.length_cons, List.length_nil] at hl; exact (by omega : False).elim
+    | _ :: _ :: _, [_], hl =>
+      simp only [List.length_cons, List.length_nil] at hl; exact (by omega : False).elim
 
 end Pair
 
@@ -681,7 +687,8 @@ theorem path_step {L : List β} {f : Nat} (hf : f < L.length) :
           have hs : sib f L = [] := by
             simp [sib, show f % 2 = 0 by omega, show L.length ≤ f + 1 by omega]
           rw [path_short _ hd1, path_short _ hd2, hs, hm]; rfl
-        · rw [ih (L.drop k).length (by simp; omega) (L := L.drop k) (f := f - k) (by simp; omega) rfl]
+        · rw [ih (L.drop k).length (by simp; omega) (L := L.drop k) (f := f - k) (by simp; omega)
+            rfl]
           have hs : sib (f - k) (L.drop k) = sib f L := by
             simp only [sib, List.getElem?_drop, show (f - k) % 2 = f % 2 by omega]
             split
@@ -720,9 +727,11 @@ theorem inclusionLoop_right {c : β} {p : List β} {f s : Nat} {r : β} (hs : s 
 
 /-- An even `f = s` is the last node of its level, unpaired: it moves up unchanged, and the
 verifier is the same one level up. -/
-theorem inclusionLoop_even {p : List β} {f s : Nat} {r : β} (hf : f % 2 = 0) (hfs : f = s)
-    (hs : s ≠ 0) : inclusionLoop H p f s r = inclusionLoop H p (f / 2) (s / 2) r := by
+theorem inclusionLoop_even {p : List β} {f s : Nat} {r : β} (hf : f % 2 = 0) (hfs : f = s) :
+    inclusionLoop H p f s r = inclusionLoop H p (f / 2) (s / 2) r := by
   subst hfs
+  by_cases hs : f = 0
+  · subst hs; rfl
   cases p with
   | nil => simp [inclusionLoop, hs, show f / 2 ≠ 0 by omega]
   | cons c p =>
@@ -735,8 +744,8 @@ theorem inclusionLoop_even {p : List β} {f s : Nat} {r : β} (hf : f % 2 = 0) (
 /-- Soundness of the loop, at any level: if it accepts and derives the tree hash of a level `L`
 with `s + 1` nodes, then `r` is `L`'s node `f`. -/
 theorem inclusionLoop_sound (hn : H.NodeInj) :
-    ∀ (s : Nat) (p : List β) (f : Nat) (r : β) (L : List β) (x : β), L.length = s + 1 → f ≤ s →
-      inclusionLoop H p f s r = some x → x = tree H L → L[f]? = some r := by
+    ∀ (s : Nat) (p : List β) (f : Nat) (r : β) (L : List β) (x : β), L.length = s + 1 →
+      f ≤ s → inclusionLoop H p f s r = some x → x = tree H L → L[f]? = some r := by
   intro s
   induction s using Nat.strongRecOn with
   | _ s ih =>
@@ -767,7 +776,7 @@ theorem inclusionLoop_sound (hn : H.NodeInj) :
         simp only [Option.some.injEq] at this
         rw [hb, (hn this).2]
       by_cases hfs : f = s
-      · rw [inclusionLoop_even H (by omega) hfs hs] at hacc
+      · rw [inclusionLoop_even H (by omega) hfs] at hacc
         have := ih (s / 2) (by omega) _ (f / 2) r (pair H L) x hlp (by omega) hacc hx'
         rw [getElem?_pair_last H (by omega)] at this
         rwa [show 2 * (f / 2) = f by omega] at this
@@ -814,7 +823,7 @@ theorem inclusionLoop_complete :
     by_cases hfs : f = s
     · have hn : L[f + 1]? = none := List.getElem?_eq_none (by omega)
       simp only [sib, hodd, ite_false, hn, Option.toList_none, List.nil_append]
-      rw [inclusionLoop_even H (by omega) hfs hs]
+      rw [inclusionLoop_even H (by omega) hfs]
       exact ih (s / 2) (by omega) _ _ _ hlp
         (by rw [getElem?_pair_last H (by omega), show 2 * (f / 2) = f by omega, hr])
     · obtain ⟨b, hb⟩ : ∃ b, L[f + 1]? = some b := ⟨_, List.getElem?_eq_getElem (by omega)⟩
@@ -866,9 +875,11 @@ theorem consistencyLoop_right {c : β} {p : List β} {s t : Nat} {fr sr : β} (h
 /-- An even `s = t` is the last node of both trees' level, unpaired: the verifier is the same
 one level up. -/
 theorem consistencyLoop_even {p : List β} {s t : Nat} {fr sr : β} (hs : s % 2 = 0)
-    (hst : s = t) (ht : t ≠ 0) :
+    (hst : s = t) :
     consistencyLoop H p 0 s t fr sr = consistencyLoop H p 0 (s / 2) (t / 2) fr sr := by
   subst hst
+  by_cases ht : s = 0
+  · subst ht; rfl
   cases p with
   | nil => simp [consistencyLoop, ht, show s / 2 ≠ 0 by omega]
   | cons c p =>
@@ -916,14 +927,16 @@ theorem consistencyLoop_sound (hn : H.NodeInj) :
       by_cases hodd : s % 2 = 1
       · rw [consistencyLoop_odd H ht hodd] at hacc
         obtain ⟨h1, h2, h3⟩ :=
-          ih (t / 2) (by omega) p (s / 2) _ _ (pair H M) (pair H L) a b hpM hpL (by omega) hacc ha' hb'
+          ih (t / 2) (by omega) p (s / 2) _ _ (pair H M) (pair H L) a b hpM hpL (by omega) hacc
+            ha' hb'
         obtain ⟨x, hx⟩ : ∃ x, M[s - 1]? = some x := ⟨_, List.getElem?_eq_getElem (by omega)⟩
         obtain ⟨y, hy⟩ : ∃ y, M[s]? = some y := ⟨_, List.getElem?_eq_getElem (by omega)⟩
         obtain ⟨x', hx'⟩ : ∃ x, L[s - 1]? = some x := ⟨_, List.getElem?_eq_getElem (by omega)⟩
         obtain ⟨y', hy'⟩ : ∃ y, L[s]? = some y := ⟨_, List.getElem?_eq_getElem (by omega)⟩
         rw [getElem?_pair H (a := x) (b := y) (by rw [show 2 * (s / 2) = s - 1 by omega]; exact hx)
           (by rw [show 2 * (s / 2) + 1 = s by omega]; exact hy), Option.some.injEq] at h1
-        rw [getElem?_pair H (a := x') (b := y') (by rw [show 2 * (s / 2) = s - 1 by omega]; exact hx')
+        rw [getElem?_pair H (a := x') (b := y')
+          (by rw [show 2 * (s / 2) = s - 1 by omega]; exact hx')
           (by rw [show 2 * (s / 2) + 1 = s by omega]; exact hy'), Option.some.injEq] at h2
         obtain ⟨rfl, rfl⟩ := hn h1
         obtain ⟨rfl, rfl⟩ := hn h2
@@ -936,15 +949,17 @@ theorem consistencyLoop_sound (hn : H.NodeInj) :
           rw [take_pair, take_pair, show 2 * (s / 2) = s by omega] at h3
           exact pair_inj H hn (by simp; omega) h3
       by_cases hseq : s = t
-      · rw [consistencyLoop_even H (by omega) hseq ht] at hacc
+      · rw [consistencyLoop_even H (by omega) hseq] at hacc
         obtain ⟨h1, h2, h3⟩ :=
-          ih (t / 2) (by omega) _ (s / 2) _ _ (pair H M) (pair H L) a b hpM hpL (by omega) hacc ha' hb'
+          ih (t / 2) (by omega) _ (s / 2) _ _ (pair H M) (pair H L) a b hpM hpL (by omega) hacc
+            ha' hb'
         rw [getElem?_pair_half H hM (by omega)] at h1
         rw [getElem?_pair_half H (u := s) (by omega) (by omega)] at h2
         exact ⟨h1, h2, htake h3⟩
       · rw [consistencyLoop_right H ht (by omega) hseq] at hacc
         obtain ⟨h1, h2, h3⟩ :=
-          ih (t / 2) (by omega) p (s / 2) _ _ (pair H M) (pair H L) a b hpM hpL (by omega) hacc ha' hb'
+          ih (t / 2) (by omega) p (s / 2) _ _ (pair H M) (pair H L) a b hpM hpL (by omega) hacc
+            ha' hb'
         rw [getElem?_pair_half H hM (by omega)] at h1
         obtain ⟨x', hx'⟩ : ∃ x, L[s]? = some x := ⟨_, List.getElem?_eq_getElem (by omega)⟩
         obtain ⟨y', hy'⟩ : ∃ y, L[s + 1]? = some y := ⟨_, List.getElem?_eq_getElem (by omega)⟩
@@ -956,13 +971,17 @@ theorem consistencyLoop_sound (hn : H.NodeInj) :
 /-- Completeness of the loop, at any level: for an old level `M` that agrees with the new level
 `L` before its last node `s`, the new tree's audit path of node `s` derives both tree hashes. -/
 theorem consistencyLoop_complete :
-    ∀ (t s : Nat) (M L : List β) (fr sr : β), M.length = s + 1 → L.length = t + 1 → s ≤ t →
+    ∀ (t s : Nat) (M L : List β) (fr sr : β), M.length = s + 1 → L.length = t + 1 →
       M.take s = L.take s → M[s]? = some fr → L[s]? = some sr →
       consistencyLoop H (path H.lift s L) 0 s t fr sr = some (tree H M, tree H L) := by
   intro t
   induction t using Nat.strongRecOn with
   | _ t ih =>
-    intro s M L fr sr hM hL hst htk hfr hsr
+    intro s M L fr sr hM hL htk hfr hsr
+    have hst : s ≤ t := by
+      rcases Nat.lt_or_ge t s with h | h
+      · rw [List.getElem?_eq_none (by omega)] at hsr; cases hsr
+      · exact h
     by_cases ht : t = 0
     · subst ht
       obtain rfl : s = 0 := by omega
@@ -982,7 +1001,7 @@ theorem consistencyLoop_complete :
           List.getElem?_take_of_lt (show s - 1 < s by omega)]
       simp only [sib, hodd, ite_true, hc, Option.toList_some, List.singleton_append]
       rw [consistencyLoop_odd H ht hodd]
-      refine ih (t / 2) (by omega) (s / 2) _ _ _ _ hpM hpL (by omega) ?_
+      refine ih (t / 2) (by omega) (s / 2) _ _ _ _ hpM hpL ?_
         (getElem?_pair H (by rw [show 2 * (s / 2) = s - 1 by omega]; exact hcM)
           (by rw [show 2 * (s / 2) + 1 = s by omega]; exact hfr))
         (getElem?_pair H (by rw [show 2 * (s / 2) = s - 1 by omega]; exact hc)
@@ -995,13 +1014,14 @@ theorem consistencyLoop_complete :
     by_cases hseq : s = t
     · have hn : L[s + 1]? = none := List.getElem?_eq_none (by omega)
       simp only [sib, hodd, ite_false, hn, Option.toList_none, List.nil_append]
-      rw [consistencyLoop_even H (by omega) hseq ht]
-      exact ih (t / 2) (by omega) (s / 2) _ _ _ _ hpM hpL (by omega) htake
-        (by rw [getElem?_pair_half H hM (by omega), hfr]) (by rw [getElem?_pair_half H (u := s) (by omega) (by omega), hsr])
+      rw [consistencyLoop_even H (by omega) hseq]
+      exact ih (t / 2) (by omega) (s / 2) _ _ _ _ hpM hpL htake
+        (by rw [getElem?_pair_half H hM (by omega), hfr])
+        (by rw [getElem?_pair_half H (u := s) (by omega) (by omega), hsr])
     · obtain ⟨c, hc⟩ : ∃ c, L[s + 1]? = some c := ⟨_, List.getElem?_eq_getElem (by omega)⟩
       simp only [sib, hodd, ite_false, hc, Option.toList_some, List.singleton_append]
       rw [consistencyLoop_right H ht (by omega) hseq]
-      exact ih (t / 2) (by omega) (s / 2) _ _ _ _ hpM hpL (by omega) htake
+      exact ih (t / 2) (by omega) (s / 2) _ _ _ _ hpM hpL htake
         (by rw [getElem?_pair_half H hM (by omega), hfr])
         (getElem?_pair H (by rw [show 2 * (s / 2) = s by omega]; exact hsr)
           (by rw [show 2 * (s / 2) + 1 = s + 1 by omega]; exact hc))
@@ -1238,7 +1258,8 @@ theorem consistencyFrom_complete [DecidableEq β] :
     · have e1 : pair H (L.take (s + 1)) = (pair H L).take (s / 2 + 1) := by
         rw [take_pair, show 2 * (s / 2 + 1) = s + 1 by omega]
       rw [shiftWhileLsb_odd hodd, subproof_pair H (by omega) (by omega) (by omega),
-        ← mth_pair H (L.take (s + 1)), ← mth_pair H L, e1, show (s + 1) / 2 = s / 2 + 1 by omega]
+        ← mth_pair H (L.take (s + 1)), ← mth_pair H L, e1,
+        show (s + 1) / 2 = s / 2 + 1 by omega]
       exact ih (s / 2) (by omega) (t / 2) (pair H L) (by omega) (by rw [length_pair]; omega)
     rw [shiftWhileLsb_even (by omega), subproof_odd H (by omega) (by omega)]
     have hM : (L.take (s + 1)).length = s + 1 := by simp; omega
@@ -1253,12 +1274,12 @@ theorem consistencyFrom_complete [DecidableEq β] :
       have hc' : tree H (L.take 1) = c := by
         rw [List.take_add_one, hc]; simp [tree, mth_single, HashModel.lift]
       rw [hc']
-      have := consistencyLoop_complete H t 0 (L.take 1) L c c hM hL (by omega) htk hcM hc
+      have := consistencyLoop_complete H t 0 (L.take 1) L c c hM hL htk hcM hc
       rwa [hc'] at this
     · simp only [show s + 1 ≠ 1 by omega, false_and, ite_false, hc, Option.toList_some,
         List.singleton_append, Nat.add_sub_cancel]
       rw [consistencyFrom_pos H _ t _ _ hs]
-      exact ⟨c, _, rfl, consistencyLoop_complete H t s _ L c c hM hL (by omega) htk hcM hc⟩
+      exact ⟨c, _, rfl, consistencyLoop_complete H t s _ L c c hM hL htk hcM hc⟩
 
 theorem map_leaf_inj (hl : H.LeafInj) :
     ∀ {A B : List α}, A.map H.leaf = B.map H.leaf → A = B
@@ -1331,7 +1352,8 @@ theorem rfcProof_complete (H : HashModel α β) {m : Nat} {Dn : List α} (h0 : 0
   simpa [consistencyProof, show m ≠ 0 by omega] using this
 
 theorem verifyInclusion_iff (proof : List β) (n : Nat) (rh : β) (i : Nat) (lh : β) :
-    verifyInclusion H proof n rh i lh = true ↔ i < n ∧ inclusionLoop H proof i (n - 1) lh = some rh := by
+    verifyInclusion H proof n rh i lh = true ↔
+      i < n ∧ inclusionLoop H proof i (n - 1) lh = some rh := by
   simp only [verifyInclusion, evaluateSubtreeInclusion, Nat.not_lt_zero, ite_false, Nat.sub_zero]
   by_cases h : n ≤ i
   · simp [h]; omega
@@ -1374,7 +1396,8 @@ theorem consistency_iff (hl : H.LeafInj) (hn : H.NodeInj) (a b : List α) :
 
 /-- An inclusion proof of `(i, d)` in `D` exists iff `D[i] = d`. -/
 theorem inclusion_iff (hl : H.LeafInj) (hn : H.NodeInj) (D : List α) (i : Nat) (d : α) :
-    (∃ proof, verifyInclusion H proof D.length (mth H D) i (H.leaf d) = true) ↔ D[i]? = some d := by
+    (∃ proof, verifyInclusion H proof D.length (mth H D) i (H.leaf d) = true) ↔
+      D[i]? = some d := by
   constructor
   · rintro ⟨proof, h⟩; exact inclusion_sound hl hn h
   · intro h
