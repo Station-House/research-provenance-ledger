@@ -35,6 +35,50 @@
 //! `sigDecode` / `HintBitUnpack` check and re-encode to the same bytes), and requires both halves
 //! to verify under the same `M` and `ctx`. It never panics on untrusted input.
 //!
+//! ## Security properties, and what callers must do
+//!
+//! - **EUF-CMA, not SUF-CMA.** The two halves sign `(M, ctx)` independently. Two hedged
+//!   signatures `a₁ ‖ b₁` and `a₂ ‖ b₂` over the same `(M, ctx)` therefore also yield the valid
+//!   signatures `a₁ ‖ b₂` and `a₂ ‖ b₁`. Nobody can sign a new message, but the signature bytes
+//!   of a message are not unique. Protocols must not identify, deduplicate or hash signed objects
+//!   by signature bytes, or must sign with [`SigningKey::sign_deterministic`] (one signature per
+//!   key, message and context).
+//! - **Key separation.** Never use a component key on its own (as a standalone ML-DSA-87 or
+//!   SLH-DSA key), and never use the same seeds under two codes: either would let a composite
+//!   signature be stripped to one half, or one half be reused under another code. Codes 1 and 3
+//!   share the public-key and secret-key lengths, so the code must travel with the key.
+//! - **Domain separation.** This crate adds no label of its own: callers must separate their
+//!   uses through `ctx` (for example a protocol name, purpose and the algorithm code), so that a
+//!   signature made for one purpose never verifies for another.
+//!
+//! ## Signing: fault check, key cost and custody
+//!
+//! - **Verify after sign.** [`SigningKey::sign`] and [`SigningKey::sign_deterministic`] verify
+//!   every signature they produce with the same strict [`verify`], and return
+//!   [`Error::FaultDetected`] instead of a signature that doesn't verify. A faulty signature can
+//!   leak the key (SLH-DSA's hypertree, deterministic ML-DSA), so it is never released. The check
+//!   costs one verification: about 0.2 % of a code-1 signature, and about 8 % for code 3.
+//! - **A [`SigningKey`] is the expanded signer.** Constructing one ([`SigningKey::from_bytes`],
+//!   [`SigningKey::from_seeds`], [`SigningKey::generate`]) runs both key generations, which for the
+//!   `s` parameter sets is the expensive part (for code 1, about 10 ms natively and 42 ms in
+//!   wasm on V8).
+//!   The key keeps both expanded halves, so construct it once and reuse it across signatures;
+//!   don't rebuild it per signature.
+//! - **Custody check.** [`SigningKey::public_key`] is a stored value, free to read. To check that
+//!   stored secret-key bytes belong to a registered public key, rebuild the key with
+//!   [`SigningKey::from_bytes`] (which rederives both halves) and compare
+//!   `key.public_key()` with the registered [`PublicKey`]; the cost is that of one construction.
+//!
+//! ## Zeroization
+//!
+//! A [`SigningKey`] zeroizes its secret material on drop: the ML-DSA seed and expanded key (kept
+//! boxed, so moves never copy it), the SLH-DSA key, and the SHA-2 / HMAC states that process
+//! `SK.seed` and `SK.prf` (this crate enables their `zeroize` features, at a cost of about 17 % of
+//! native signing time and 2 to 3 % in wasm). Secret-key encodings come back as [`Zeroizing`]
+//! buffers. Not covered: transient values inside the `ml-dsa` and `slh-dsa` crates while signing
+//! (for example ML-DSA's mask `y`, the seed copies made during key generation, and per-chain
+//! WOTS+ / FORS secrets), which those crates don't zeroize.
+//!
 //! ## Randomness
 //!
 //! The crate is `no_std` (with `alloc`) and draws no randomness of its own: hedged signing and
@@ -59,13 +103,17 @@
 //!
 //! ## Backends
 //!
-//! The two primitives sit behind small internal traits. The default (and currently only) backend
-//! is `RustCrypto`'s `ml-dsa` and `slh-dsa` crates (the `rustcrypto` feature); another backend
-//! can be added as a feature without any change to this API.
+//! The two primitives sit behind small internal traits, with one additive feature per backend and
+//! primitive. The default, and the only backend shipped, is `RustCrypto`'s `ml-dsa` and `slh-dsa`
+//! (`rustcrypto`, which is `rustcrypto-ml-dsa` + `rustcrypto-slh-dsa`). Another backend can be
+//! added as a feature without any change to this API.
 
 #![no_std]
 
 extern crate alloc;
+
+#[cfg(test)]
+extern crate std;
 
 mod backend;
 #[cfg(test)]
@@ -76,8 +124,9 @@ use core::fmt;
 
 pub use rand_core;
 use rand_core::CryptoRng;
-use zeroize::ZeroizeOnDrop;
+use subtle::ConstantTimeEq;
 pub use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use backend::{
     ML_PK_LEN, ML_SEED_LEN, ML_SIG_LEN, Ml, MlDsa87, Sha2_128f, Sha2_128s, Sha2_192s, Slh, SlhDsa,
@@ -183,6 +232,7 @@ impl From<Algorithm> for u16 {
 
 /// Why an operation failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Error {
     /// The algorithm code isn't 1, 2 or 3.
     UnknownAlgorithm,
@@ -200,6 +250,9 @@ pub enum Error {
     InconsistentSecretKey,
     /// A backend failed to produce a signature.
     SigningFailed,
+    /// A freshly produced signature failed verification (a fault during signing); it was
+    /// discarded.
+    FaultDetected,
     /// The signature is invalid: a half failed to decode strictly or failed to verify.
     InvalidSignature,
 }
@@ -215,6 +268,7 @@ impl fmt::Display for Error {
             Self::SeedLength => "wrong seed length for the algorithm",
             Self::InconsistentSecretKey => "SLH-DSA secret key inconsistent with its seeds",
             Self::SigningFailed => "signing failed",
+            Self::FaultDetected => "fault detected: the new signature didn't verify",
             Self::InvalidSignature => "invalid signature",
         })
     }
@@ -350,7 +404,11 @@ macro_rules! with_slh {
     };
 }
 
-/// A composite signing key. Its secret material is zeroized on drop.
+// Each variant holds a backend key, which the backend traits require to be `ZeroizeOnDrop`.
+impl ZeroizeOnDrop for SlhKey {}
+
+/// A composite signing key: both halves, expanded and ready to sign. Its secret material is
+/// zeroized on drop. Construction is the expensive step (see the crate docs); reuse the key.
 pub struct SigningKey {
     alg: Algorithm,
     xi: Zeroizing<[u8; ML_SEED_LEN]>,
@@ -364,6 +422,12 @@ impl SigningKey {
     /// (FIPS 204 Algorithm 6); `slh_sk_seed`, `slh_sk_prf` and `slh_pk_seed` are SLH-DSA's
     /// `SK.seed`, `SK.prf` and `PK.seed` (FIPS 205 Algorithm 18), each
     /// [`Algorithm::slh_dsa_n`] bytes.
+    ///
+    /// # Security
+    ///
+    /// All four seeds are secrets: each must be uniformly random, or the output of a KDF from a
+    /// secret of at least the key's security level, and never low-entropy. Never reuse seeds
+    /// across codes or as standalone ML-DSA / SLH-DSA keys (see the crate docs on key separation).
     ///
     /// # Errors
     ///
@@ -396,9 +460,11 @@ impl SigningKey {
         let mut bytes = Vec::with_capacity(alg.public_key_len());
         bytes.extend_from_slice(&ml_pk);
         bytes.extend_from_slice(&with_slh!(&slh, k => <Slh as SlhDsa<P>>::public_key(k)));
+        let mut xi_copy = Zeroizing::new([0u8; ML_SEED_LEN]);
+        xi_copy.copy_from_slice(xi);
         Ok(Self {
             alg,
-            xi: Zeroizing::new(*xi),
+            xi: xi_copy,
             ml,
             slh,
             public: PublicKey { alg, bytes },
@@ -423,7 +489,12 @@ impl SigningKey {
     }
 
     /// A signing key from its encoding `ξ ‖ SK.seed ‖ SK.prf ‖ PK.seed ‖ PK.root`. Both halves
-    /// are rederived from the seeds; the encoded `PK.root` must match the derived one.
+    /// are rederived from the seeds; the encoded `PK.root` must match the derived one (compared in
+    /// constant time).
+    ///
+    /// This runs both key generations before it can reject anything: about 10 ms (code 1) to 15 ms
+    /// (code 2) natively and 42 to 60 ms in wasm. Call it on trusted key storage only, never on
+    /// untrusted input, and keep the resulting key rather than calling it per signature.
     ///
     /// # Errors
     ///
@@ -437,7 +508,7 @@ impl SigningKey {
         let xi: &[u8; ML_SEED_LEN] = xi.try_into().map_err(|_| Error::SecretKeyLength)?;
         let key = Self::from_seeds(alg, xi, &slh[..n], &slh[n..2 * n], &slh[2 * n..3 * n])?;
         // Only `PK.root` can differ: the other three fields were the key's inputs.
-        if key.public.bytes[ML_PK_LEN..] != slh[2 * n..] {
+        if !bool::from(key.public.bytes[ML_PK_LEN..].ct_eq(&slh[2 * n..])) {
             return Err(Error::InconsistentSecretKey);
         }
         Ok(key)
@@ -466,11 +537,13 @@ impl SigningKey {
     }
 
     /// Hedged signing: `ML-DSA-87.Sign(sk1, M, ctx) ‖ SLH-DSA.Sign(sk2, M, ctx)`, with ML-DSA's
-    /// 32-byte `rnd` and then SLH-DSA's `n`-byte `addrnd` drawn from `rng`.
+    /// 32-byte `rnd` and then SLH-DSA's `n`-byte `addrnd` drawn from `rng`. The signature is
+    /// verified before it is returned.
     ///
     /// # Errors
     ///
-    /// [`Error::ContextTooLong`], or [`Error::SigningFailed`] if a backend fails.
+    /// [`Error::ContextTooLong`], [`Error::SigningFailed`] if a backend fails, or
+    /// [`Error::FaultDetected`] if the new signature doesn't verify.
     pub fn sign<R: CryptoRng + ?Sized>(
         &self,
         msg: &[u8],
@@ -485,16 +558,18 @@ impl SigningKey {
         let ml_out: &mut [u8; ML_SIG_LEN] = ml_out.try_into().map_err(|_| Error::SigningFailed)?;
         Ml::sign_hedged(&self.ml, msg, ctx, rng, ml_out)?;
         with_slh!(&self.slh, k => <Slh as SlhDsa<P>>::sign_hedged(k, msg, ctx, rng, slh_out))?;
-        Ok(out)
+        self.checked(msg, ctx, out)
     }
 
     /// Deterministic signing: the same construction with the deterministic variants of both
     /// schemes (FIPS 204's `rnd = {0}^32`; FIPS 205's `opt_rand = PK.seed`). The same key,
-    /// message and context always give the same signature.
+    /// message and context always give the same signature. The signature is verified before it is
+    /// returned.
     ///
     /// # Errors
     ///
-    /// [`Error::ContextTooLong`], or [`Error::SigningFailed`] if a backend fails.
+    /// [`Error::ContextTooLong`], [`Error::SigningFailed`] if a backend fails, or
+    /// [`Error::FaultDetected`] if the new signature doesn't verify.
     pub fn sign_deterministic(&self, msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>, Error> {
         if ctx.len() > MAX_CONTEXT_LEN {
             return Err(Error::ContextTooLong);
@@ -504,7 +579,21 @@ impl SigningKey {
         let ml_out: &mut [u8; ML_SIG_LEN] = ml_out.try_into().map_err(|_| Error::SigningFailed)?;
         Ml::sign_deterministic(&self.ml, msg, ctx, ml_out)?;
         with_slh!(&self.slh, k => <Slh as SlhDsa<P>>::sign_deterministic(k, msg, ctx, slh_out))?;
-        Ok(out)
+        self.checked(msg, ctx, out)
+    }
+
+    /// The fault countermeasure: releases `sig` only if it verifies under this key.
+    fn checked(&self, msg: &[u8], ctx: &[u8], mut sig: Vec<u8>) -> Result<Vec<u8>, Error> {
+        #[cfg(test)]
+        if let Some(i) = tests::INJECT_FAULT.with(core::cell::Cell::get) {
+            sig[i] ^= 1;
+        }
+        if verify(self.alg, &self.public.bytes, msg, ctx, &sig).is_ok() {
+            Ok(sig)
+        } else {
+            sig.zeroize();
+            Err(Error::FaultDetected)
+        }
     }
 }
 
@@ -516,5 +605,70 @@ impl fmt::Debug for SigningKey {
     }
 }
 
-// `xi` is `Zeroizing`, and both backend keys zeroize their secret material on drop.
+// `xi` is `Zeroizing`, and both backend keys are `ZeroizeOnDrop` (the backend traits require it).
 impl ZeroizeOnDrop for SigningKey {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    std::thread_local! {
+        /// A byte of the next signature to flip before the fault check, simulating a fault.
+        pub(crate) static INJECT_FAULT: core::cell::Cell<Option<usize>> =
+            const { core::cell::Cell::new(None) };
+    }
+
+    struct Rng(u64);
+    impl rand_core::TryRng for Rng {
+        type Error = core::convert::Infallible;
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            Ok(self.try_next_u64()?.to_le_bytes()[4..]
+                .iter()
+                .fold(0, |a, &b| a << 8 | u32::from(b)))
+        }
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            Ok(self.0)
+        }
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+            for b in dst {
+                *b = self.try_next_u64()?.to_le_bytes()[7];
+            }
+            Ok(())
+        }
+    }
+    // Test-only stand-in; never used for keys outside this module.
+    impl rand_core::TryCryptoRng for Rng {}
+
+    /// A signature with a flipped bit in either half is caught by the fault check, in both
+    /// signing modes, and no signature is released.
+    #[test]
+    fn verify_after_sign_catches_faults() {
+        for alg in Algorithm::ALL {
+            let key = SigningKey::generate(alg, &mut Rng(1));
+            for i in [0, ML_SIG_LEN - 1, ML_SIG_LEN, alg.signature_len() - 1] {
+                INJECT_FAULT.with(|f| f.set(Some(i)));
+                let hedged = key.sign(b"m", b"c", &mut Rng(2));
+                let det = key.sign_deterministic(b"m", b"c");
+                INJECT_FAULT.with(|f| f.set(None));
+                assert_eq!(hedged, Err(Error::FaultDetected), "{alg:?} byte {i}");
+                assert_eq!(det, Err(Error::FaultDetected), "{alg:?} byte {i}");
+            }
+            assert!(key.sign(b"m", b"c", &mut Rng(2)).is_ok());
+            assert!(key.sign_deterministic(b"m", b"c").is_ok());
+        }
+    }
+
+    /// The signing key stays small (the expanded ML-DSA key is boxed), and its parts are
+    /// `ZeroizeOnDrop`.
+    #[test]
+    fn signing_key_is_small_and_zeroizes() {
+        fn zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        zeroize_on_drop::<SigningKey>();
+        zeroize_on_drop::<<Ml as MlDsa87>::SigningKey>();
+        assert!(core::mem::size_of::<SigningKey>() < 1024);
+    }
+}

@@ -3,7 +3,8 @@ name = "rpl-sig"
 description = "Strict composite post-quantum signature: ML-DSA-87 (FIPS 204) and SLH-DSA (FIPS 205), both of which must verify"
 version = "0.1.0"
 edition.workspace = true
-# The RustCrypto `ml-dsa` and `slh-dsa` crates need Rust 1.87.
+# The RustCrypto `ml-dsa` and `slh-dsa` crates need Rust 1.87; checked: the crate builds and its
+# tests pass on 1.87.0.
 rust-version = "1.87"
 license.workspace = true
 repository.workspace = true
@@ -12,16 +13,29 @@ readme = "README.md"
 
 [features]
 default = ["rustcrypto"]
-# The RustCrypto backend (`ml-dsa`, `slh-dsa`). Exactly one backend must be enabled.
-rustcrypto = ["dep:ml-dsa", "dep:slh-dsa"]
+# Backends, one feature per primitive. Features are additive: enabling more than one backend for
+# a primitive compiles, and the precedence order in `src/backend/mod.rs` picks one.
+rustcrypto = ["rustcrypto-ml-dsa", "rustcrypto-slh-dsa"]
+rustcrypto-ml-dsa = ["dep:ml-dsa"]
+rustcrypto-slh-dsa = ["dep:slh-dsa", "dep:sha2", "dep:hmac", "dep:typenum"]
 
 [dependencies]
-# `ml-dsa` >= 0.1.2: earlier versions are affected by CVE-2026-24850.
+# `ml-dsa` >= 0.1.3: versions before 0.1.2 are affected by CVE-2026-24850.
 ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc", "rand_core", "zeroize"], optional = true }
-# `slh-dsa`'s own `alloc` feature is left off: it fails to build without `pkcs8/alloc`, and this
-# crate does its own allocation.
-slh-dsa = { version = "0.2.0", default-features = false, features = ["zeroize"], optional = true }
+# Pinned exactly: SLH-DSA key generation from seeds goes through `slh_keygen_internal`, which the
+# crate marks `#[doc(hidden)]` ("for KAT validation") and so is outside its SemVer promise. The
+# ACVP keyGen known-answer tests (`kat/slh-dsa-keygen.txt`) guard its behaviour; review the
+# hidden API and rerun them before moving this pin. `slh-dsa`'s own `alloc` feature is left off:
+# it fails to build without `pkcs8/alloc`, and this crate does its own allocation.
+slh-dsa = { version = "=0.2.0", default-features = false, features = ["zeroize"], optional = true }
+# Not used directly: `slh-dsa`'s `zeroize` feature doesn't reach the SHA-2 and HMAC states that
+# hold `SK.seed` and `SK.prf`, so these entries turn on their `zeroize` features.
+sha2 = { version = "0.11", default-features = false, features = ["zeroize"], optional = true }
+hmac = { version = "0.13", default-features = false, features = ["zeroize"], optional = true }
+# Compile-time checks that this crate's SLH-DSA lengths match `slh-dsa`'s.
+typenum = { version = "1.17", default-features = false, optional = true }
 rand_core = { version = "0.10", default-features = false }
+subtle = { version = "2.6", default-features = false }
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 # No `getrandom`, on any target: all randomness comes from the caller's `rand_core::CryptoRng`, and
 # nothing in this dependency tree pulls `getrandom` in, so `wasm32-unknown-unknown` needs no

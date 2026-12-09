@@ -1,18 +1,29 @@
 //! Property tests: random messages and contexts round-trip, any change to the message or
-//! context is rejected, and verification never panics on arbitrary input. Case counts are small
-//! because SLH-DSA signing is slow.
+//! context is rejected, and verification never panics on arbitrary input, including a valid
+//! ML-DSA half followed by arbitrary SLH-DSA bytes (so the SLH-DSA verifier is reached). Case
+//! counts are small because SLH-DSA signing is slow.
 
 use std::sync::LazyLock;
 
 use proptest::prelude::*;
 use rand::{SeedableRng, rngs::StdRng};
-use rpl_sig::{Algorithm, MAX_CONTEXT_LEN, SigningKey, verify};
+use rpl_sig::{Algorithm, MAX_CONTEXT_LEN, ML_DSA_87_SIGNATURE_LEN, SigningKey, verify};
 
 static KEYS: LazyLock<Vec<SigningKey>> = LazyLock::new(|| {
     let mut rng = StdRng::seed_from_u64(0x5eed);
     Algorithm::ALL
         .into_iter()
         .map(|alg| SigningKey::generate(alg, &mut rng))
+        .collect()
+});
+
+const MSG: &[u8] = b"fixed message";
+const CTX: &[u8] = b"fixed context";
+
+/// One deterministic signature per key over `MSG` and `CTX`.
+static SIGS: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
+    KEYS.iter()
+        .map(|k| k.sign_deterministic(MSG, CTX).unwrap())
         .collect()
 });
 
@@ -72,5 +83,21 @@ proptest! {
         let mut sig = vec![0u8; len];
         rand::Rng::fill_bytes(&mut StdRng::seed_from_u64(sig_fill), &mut sig);
         prop_assert!(verify(alg, &pk, &msg, &ctx, &sig).is_err());
+    }
+
+    #[test]
+    fn a_valid_ml_dsa_half_with_arbitrary_slh_dsa_bytes_is_rejected(
+        i in alg_index(),
+        fill in any::<u64>(),
+        keep_prefix in 0usize..64,
+    ) {
+        let key = &KEYS[i];
+        let mut sig = SIGS[i].clone();
+        prop_assert_eq!(key.public_key().verify(MSG, CTX, &sig), Ok(()));
+        // Replace the SLH-DSA half, except possibly a prefix of it (its randomizer `R` and the
+        // start of the FORS signature), with arbitrary bytes.
+        let slh = &mut sig[ML_DSA_87_SIGNATURE_LEN + keep_prefix..];
+        rand::Rng::fill_bytes(&mut StdRng::seed_from_u64(fill), slh);
+        prop_assert!(key.public_key().verify(MSG, CTX, &sig).is_err());
     }
 }

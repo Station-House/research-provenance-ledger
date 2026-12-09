@@ -96,14 +96,14 @@ fn ml_dsa_87_siggen() {
             (&*r["signatureInterface"], &*r["preHash"]),
             ("external", "pure")
         );
-        let sk = Ml::kat_signing_key_from_expanded(&field(&r, "sk")).unwrap();
+        let sk = field(&r, "sk");
         let (msg, ctx) = (field(&r, "message"), field(&r, "context"));
         let mut sig = [0u8; ML_SIG_LEN];
         if r["deterministic"] == "true" {
-            Ml::sign_deterministic(&sk, &msg, &ctx, &mut sig).unwrap();
+            Ml::kat_sign_expanded::<ReplayRng>(&sk, &msg, &ctx, None, &mut sig).unwrap();
         } else {
             let mut rng = ReplayRng(field(&r, "rnd"));
-            Ml::sign_hedged(&sk, &msg, &ctx, &mut rng, &mut sig).unwrap();
+            Ml::kat_sign_expanded(&sk, &msg, &ctx, Some(&mut rng), &mut sig).unwrap();
             assert!(rng.0.is_empty(), "rnd not fully used");
         }
         assert_eq!(sig.to_vec(), field(&r, "signature"), "{}", id(&r));
@@ -223,31 +223,66 @@ macro_rules! by_set {
     };
 }
 
+const SETS: [&str; 3] = [
+    "SLH-DSA-SHA2-128s",
+    "SLH-DSA-SHA2-192s",
+    "SLH-DSA-SHA2-128f",
+];
+
+/// Counts the records per `(parameter set, tag)`, then checks that every set has every tag.
+fn assert_coverage(seen: &[(String, &str)], tags: &[&str]) {
+    for set in SETS {
+        for tag in tags {
+            assert!(
+                seen.iter().any(|(s, t)| s == set && t == tag),
+                "no {tag} vector for {set}"
+            );
+        }
+    }
+}
+
 #[test]
 fn slh_dsa_keygen() {
+    let mut seen = Vec::new();
     for r in records(include_str!("../kat/slh-dsa-keygen.txt")) {
         by_set!(slh_keygen, &r);
+        seen.push((r["parameterSet"].clone(), "keygen"));
+    }
+    for set in SETS {
+        assert!(seen.iter().filter(|(s, _)| s == set).count() >= 2, "{set}");
     }
 }
 
 #[test]
 fn slh_dsa_siggen() {
+    let mut seen = Vec::new();
     for r in records(include_str!("../kat/slh-dsa-siggen.txt")) {
         by_set!(slh_siggen, &r);
+        let set = r["parameterSet"].clone();
+        let mode = if r["deterministic"] == "true" {
+            "deterministic"
+        } else {
+            "hedged"
+        };
+        seen.push((set.clone(), mode));
+        if r["context"].is_empty() {
+            seen.push((set, "empty context"));
+        }
     }
+    assert_coverage(&seen, &["deterministic", "hedged", "empty context"]);
 }
 
 #[test]
 fn slh_dsa_sigver() {
-    let (mut pass, mut fail) = (0, 0);
+    let mut seen = Vec::new();
     for r in records(include_str!("../kat/slh-dsa-sigver.txt")) {
-        if by_set!(slh_sigver, &r) {
-            pass += 1;
-        } else {
-            fail += 1;
-        }
+        let valid = by_set!(slh_sigver, &r);
+        seen.push((
+            r["parameterSet"].clone(),
+            if valid { "valid" } else { "invalid" },
+        ));
     }
-    assert!(pass > 0 && fail > 0);
+    assert_coverage(&seen, &["valid", "invalid"]);
 }
 
 /// The composite public key from ACVP key-generation seeds is the concatenation of the two ACVP

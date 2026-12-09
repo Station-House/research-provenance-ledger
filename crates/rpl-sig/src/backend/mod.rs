@@ -1,24 +1,39 @@
 //! The two primitives behind small internal traits, so that a backend can be swapped without any
 //! change to the public API.
 //!
-//! A backend implements [`MlDsa87`] once and [`SlhDsa`] for each of the three parameter sets. Every
-//! byte string handed to a backend has already been length-checked by the caller (the crate's
-//! public functions); a backend still never panics on a wrong length, it returns `false` or an
-//! error instead.
+//! A backend implements [`MlDsa87`] once, or [`SlhDsa`] for each of the three parameter sets, or
+//! both. Every byte string handed to a backend has already been length-checked by the caller (the
+//! crate's public functions); a backend still never panics on a wrong length, it returns `false` or
+//! an error instead.
+//!
+//! Backends are chosen per primitive, by additive features. If several backends for one primitive
+//! are enabled (for example through Cargo's feature unification), the first in the precedence order
+//! below wins, so every feature combination compiles. Today there is one backend per primitive:
+//!
+//! - ML-DSA-87: `rustcrypto-ml-dsa`;
+//! - SLH-DSA: `rustcrypto-slh-dsa`.
+//!
+//! A new backend goes ahead of or behind these in the `cfg`s below, by decision.
 
 use rand_core::CryptoRng;
-use zeroize::Zeroizing;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::Error;
 
-#[cfg(feature = "rustcrypto")]
-pub(crate) mod rustcrypto;
+#[cfg(feature = "rustcrypto-ml-dsa")]
+pub(crate) mod rustcrypto_ml_dsa;
+#[cfg(feature = "rustcrypto-slh-dsa")]
+pub(crate) mod rustcrypto_slh_dsa;
 
-#[cfg(feature = "rustcrypto")]
-pub(crate) use rustcrypto::{RustCryptoMlDsa87 as Ml, RustCryptoSlhDsa as Slh};
+#[cfg(feature = "rustcrypto-ml-dsa")]
+pub(crate) use rustcrypto_ml_dsa::RustCryptoMlDsa87 as Ml;
+#[cfg(not(feature = "rustcrypto-ml-dsa"))]
+compile_error!("rpl-sig needs an ML-DSA-87 backend: enable `rustcrypto-ml-dsa`");
 
-#[cfg(not(feature = "rustcrypto"))]
-compile_error!("rpl-sig needs a backend: enable the `rustcrypto` feature");
+#[cfg(feature = "rustcrypto-slh-dsa")]
+pub(crate) use rustcrypto_slh_dsa::RustCryptoSlhDsa as Slh;
+#[cfg(not(feature = "rustcrypto-slh-dsa"))]
+compile_error!("rpl-sig needs an SLH-DSA backend: enable `rustcrypto-slh-dsa`");
 
 /// ML-DSA-87 public key length (FIPS 204, Table 2).
 pub(crate) const ML_PK_LEN: usize = 2592;
@@ -29,8 +44,9 @@ pub(crate) const ML_SEED_LEN: usize = 32;
 
 /// ML-DSA-87 (FIPS 204), pure signing only.
 pub(crate) trait MlDsa87 {
-    /// A signing key; it must zeroize its secret material on drop.
-    type SigningKey;
+    /// A signing key. It must zeroize its secret material on drop, and should be small to move
+    /// (box large expanded keys).
+    type SigningKey: ZeroizeOnDrop;
 
     /// `ML-DSA.KeyGen_internal(ξ)` (FIPS 204, Algorithm 6): the signing key and the encoded
     /// public key.
@@ -59,10 +75,16 @@ pub(crate) trait MlDsa87 {
     /// bytes.
     fn verify(pk: &[u8; ML_PK_LEN], msg: &[u8], ctx: &[u8], sig: &[u8; ML_SIG_LEN]) -> bool;
 
-    /// A signing key from a FIPS 204 `skEncode` encoding, for the ACVP known-answer tests (which
-    /// give expanded keys, not seeds). `None` if the bytes have the wrong length.
+    /// Signs with a key given in FIPS 204 `skEncode` form, for the ACVP known-answer tests (which
+    /// give expanded keys, not seeds): hedged with `rng`, or deterministic if it is `None`.
     #[cfg(test)]
-    fn kat_signing_key_from_expanded(sk: &[u8]) -> Option<Self::SigningKey>;
+    fn kat_sign_expanded<R: CryptoRng + ?Sized>(
+        expanded_sk: &[u8],
+        msg: &[u8],
+        ctx: &[u8],
+        rng: Option<&mut R>,
+        out: &mut [u8; ML_SIG_LEN],
+    ) -> Result<(), Error>;
 }
 
 /// An SLH-DSA parameter set (FIPS 205, Table 2).
@@ -95,8 +117,8 @@ impl SlhParams for Sha2_128f {
 
 /// SLH-DSA (FIPS 205) for the parameter set `P`, pure signing only.
 pub(crate) trait SlhDsa<P: SlhParams> {
-    /// A signing key; it must zeroize its secret material on drop.
-    type SigningKey;
+    /// A signing key. It must zeroize its secret material on drop.
+    type SigningKey: ZeroizeOnDrop;
 
     /// `slh_keygen_internal(SK.seed, SK.prf, PK.seed)` (FIPS 205, Algorithm 18). Each seed is
     /// `P::N` bytes; `None` otherwise.

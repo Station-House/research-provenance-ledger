@@ -446,12 +446,15 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 name = "rpl-sig"
 version = "0.1.0"
 dependencies = [
+ "hmac",
  "ml-dsa",
  "proptest",
  "rand 0.10.5",
  "rand_core 0.10.1",
  "sha2",
  "slh-dsa",
+ "subtle",
+ "typenum",
  "zeroize",
 ]
 

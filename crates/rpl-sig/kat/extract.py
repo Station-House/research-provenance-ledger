@@ -29,7 +29,7 @@ SOURCES = [
     (
         "ml-dsa-87-sigver.txt",
         "ML-DSA-sigVer-FIPS204",
-        [(5, [63, 61, 74, 70, 66])],
+        [(5, [63, 61, 64, 74, 70, 72, 66])],
         ["pk", "message", "context", "signature", "testPassed", "reason"],
     ),
     (
@@ -41,7 +41,7 @@ SOURCES = [
     (
         "slh-dsa-siggen.txt",
         "SLH-DSA-sigGen-FIPS205",
-        [(19, [160, 159]), (55, [474]), (21, [180]), (57, [491]), (1, [4]), (37, [319])],
+        [(19, [160, 159]), (55, [474]), (21, [180, 182]), (57, [491]), (1, [4, 2]), (37, [319])],
         ["sk", "pk", "message", "context", "additionalRandomness", "signature"],
     ),
     (
