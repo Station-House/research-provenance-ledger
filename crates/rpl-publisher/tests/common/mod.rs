@@ -153,6 +153,10 @@ pub struct LogState {
     /// Append this many ordinary entries before the record (they land between `size(S)` and
     /// the record's index).
     pub entries_before_record: usize,
+    /// After the next seal is appended, corrupt (flip the first byte of) every tile it wrote
+    /// that wasn't there before: a party on the path serving bad tiles for `M`. `publish`
+    /// restores them.
+    pub corrupt_tiles_after_seal: bool,
 }
 
 /// What the floor refusal's `rpl-seal-floor` header says.
@@ -244,6 +248,7 @@ impl World {
                 corrupt_receipt: false,
                 record_with_fewer_tokens: None,
                 entries_before_record: 0,
+                corrupt_tiles_after_seal: false,
             }),
             tsa: RefCell::new(tsa),
             seal_posts: Cell::new(0),
@@ -481,7 +486,19 @@ impl World {
         }
         let size = st.log.size();
         let tiles = st.log.tiles_for(size);
+        let fresh: Vec<String> = tiles
+            .iter()
+            .map(|(p, _)| p.clone())
+            .filter(|p| !st.tiles.contains_key(p))
+            .collect();
         st.tiles.extend(tiles);
+        if st.corrupt_tiles_after_seal {
+            st.corrupt_tiles_after_seal = false;
+            assert_ne!(fresh.len(), 0);
+            for path in &fresh {
+                st.tiles.get_mut(path).unwrap()[0] ^= 0x01;
+            }
+        }
         st.published = size;
         self.answer_seal(&mut st, index, &entry)
     }

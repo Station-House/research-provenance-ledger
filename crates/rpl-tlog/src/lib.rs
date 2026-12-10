@@ -46,7 +46,10 @@
 //! median `T_ckpt` with O9a judged on it (D54), and seal records (D57): in the
 //! timestamp-authority phase a seal's times come from the tokens in its seal record. v0.4.2 added
 //! the seal nudge (`rpl-seal-nudge/v1`, an ordinary entry that moves an idle log past a stuck
-//! seal floor) and its API names. v0.5.0 adds a seal scan's saved progress
+//! seal floor) and its API names. v0.4.3 added [`tiles::TileSet::prove_consistency`], which
+//! tells a tile that doesn't authenticate against the newer checkpoint's root (a read error, no
+//! verdict) from authenticated tiles that show a fork; `impl ConsistencyProofs for TileSet` uses
+//! it, so a tampered tile is an error, never an alarm. v0.5.0 adds a seal scan's saved progress
 //! ([`SealScanState`], `rpl-seal-scan-state/v1`) and resuming from it, reading only the entries
 //! after it ([`SealScanner::resume`]); `SealScanner::seal_for` and `first_seal_including` now
 //! answer a `Result` (a breaking change). Not yet

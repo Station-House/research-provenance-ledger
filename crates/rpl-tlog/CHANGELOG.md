@@ -60,6 +60,63 @@ before (`.unwrap()` or `?` at a call site is the whole migration). Everything el
 ### Changed
 
 - `rpl-tsa` 0.1.1 (for `rpl_tsa::VERSION`).
+## 0.4.3 (2026-12-10)
+
+A tampered tile is no longer a false fork alarm. **Additive, no breaking change:** no type,
+variant or signature changes, and code written against 0.4.2 builds unchanged.
+
+`TileSet::consistency_proof` returns `TileError::InconsistentRoot` both for a tile that doesn't
+authenticate against `new.root` and for authenticated tiles that don't prove `old`. The first is
+a read error: any party on the path (a CDN, a mirror, storage) can corrupt a tile, so it says
+nothing about the log. Only the second is evidence. In 0.4.2, `impl ConsistencyProofs for
+TileSet` mapped both to `Ok(None)` ("no proof"), so `ClientState` raised `Alarm::Rollback` on a
+tampered tile.
+
+### Added
+
+- `TileSet::prove_consistency(old, new) -> Result<Option<Proof>, TileError>`:
+  - `Ok(Some(proof))` if the tiles prove that `new` extends `old`;
+  - `Ok(None)` if tiles authenticated against `new.root` show that `new` doesn't extend `old`
+    (a proof from authenticated tiles that doesn't verify, equal sizes with different roots, or
+    an empty tree whose root isn't `EMPTY_HASH`);
+  - `Err(TileError::InconsistentRoot)` if a tile doesn't authenticate against `new.root`, or a
+    hash tile has the wrong length. This is a read error with no verdict: retry, or fetch the
+    tile elsewhere;
+  - `MissingTile`, `InvalidRange` and `Tlog` errors as before.
+
+  Every hash in the proof is read through `tlog_tiles`' `TileHashReader`, which authenticates
+  every tile it reads against the tree's root before it returns a hash.
+- `tests/v0_4_3.rs` tests five things:
+  - every tampered hash tile, whether a flipped byte, truncated or overlong, for several size
+    pairs (one with a power-of-two older size), on an honest extension and on a fork; and a
+    forked `old` over the same authenticated tiles, which is `Ok(None)` for every pair;
+  - the verdicts and errors of `prove_consistency`;
+  - `ClientState::serve` (an extension and a stale, smaller checkpoint), `compare` (the mirror's
+    entries in either order, and a mirror fork) and `gate` (a checkpoint below and above the
+    mirrored one) over tampered tiles, which return the error and leave the state unchanged with
+    no alarm;
+  - with authenticated tiles, a genuine fork and an equal-size root mismatch, which still raise
+    `Alarm::Rollback` (and a smaller checkpoint on another branch), a mirror fork, which raises
+    `Alarm::MirrorFork`, and a gate of a forked checkpoint, which raises `Alarm::Clash`;
+  - the seal scan, which raises `SealAlarm::InconsistentRoot` from authenticated tiles. The same
+    log-signed record spliced into another log's entry bundle, a malformed bundle, or any
+    tampered hash tile is `ScanError::Tile` instead, and raises no alarm.
+
+### Changed
+
+- `impl ConsistencyProofs for TileSet` uses `prove_consistency`. It answers `Ok(None)` only on
+  authenticated evidence, and a tile that doesn't authenticate is now
+  `Err(TileError::InconsistentRoot)`, the trait's "no verdict, retry later". So `ClientState`
+  returns the error and changes nothing, where it used to raise `Alarm::Rollback`. A genuine fork
+  still raises `Alarm::Rollback` in every path. `tests/tiles.rs`'s end-to-end test now checks
+  this.
+- `TileSet::consistency_proof` is unchanged: same signature, same results. Its documentation now
+  names the conflation and points to `prove_consistency`.
+- Documentation: `ConsistencyProofs::consistency_proof` and `ProofCache::insert` now say that
+  `Ok(None)` / `None` is a verdict, for authenticated evidence of non-extension only (or the
+  log's own answer that it has no proof); data that fails authentication must be `Err`, and
+  never cached as `None`. `SealScanner::observe` says why `consistency_proof` is safe after
+  `root_at` and points to `prove_consistency` elsewhere.
 
 ## 0.4.2 (2026-12-10)
 

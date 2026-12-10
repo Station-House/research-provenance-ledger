@@ -35,16 +35,29 @@ use crate::{
 
 /// A source of consistency proofs, usually the log itself.
 pub trait ConsistencyProofs {
-    /// A transport or storage error: no verdict, retry later.
+    /// A transport or storage error, including data that fails authentication (a tampered
+    /// tile, [`crate::tiles::TileSet::prove_consistency`]): no verdict, retry later.
     type Error;
 
-    /// A proof that `new` extends `old` (`old.size < new.size`), or `Ok(None)` if the source has
-    /// none. A log that can't produce a valid proof is treated as having none: from the client's
-    /// side the two can't be told apart, and either is the log's fault.
+    /// A proof that `new` extends `old` (`old.size < new.size`), or `Ok(None)` for "no proof".
+    ///
+    /// `Ok(None)` is a verdict: the caller raises an alarm on it ([`Alarm::Rollback`],
+    /// [`Alarm::Clash`], [`Alarm::MirrorFork`]). Return it only on authenticated evidence that
+    /// `new` doesn't extend `old` (tiles authenticated against `new.root` that show another
+    /// root at `old.size`, as [`crate::tiles::TileSet::prove_consistency`] decides), or when a
+    /// source the caller trusts to answer for the log (the log itself, over an authenticated
+    /// channel) says it has no proof: a log that can't produce a valid proof is then treated as
+    /// having none, and that is the log's fault. A returned proof needn't be trusted: the
+    /// caller verifies it, and one that doesn't verify counts as none.
+    ///
+    /// Data that fails authentication (a tampered or truncated tile, a malformed response from
+    /// any party on the path) is **never** `Ok(None)`: it says nothing about the log, so return
+    /// it as `Err`.
     ///
     /// # Errors
     ///
-    /// A transport or storage error.
+    /// A transport or storage error, or data that fails authentication: no verdict, and the
+    /// caller's state is left unchanged.
     fn consistency_proof(
         &self,
         old: &Checkpoint,
@@ -162,6 +175,13 @@ impl ProofCache {
     }
 
     /// Records the log's answer for `old → new`: its proof, or `None` if it has none.
+    ///
+    /// `None` is a verdict (see [`ConsistencyProofs::consistency_proof`]): record it only on
+    /// authenticated evidence that `new` doesn't extend `old` (for example
+    /// [`crate::tiles::TileSet::prove_consistency`] returning `Ok(None)`), or the log's own
+    /// answer that it has no proof. Never record `None` for a fetch that failed or for data
+    /// that didn't authenticate (a tampered tile): leave the entry out instead, so the
+    /// transition returns [`MissingProof`] and leaves the state unchanged, and fetch again.
     pub fn insert(&mut self, old: &Checkpoint, new: &Checkpoint, proof: Option<Vec<Hash>>) {
         self.proofs.insert(Self::key(old, new), proof);
     }
