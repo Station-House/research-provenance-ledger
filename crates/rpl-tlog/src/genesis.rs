@@ -15,14 +15,14 @@
 //! timestamp-authority phase) are out of scope for this module and this release: a verifier is
 //! configured from the genesis alone.
 //!
-//! # Encoding (format 1)
+//! # Encoding (format 2)
 //!
 //! All integers are big-endian. `str8` is a `u8` length followed by that many bytes; `bytes16` is
 //! a `u16` length followed by that many bytes. The fields come in this order, with nothing
 //! before, between or after them:
 //!
 //! ```text
-//! u8       format                    = 0x01
+//! u8       format                    = 0x02
 //! str8     origin                    1..=128 bytes
 //! u16      log key count             >= 1
 //!   per log key:
@@ -39,12 +39,16 @@
 //! u16      timestamp-authority count
 //!   per authority:
 //!     str8     name
-//!     u8[32]   certificate hash      SHA-256 of the authority's certificate
+//!     u8       pin count             1..=4
+//!     u8[32]   certificate hash      × pin count: SHA-256 of each signing certificate (DER)
 //! u16      k_tsa
 //! u8       bootstrap phase           1 = timestamp authority, 2 = witnessed
 //! ```
 //!
 //! Lists keep the order they are given in; the order is part of the encoding (and so of the pin).
+//! **Format 1** (one certificate hash per authority, no pin count) was retired before any
+//! deployment (SPEC §7.8, D56): its format byte `0x01` is rejected as
+//! [`GenesisError::UnsupportedFormat`].
 //! Decoding is strict: an input longer than one log entry (checked right after the format byte,
 //! before anything is allocated), a wrong format byte, a truncated field, an unknown code, a length that
 //! doesn't match its algorithm, or any trailing byte is an error, and a decoded genesis must also
@@ -63,8 +67,15 @@
 //!   keys are pairwise distinct too (one key under two names would fill two slots). With `n`
 //!   witnesses, `k ≤ n`, and `2k > n` when `n > 0` (so `k = 0` exactly when `n = 0`; SPEC §7.4).
 //! - Timestamp-authority names are 1 to 255 bytes of UTF-8 with no control characters, pairwise
-//!   distinct, as are their certificate hashes. With `m` authorities, `k_tsa = 0` when `m = 0`,
-//!   and `3 ≤ k_tsa ≤ m` otherwise (`P_k_tsa ≥ 3` is a SPEC hard bound, §7.5).
+//!   distinct. Each authority has **one to four** pins ([`MAX_TSA_PINS`], D56), and no certificate
+//!   hash appears twice anywhere in the list, within one authority or across two. A token counts
+//!   for an authority if its signing certificate matches any of its pins, and the authority counts
+//!   once, by name. At most [`MAX_TSAS`] authorities (the most `rpl-tsa` verifies against). With
+//!   `m` authorities, `k_tsa = 0` when `m = 0`, and `3 ≤ k_tsa ≤ m` otherwise (`P_k_tsa ≥ 3` is a
+//!   SPEC hard bound, §7.5).
+//! - Each authority must be run by a different organisation (SPEC §7.2, D55). Code can't check
+//!   ownership: the genesis documentation records each entry's legal operator and URL, and the
+//!   review of a genesis or `ParamChange` enforces it.
 //! - The bootstrap phase is consistent: the timestamp-authority phase needs a non-empty authority
 //!   list (so `3 ≤ k_tsa ≤ m`) and no witnesses (`k = 0`, SPEC §7.4: witnesses come with the
 //!   cutover), and the witnessed phase needs `k ≥ 1`. The unattested phase
@@ -80,8 +91,14 @@ use tlog_core::{Hash, record_hash, verify_inclusion_proof};
 
 use crate::{api::MAX_ENTRY_LEN, checkpoint::Checkpoint, composite};
 
-/// The genesis encoding's format byte.
-pub const GENESIS_FORMAT: u8 = 1;
+/// The genesis encoding's format byte (format 2; format 1 is retired and rejected).
+pub const GENESIS_FORMAT: u8 = 2;
+
+/// The most certificate pins a timestamp authority can have (D56): `rpl-tsa`'s own limit.
+pub const MAX_TSA_PINS: usize = rpl_tsa::limits::MAX_PINS_PER_AUTHORITY;
+
+/// The most timestamp authorities a genesis can list: `rpl-tsa`'s own limit on an authority list.
+pub const MAX_TSAS: usize = rpl_tsa::limits::MAX_AUTHORITIES;
 
 /// The longest origin, in bytes.
 pub const MAX_ORIGIN_LEN: usize = 128;
@@ -159,14 +176,37 @@ pub struct GenesisWitness {
     pub key: Vec<u8>,
 }
 
-/// A timestamp authority as the genesis lists it: an opaque descriptor (SPEC §7.2,
-/// `P_tsa_list`). RFC 3161 token verification comes in a later release.
+/// A timestamp authority as the genesis lists it (SPEC §7.2, §7.8, `P_tsa_list`): a name and one
+/// to four certificate pins (D56). It implements [`rpl_tsa::PinnedAuthority`], so `rpl-tsa`
+/// verifies tokens against it directly; counting a seal's logged tokens (D57) comes in a later
+/// release.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimestampAuthority {
-    /// The authority's name.
+    /// The authority's name; the authority counts once by name.
     pub name: String,
-    /// SHA-256 of the authority's certificate.
-    pub cert_hash: [u8; 32],
+    /// SHA-256 of each of the authority's signing certificates (DER), one to [`MAX_TSA_PINS`].
+    pub pins: Vec<[u8; 32]>,
+}
+
+impl TimestampAuthority {
+    /// An authority with one pin.
+    #[must_use]
+    pub fn single(name: impl Into<String>, pin: [u8; 32]) -> Self {
+        Self {
+            name: name.into(),
+            pins: vec![pin],
+        }
+    }
+}
+
+impl rpl_tsa::PinnedAuthority for TimestampAuthority {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn cert_sha256s(&self) -> &[[u8; 32]] {
+        &self.pins
+    }
 }
 
 /// The bootstrap phase a log starts in (SPEC §7.4).
@@ -329,6 +369,9 @@ pub(crate) fn validate_policy(p: &GenesisParams) -> Result<(), &'static str> {
     if n > 0 && 2 * k <= n {
         return Err("2k > n is required");
     }
+    if p.timestamp_authorities.len() > MAX_TSAS {
+        return Err("more than 64 timestamp authorities");
+    }
     let mut tsa_names = BTreeSet::new();
     let mut tsa_certs = BTreeSet::new();
     for tsa in &p.timestamp_authorities {
@@ -340,8 +383,13 @@ pub(crate) fn validate_policy(p: &GenesisParams) -> Result<(), &'static str> {
         if !tsa_names.insert(tsa.name.as_str()) {
             return Err("duplicate timestamp-authority name");
         }
-        if !tsa_certs.insert(tsa.cert_hash) {
-            return Err("duplicate timestamp-authority certificate");
+        if tsa.pins.is_empty() || tsa.pins.len() > MAX_TSA_PINS {
+            return Err("a timestamp authority needs one to four certificate pins");
+        }
+        for pin in &tsa.pins {
+            if !tsa_certs.insert(*pin) {
+                return Err("duplicate timestamp-authority certificate pin");
+            }
         }
     }
     let m = p.timestamp_authorities.len();
@@ -407,7 +455,12 @@ fn encode(p: &GenesisParams) -> Result<Vec<u8>, GenesisError> {
     put_count(&mut out, p.timestamp_authorities.len())?;
     for tsa in &p.timestamp_authorities {
         put_str8(&mut out, &tsa.name)?;
-        out.extend_from_slice(&tsa.cert_hash);
+        let count = u8::try_from(tsa.pins.len())
+            .map_err(|_| GenesisError::InvalidPolicy("too many pins"))?;
+        out.push(count);
+        for pin in &tsa.pins {
+            out.extend_from_slice(pin);
+        }
     }
     out.extend_from_slice(&p.k_tsa.to_be_bytes());
     out.push(p.bootstrap.code().ok_or(GenesisError::InvalidPolicy(
@@ -426,8 +479,8 @@ fn encode(p: &GenesisParams) -> Result<Vec<u8>, GenesisError> {
 const MIN_LOG_KEY_WIRE: usize = 2 + 2 + 2624;
 /// A witness: a 1-byte name with its length, code, parameter, length, and an ML-DSA-44 key.
 const MIN_WITNESS_WIRE: usize = 1 + 1 + 2 + 2 + 2 + ML_DSA_44_PUBLIC_KEY_LEN;
-/// A timestamp authority: a 1-byte name with its length, and the certificate hash.
-const MIN_TSA_WIRE: usize = 1 + 1 + 32;
+/// A timestamp authority: a 1-byte name with its length, the pin count, and one pin.
+const MIN_TSA_WIRE: usize = 1 + 1 + 1 + 32;
 
 /// A strict reader over the encoding.
 struct Reader<'a> {
@@ -490,8 +543,9 @@ impl Genesis {
     /// # Errors
     ///
     /// [`GenesisError::UnsupportedFormat`], [`GenesisError::Truncated`],
-    /// [`GenesisError::TrailingBytes`] or [`GenesisError::Malformed`] if the bytes aren't a format-1
-    /// encoding, or [`GenesisError::InvalidPolicy`] if the genesis they encode is invalid.
+    /// [`GenesisError::TrailingBytes`] or [`GenesisError::Malformed`] if the bytes aren't a format-2
+    /// encoding (format 1 is retired: [`GenesisError::UnsupportedFormat`]), or
+    /// [`GenesisError::InvalidPolicy`] if the genesis they encode is invalid.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, GenesisError> {
         let mut r = Reader { rest: bytes };
         let format = r.u8()?;
@@ -536,8 +590,16 @@ impl Genesis {
             Vec::with_capacity(usize::from(n_tsa).min(r.rest.len() / MIN_TSA_WIRE));
         for _ in 0..n_tsa {
             let name = r.str8()?;
-            let cert_hash = r.array32()?;
-            timestamp_authorities.push(TimestampAuthority { name, cert_hash });
+            let count = usize::from(r.u8()?);
+            if count == 0 || count > MAX_TSA_PINS {
+                return Err(GenesisError::Malformed(
+                    "a timestamp authority's pin count must be 1 to 4",
+                ));
+            }
+            let pins = (0..count)
+                .map(|_| r.array32())
+                .collect::<Result<Vec<_>, _>>()?;
+            timestamp_authorities.push(TimestampAuthority { name, pins });
         }
         let k_tsa = r.u16()?;
         let bootstrap = match r.u8()? {

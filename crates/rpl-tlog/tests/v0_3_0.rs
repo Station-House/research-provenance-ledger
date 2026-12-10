@@ -101,7 +101,12 @@ fn vector_genesis() -> Genesis {
         timestamp_authorities: (0..3u8)
             .map(|i| TimestampAuthority {
                 name: format!("tsa-{i}.example"),
-                cert_hash: [0x70 + i; 32],
+                // tsa-0 has a second pin (D56).
+                pins: if i == 0 {
+                    vec![[0x70; 32], [0x73; 32]]
+                } else {
+                    vec![[0x70 + i; 32]]
+                },
             })
             .collect(),
         k_tsa: 3,
@@ -131,8 +136,8 @@ fn genesis_round_trip_and_accessors() {
     assert_eq!(back.k_tsa(), 3);
     assert_eq!(back.bootstrap(), BootstrapPhase::Witnessed);
     assert_eq!(back.params(), g.params());
-    // The layout's head: format 1, origin length, origin, two log keys, the first of code 1.
-    assert_eq!(bytes[0], 1);
+    // The layout's head: format 2, origin length, origin, two log keys, the first of code 1.
+    assert_eq!(bytes[0], 2);
     assert_eq!(usize::from(bytes[1]), "example.org/rpl-vector-log".len());
     assert_eq!(&bytes[2..28], b"example.org/rpl-vector-log");
     assert_eq!(&bytes[28..30], &[0, 2]);
@@ -168,8 +173,8 @@ fn genesis_strict_decoding() {
         Genesis::from_bytes(&trailing),
         Err(GenesisError::TrailingBytes)
     );
-    // A wrong format byte.
-    for format in [0u8, 2, 0xff] {
+    // A wrong format byte, including the retired format 1.
+    for format in [0u8, 1, 3, 0xff] {
         let mut wrong = bytes.clone();
         wrong[0] = format;
         assert_eq!(
@@ -381,19 +386,20 @@ fn genesis_pin_is_stable_and_is_entry_zero() {
 
     // The full encoding and pin are pinned in the vector file.
     let file = format!(
-        "# rpl-tlog genesis format 1 test vector. See crates/rpl-tlog/src/genesis.rs.\n\
+        "# rpl-tlog genesis format 2 test vector. See crates/rpl-tlog/src/genesis.rs.\n\
          # Log keys: the composite-v1 vector key (code 1) and a code-3 key; witnesses w0..w2 are\n\
          # ML-DSA-44 keys from seeds 0x60..0x62 (32 equal bytes each); k = 2; three timestamp\n\
-         # authorities with certificate hashes 32 x 0x70..0x72; k_tsa = 3; witnessed phase.\n\
+         # authorities: tsa-0 with pins 32 x 0x70 and 32 x 0x73, tsa-1 with 32 x 0x71, tsa-2 with\n\
+         # 32 x 0x72; k_tsa = 3; witnessed phase.\n\
          genesis: {}\n\
          genesis_pin: {}\n",
         hex(&bytes),
         hex(&g.pin().0)
     );
-    check_vector_file("genesis-v1.txt", &file);
+    check_vector_file("genesis-v2.txt", &file);
     assert_eq!(
         hex(&g.pin().0),
-        "77775ba28074071da0d0187fc40732557e629265c8e3729e36074872584d351c",
+        "dac8cc4b2344bdb7e14dfe8ce34731571c8bfcf947d30d58cf0c3d18b5f70ffe",
         "the genesis pin moved"
     );
 
@@ -758,7 +764,7 @@ fn cross_log_replay_is_rejected() {
         timestamp_authorities: (0..3u8)
             .map(|i| TimestampAuthority {
                 name: format!("tsa{i}"),
-                cert_hash: [i; 32],
+                pins: vec![[i; 32]],
             })
             .collect(),
         k_tsa: 3,
@@ -1513,24 +1519,24 @@ fn bootstrap_phase_rules_genesis() {
 fn genesis_decoding_bounds_allocation_and_size() {
     // 7 bytes claiming 65 535 witnesses: refused as truncated, without reserving for them.
     assert_eq!(
-        Genesis::from_bytes(&[0x01, 0x01, b'a', 0x00, 0x00, 0xff, 0xff]),
+        Genesis::from_bytes(&[0x02, 0x01, b'a', 0x00, 0x00, 0xff, 0xff]),
         Err(GenesisError::Truncated)
     );
     assert_eq!(
-        Genesis::from_bytes(&[0x01, 0x01, b'a', 0xff, 0xff]),
+        Genesis::from_bytes(&[0x02, 0x01, b'a', 0xff, 0xff]),
         Err(GenesisError::Truncated)
     );
     // Longer than one entry: refused right after the format byte.
-    let mut big = vec![0x01];
+    let mut big = vec![0x02];
     big.resize(65_536, 0);
     assert!(matches!(
         Genesis::from_bytes(&big),
         Err(GenesisError::InvalidPolicy(_))
     ));
-    big[0] = 2;
+    big[0] = 1;
     assert_eq!(
         Genesis::from_bytes(&big),
-        Err(GenesisError::UnsupportedFormat(2))
+        Err(GenesisError::UnsupportedFormat(1))
     );
 }
 
@@ -1541,7 +1547,7 @@ fn duplicate_witness_keys_and_tsa_certificates_are_rejected() {
     same_key.witnesses[1].key = same_key.witnesses[0].key.clone();
     check_genesis(same_key.clone(), false);
     let mut same_cert = base.clone();
-    same_cert.timestamp_authorities[2].cert_hash = same_cert.timestamp_authorities[0].cert_hash;
+    same_cert.timestamp_authorities[2].pins = same_cert.timestamp_authorities[0].pins.clone();
     check_genesis(same_cert, false);
     // from_parts too.
     let binding = engine_binding("d.example", Hash([3; 32]));
