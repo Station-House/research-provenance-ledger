@@ -1,0 +1,12 @@
+{
+  "name": "rpl-log-worker",
+  "private": true,
+  "description": "Local development tooling for the RPL sequencer Worker (wrangler dev only; nothing here deploys).",
+  "license": "Apache-2.0",
+  "scripts": {
+    "dev": "wrangler -e dev dev"
+  },
+  "devDependencies": {
+    "wrangler": "4.80.0"
+  }
+}

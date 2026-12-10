@@ -1,0 +1,64 @@
+// The RPL sequencer Worker. Only a local `dev` environment is defined: no account, no routes,
+// nothing deployable. Run it with `npx wrangler -e dev dev` (see README.md); `wrangler dev`
+// simulates the Durable Objects, R2 bucket and KV namespace locally (Miniflare).
+{
+    "name": "rpl-log",
+    "main": "build/worker/shim.mjs",
+    "compatibility_date": "2025-09-25",
+    "workers_dev": false,
+    "build": {
+        "command": "echo 'No default environment. Use -e dev (local development only).' && exit 1"
+    },
+    "env": {
+        "dev": {
+            "build": {
+                // DEPLOY_ENV selects config.dev.json in build.rs; RPL_GENESIS_FILE, if set in
+                // the calling shell, selects the genesis (see build.rs). Stable Rust, so no
+                // --panic-unwind (it needs nightly): a panic aborts the isolate, and the
+                // Durable Objects recover from their storage. worker-build 0.8.5 is installed
+                // only if it isn't already.
+                "command": "(worker-build --version 2>/dev/null | grep -qx 0.8.5 || cargo install -q --locked worker-build@0.8.5) && DEPLOY_ENV=dev worker-build --release"
+            },
+            "workers_dev": false,
+            // Local only: these ids name Miniflare's simulated namespace and bucket.
+            "kv_namespaces": [
+                {
+                    "binding": "cache_dev",
+                    "id": "rpl-dev-local-cache"
+                }
+            ],
+            "r2_buckets": [
+                {
+                    "binding": "public_dev",
+                    "bucket_name": "rpl-dev-local-public"
+                }
+            ],
+            "durable_objects": {
+                "bindings": [
+                    {
+                        "name": "SEQUENCER",
+                        "class_name": "Sequencer"
+                    },
+                    {
+                        "name": "BATCHER",
+                        "class_name": "Batcher"
+                    },
+                    {
+                        "name": "CLEANER",
+                        "class_name": "Cleaner"
+                    }
+                ]
+            },
+            "migrations": [
+                {
+                    "tag": "v1",
+                    "new_sqlite_classes": [
+                        "Sequencer",
+                        "Batcher",
+                        "Cleaner"
+                    ]
+                }
+            ]
+        }
+    }
+}

@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# End-to-end test of the sequencer Worker under `wrangler dev` (local only; nothing deploys).
+#
+# 1. `rpl-ops dev-setup --force`: a fresh dev key, dev genesis and .dev.vars (gitignored);
+# 2. `wrangler -e dev dev` with local state in a new temporary directory, built against the
+#    dev genesis (RPL_GENESIS_FILE=.dev/genesis.bin);
+# 3. waits until it answers, runs `cargo test -p rpl-log-worker --test e2e -- --ignored`;
+# 4. stops wrangler and removes the temporary state, whatever the outcome.
+#
+# Environment: PORT (default 8787). Needs Rust (with the wasm32-unknown-unknown target), Node
+# and npm; installs the crate's pinned wrangler (npm ci) and worker-build if missing. Wrangler's
+# telemetry is off (WRANGLER_SEND_METRICS=false).
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$here"
+port="${PORT:-8787}"
+base="http://localhost:${port}"
+
+if [ ! -x node_modules/.bin/wrangler ]; then
+    npm ci --no-fund --no-audit
+fi
+
+cargo run --quiet -p rpl-ops -- dev-setup --dir "$here" --force
+
+state="$(mktemp -d "${TMPDIR:-/tmp}/rpl-e2e.XXXXXX")"
+log="$state/wrangler.log"
+wrangler_pid=""
+cleanup() {
+    status=$?
+    if [ -n "$wrangler_pid" ]; then
+        # wrangler runs in its own process group (set -m below); stop all of it.
+        kill -TERM -- "-$wrangler_pid" 2>/dev/null || true
+        wait "$wrangler_pid" 2>/dev/null || true
+    fi
+    if [ "$status" -ne 0 ] && [ -f "$log" ]; then
+        echo "--- wrangler log (last 60 lines) ---"
+        tail -n 60 "$log"
+    fi
+    rm -rf "$state"
+    exit "$status"
+}
+trap cleanup EXIT INT TERM
+
+export RPL_GENESIS_FILE=.dev/genesis.bin
+export WRANGLER_SEND_METRICS=false
+set -m
+npx wrangler -e dev dev --port "$port" --persist-to "$state/state" --no-live-reload \
+    >"$log" 2>&1 &
+wrangler_pid=$!
+set +m
+
+echo "waiting for wrangler dev on $base (the first build takes a few minutes)..."
+for _ in $(seq 1 300); do
+    if ! kill -0 "$wrangler_pid" 2>/dev/null; then
+        echo "wrangler dev exited"
+        exit 1
+    fi
+    code="$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' "$base/checkpoint" || true)"
+    if [ "$code" = "200" ] || [ "$code" = "404" ]; then
+        echo "wrangler dev is ready"
+        break
+    fi
+    sleep 2
+done
+if [ "${code:-}" != "200" ] && [ "${code:-}" != "404" ]; then
+    echo "wrangler dev did not become ready"
+    exit 1
+fi
+
+token="$(sed -n 's/^SUBMIT_TOKEN=//p' .dev.vars)"
+BASE_URL="$base" SUBMIT_TOKEN="$token" \
+    cargo test -p rpl-log-worker --test e2e -- --ignored --nocapture

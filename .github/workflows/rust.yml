@@ -5,29 +5,67 @@ on:
     branches: [main]
   pull_request:
 
+# Read-only token: these jobs only check the tree.
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Third-party actions are pinned to a commit; the tag or branch is in the comment.
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Format
         run: cargo fmt --all --check
+      # Every workspace crate: rpl-sig, rpl-tlog, rpl-ops and rpl-log-worker (built natively
+      # here; the Worker's end-to-end test is #[ignore]d and runs in the e2e job).
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Clippy (serde feature)
-        run: cargo clippy --all-targets --features serde -- -D warnings
-      - name: Clippy (rpl-sig, all backend features)
-        run: cargo clippy -p rpl-sig --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (all features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Test
-        run: cargo test --features serde
+        run: cargo test --workspace --all-features
       - name: Docs
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
-      - name: wasm32 build (Workers)
-        run: cargo build --target wasm32-unknown-unknown -p rpl-tlog
-      - name: wasm32 build (Workers), rpl-sig
-        run: cargo build --target wasm32-unknown-unknown -p rpl-sig
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+      - name: wasm32 build (Workers), rpl-tlog and rpl-sig
+        run: cargo build --target wasm32-unknown-unknown -p rpl-tlog -p rpl-sig
+      - name: Clippy (wasm32), the sequencer Worker
+        run: cargo clippy --target wasm32-unknown-unknown -p rpl-log-worker -- -D warnings
+      - name: Install worker-build
+        run: worker-build --version 2>/dev/null | grep -qx '0.8.5' || cargo install worker-build@0.8.5 --locked
+      # The Worker's own build, against the committed build-only dev genesis. Stable Rust, so
+      # no --panic-unwind (see crates/rpl-log-worker/README.md).
+      - name: Worker build (worker-build, dev environment)
+        working-directory: crates/rpl-log-worker
+        run: DEPLOY_ENV=dev worker-build --release
+
+  # The sequencer end to end under `wrangler dev` (Miniflare, local state only: no Cloudflare
+  # account, nothing deployed), through crates/rpl-log-worker/scripts/e2e.sh.
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # Third-party actions are pinned to a commit; the tag or branch is in the comment.
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install worker-build
+        run: worker-build --version 2>/dev/null | grep -qx '0.8.5' || cargo install worker-build@0.8.5 --locked
+      - name: Install wrangler (pinned by package-lock.json)
+        working-directory: crates/rpl-log-worker
+        run: npm ci --no-fund --no-audit
+      - name: End-to-end test
+        working-directory: crates/rpl-log-worker
+        run: ./scripts/e2e.sh

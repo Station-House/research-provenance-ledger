@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/rpl-sig", "crates/rpl-tlog"]
+members = ["crates/rpl-log-worker", "crates/rpl-ops", "crates/rpl-sig", "crates/rpl-tlog"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 # 1.88: `rpl-tlog` uses let chains (stable since 1.88); `rpl-sig` sets its own 1.87.
 rust-version = "1.88"
@@ -23,6 +23,10 @@ tlog_checkpoint = { git = "https://github.com/cloudflare/azul", rev = "21edb38f8
 tlog_cosignature = { git = "https://github.com/cloudflare/azul", rev = "21edb38f86711e82ae70872eda15037e7f4a2c2d" }
 tlog_tiles = { git = "https://github.com/cloudflare/azul", rev = "21edb38f86711e82ae70872eda15037e7f4a2c2d" }
 signed_note = { git = "https://github.com/cloudflare/azul", rev = "21edb38f86711e82ae70872eda15037e7f4a2c2d" }
+# The Workers sequencer (`crates/rpl-log-worker` only): Azul's generic log Durable Objects and
+# its log-entry traits, at the same rev.
+generic_log_worker = { git = "https://github.com/cloudflare/azul", rev = "21edb38f86711e82ae70872eda15037e7f4a2c2d" }
+tlog_entry = { git = "https://github.com/cloudflare/azul", rev = "21edb38f86711e82ae70872eda15037e7f4a2c2d" }
 thiserror = "2.0"
 
 [workspace.lints.rust]

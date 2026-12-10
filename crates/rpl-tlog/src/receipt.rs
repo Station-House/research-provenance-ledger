@@ -38,6 +38,47 @@
 //! `SHA-256(0x00 ‖ entry)`, used as the tree's leaf as it is (not hashed again); interior nodes
 //! are `SHA-256(0x01 ‖ left ‖ right)`. Entry `i`'s inclusion proof is the RFC 9162 §2.1.3 audit
 //! path for leaf `i − first_index` in that tree. [`BatchTree`] builds both.
+//!
+//! # The receipt wire format (`rpl-entry-receipt/v1`)
+//!
+//! How one entry's receipt travels, for example as the sequencer's `add-entry` response body
+//! ([`Receipt::to_wire`], [`Receipt::from_wire`], [`ReceiptWire`]):
+//!
+//! ```text
+//! rpl-entry-receipt/v1
+//! <leaf_index>
+//! <base64 entry_hash>
+//! <n>
+//! <base64 proof[0]>
+//! …
+//! <base64 proof[n − 1]>
+//!
+//! <the signed rpl-receipt-batch/v1 note, verbatim>
+//! ```
+//!
+//! - Every header line ends with a newline; after the `n` proof lines comes one empty line (a
+//!   single `\n`), and the rest of the bytes, to the end, are the signed batch note exactly as the
+//!   sequencer signed it (its text, the blank line, its signature lines, each ending with a
+//!   newline).
+//! - `leaf_index` and `n` are unsigned decimal without leading zeros (`0` itself is allowed);
+//!   `leaf_index` is at most `u64::MAX`, and `0 ≤ n ≤ 64` ([`MAX_WIRE_PROOF_LEN`], the longest RFC
+//!   9162 inclusion proof in a tree of up to `u64::MAX` leaves, and the bound [`Receipt::open`]
+//!   applies).
+//! - `entry_hash` (the entry's leaf hash, `SHA-256(0x00 ‖ entry)`) and each `proof[i]` are 32
+//!   bytes in standard base64 with padding: exactly 44 characters, canonical (they re-encode to
+//!   the same characters).
+//! - The note must parse as a C2SP signed note that re-serializes to the same bytes, so there is
+//!   no trailing byte, missing newline or alternative encoding anywhere, and its text must be a
+//!   well-formed `rpl-receipt-batch/v1` batch ([`ReceiptBatch::from_text`]: at most
+//!   [`MAX_BODY_LEN`] bytes, all a composite signature covers). The whole note is at most
+//!   [`MAX_WIRE_NOTE_LEN`] bytes (`signed_note`'s own limit), so a wire receipt is at most
+//!   [`MAX_RECEIPT_WIRE_LEN`] bytes.
+//!
+//! Parsing ([`ReceiptWire::from_bytes`]) checks only this syntax; opening
+//! ([`ReceiptWire::open`], [`Receipt::from_wire`]) then verifies the batch note's kind-2 log
+//! signature against a [`WitnessPolicy`] and the inclusion proof into the batch root, exactly as
+//! [`Receipt::open`] does. `crates/rpl-tlog/tests/vectors/entry-receipt-v1.txt` holds a full
+//! vector.
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use rpl_sig::rand_core::CryptoRng;
@@ -57,6 +98,21 @@ use crate::{
 
 /// The first line of a receipt-batch note.
 pub const RECEIPT_BATCH_VERSION: &str = "rpl-receipt-batch/v1";
+
+/// The first line of a wire receipt ([`ReceiptWire`]).
+pub const RECEIPT_WIRE_VERSION: &str = "rpl-entry-receipt/v1";
+
+/// The most proof hashes a wire receipt carries: the longest RFC 9162 inclusion proof in a tree
+/// of up to `u64::MAX` leaves, and the bound [`Receipt::open`] applies.
+pub const MAX_WIRE_PROOF_LEN: usize = MAX_PROOF_LEN;
+
+/// The longest signed batch note a wire receipt carries (`signed_note`'s own limit on a note).
+pub const MAX_WIRE_NOTE_LEN: usize = 1_000_000;
+
+/// The longest wire receipt: the longest header (version, a 20-digit index, the entry hash, a
+/// two-digit count, [`MAX_WIRE_PROOF_LEN`] hashes, the empty line) plus [`MAX_WIRE_NOTE_LEN`].
+pub const MAX_RECEIPT_WIRE_LEN: usize =
+    RECEIPT_WIRE_VERSION.len() + 1 + 21 + 45 + 3 + 45 * MAX_WIRE_PROOF_LEN + 1 + MAX_WIRE_NOTE_LEN;
 
 /// Why building, signing or opening a receipt failed.
 #[non_exhaustive]
@@ -91,6 +147,9 @@ pub enum ReceiptError {
     /// The inclusion proof doesn't lead from the entry's leaf hash to the batch root.
     #[error("invalid inclusion proof into the batch root")]
     InvalidProof,
+    /// The bytes don't conform to the receipt wire format (`rpl-entry-receipt/v1`).
+    #[error("malformed wire receipt")]
+    MalformedWire,
 }
 
 /// A receipt batch: the sequencer's signed statement over one batch of entries.
@@ -474,6 +533,174 @@ impl Receipt {
     pub fn check_terms(&self, p_mmd_ms: u64, now: UnixMillis, skew_ms: u64) -> bool {
         self.batch.check_terms(p_mmd_ms, now, skew_ms)
     }
+}
+
+impl Receipt {
+    /// This receipt in the wire format (`rpl-entry-receipt/v1`, see the
+    /// [module documentation](self)): the entry's index, leaf hash and inclusion proof, then the
+    /// signed batch note exactly as it was opened.
+    #[must_use]
+    pub fn to_wire(&self) -> Vec<u8> {
+        // `open` checked that the batch note parses and that the proof has at most
+        // `MAX_PROOF_LEN` hashes, so the encoding can't fail.
+        encode_wire(
+            self.leaf_index,
+            self.entry_hash,
+            &self.proof,
+            &self.batch_note,
+        )
+    }
+
+    /// Parses a wire receipt strictly ([`ReceiptWire::from_bytes`]) and opens it against `policy`
+    /// ([`Receipt::open`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ReceiptError::MalformedWire`], or as [`Receipt::open`].
+    pub fn from_wire(bytes: &[u8], policy: &WitnessPolicy) -> Result<Self, ReceiptError> {
+        ReceiptWire::from_bytes(bytes)?.open(policy)
+    }
+}
+
+/// A receipt in the wire format (`rpl-entry-receipt/v1`, see the [module documentation](self)),
+/// parsed but not verified: what the sequencer assembles and sends, and what a client parses
+/// before [`ReceiptWire::open`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReceiptWire {
+    /// The entry's leaf index.
+    pub leaf_index: LeafIndex,
+    /// The entry's leaf hash, `SHA-256(0x00 ‖ entry)`.
+    pub entry_hash: Hash,
+    /// The entry's inclusion proof into the batch root (at most [`MAX_WIRE_PROOF_LEN`] hashes).
+    pub proof: Vec<Hash>,
+    /// The signed `rpl-receipt-batch/v1` note, verbatim.
+    pub batch_note: Vec<u8>,
+}
+
+// `tlog_core::Hash` is a byte array with derived `PartialEq`, so equality is total.
+impl Eq for ReceiptWire {}
+
+fn encode_wire(leaf_index: LeafIndex, entry_hash: Hash, proof: &[Hash], note: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + 24 + 45 * (proof.len() + 1) + 4 + note.len());
+    out.extend_from_slice(RECEIPT_WIRE_VERSION.as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(leaf_index.to_string().as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(BASE64_STANDARD.encode(entry_hash.0).as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(proof.len().to_string().as_bytes());
+    out.push(b'\n');
+    for h in proof {
+        out.extend_from_slice(BASE64_STANDARD.encode(h.0).as_bytes());
+        out.push(b'\n');
+    }
+    out.push(b'\n');
+    out.extend_from_slice(note);
+    out
+}
+
+/// A canonical base64 hash: 44 characters that decode to 32 bytes and re-encode to themselves.
+fn parse_wire_hash(line: &[u8]) -> Option<Hash> {
+    if line.len() != 44 {
+        return None;
+    }
+    let bytes: [u8; 32] = BASE64_STANDARD.decode(line).ok()?.try_into().ok()?;
+    (BASE64_STANDARD.encode(bytes).as_bytes() == line).then_some(Hash(bytes))
+}
+
+impl ReceiptWire {
+    /// The wire encoding.
+    ///
+    /// # Errors
+    ///
+    /// [`ReceiptError::MalformedWire`] if the proof has more than [`MAX_WIRE_PROOF_LEN`] hashes,
+    /// or the batch note doesn't parse as a signed note that re-serializes to the same bytes
+    /// with a well-formed batch as its text, or is longer than [`MAX_WIRE_NOTE_LEN`]. (The
+    /// signature, the origin and the proof are checked only by [`ReceiptWire::open`].)
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ReceiptError> {
+        if self.proof.len() > MAX_WIRE_PROOF_LEN || !canonical_note(&self.batch_note) {
+            return Err(ReceiptError::MalformedWire);
+        }
+        Ok(encode_wire(
+            self.leaf_index,
+            self.entry_hash,
+            &self.proof,
+            &self.batch_note,
+        ))
+    }
+
+    /// Parses a wire receipt, strictly (see the [module documentation](self)). Nothing is
+    /// verified: use [`ReceiptWire::open`].
+    ///
+    /// # Errors
+    ///
+    /// [`ReceiptError::MalformedWire`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ReceiptError> {
+        let bad = || ReceiptError::MalformedWire;
+        if bytes.len() > MAX_RECEIPT_WIRE_LEN {
+            return Err(bad());
+        }
+        let mut rest = bytes;
+        // One header line, without its newline; a line must end with one.
+        let mut line = || -> Result<&[u8], ReceiptError> {
+            let end = rest.iter().position(|&b| b == b'\n').ok_or_else(bad)?;
+            let (l, r) = rest.split_at(end);
+            rest = &r[1..];
+            Ok(l)
+        };
+        if line()? != RECEIPT_WIRE_VERSION.as_bytes() {
+            return Err(bad());
+        }
+        let decimal = |l: &[u8]| std::str::from_utf8(l).ok().and_then(parse_decimal_u64);
+        let leaf_index = decimal(line()?).ok_or_else(bad)?;
+        let entry_hash = parse_wire_hash(line()?).ok_or_else(bad)?;
+        let n = decimal(line()?)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n <= MAX_WIRE_PROOF_LEN)
+            .ok_or_else(bad)?;
+        let mut proof = Vec::with_capacity(n);
+        for _ in 0..n {
+            proof.push(parse_wire_hash(line()?).ok_or_else(bad)?);
+        }
+        if !line()?.is_empty() {
+            return Err(bad());
+        }
+        let batch_note = rest;
+        if !canonical_note(batch_note) {
+            return Err(bad());
+        }
+        Ok(Self {
+            leaf_index,
+            entry_hash,
+            proof,
+            batch_note: batch_note.to_vec(),
+        })
+    }
+
+    /// Opens the receipt against `policy`: [`Receipt::open`] with this receipt's batch note,
+    /// index, entry hash and proof.
+    ///
+    /// # Errors
+    ///
+    /// As [`Receipt::open`].
+    pub fn open(&self, policy: &WitnessPolicy) -> Result<Receipt, ReceiptError> {
+        Receipt::open(
+            &self.batch_note,
+            self.leaf_index,
+            self.entry_hash,
+            &self.proof,
+            policy,
+        )
+    }
+}
+
+/// Whether `note` is at most [`MAX_WIRE_NOTE_LEN`] bytes, parses as a signed note whose text is
+/// a well-formed `rpl-receipt-batch/v1` batch ([`ReceiptBatch::from_text`], which also bounds it
+/// by [`MAX_BODY_LEN`]), and re-serializes to exactly the same bytes.
+fn canonical_note(note: &[u8]) -> bool {
+    note.len() <= MAX_WIRE_NOTE_LEN
+        && Note::from_bytes(note)
+            .is_ok_and(|n| ReceiptBatch::from_text(n.text()).is_ok() && n.to_bytes() == note)
 }
 
 /// Where a receipted entry stands against a checkpoint.
