@@ -12,7 +12,9 @@ lake env lean AxiomCheck.lean   # every theorem: propext and Quot.sound only
 |---|---|
 | `ProvenanceLedger/Log.lean` | The transparency log's model (`spec/quint/log.qnt`): its seven invariants, proved for every reachable state with no bound. A checkpoint's root is idealised as its history, so a consistency proof is `prefixOf`. |
 | `ProvenanceLedger/Merkle.lean` | The Merkle bridge: the real proofs give that `prefixOf`. |
+| `ProvenanceLedger/Time.lean` | O23. Per attester (`O23_ckpt`, `O23_late`): a seal of `m ≥ k` attestations from distinct attesters, at most `f` of them faulty, has `T_ckpt` (the lower middle of its sorted times; `tCkpt_eq_lowerMedian` shows it is what `rpl_tlog::time::lower_median` computes) between the minimum and maximum honest times when `2·f < k`, and `T_late` no earlier than an honest time when `f < k`. Per attestation (`ckpt_between_honest`, `late_after_honest`) the same with `2·faulty < m` and `faulty < m`; `ckpt_tight`: at `2·faulty = m` one backdated attester puts `T_ckpt` below every honest time. Clock skew and whole-second truncation are composed outside (SPEC §6 A-clock, §7.2). |
 | `ProvenanceLedger/Witness/Log.lean`, `ProvenanceLedger/Witness/Merkle.lean` | For every theorem with hypotheses, a satisfying instance (`wit`) and a counterexample for each dropped hypothesis (`drop_`, built with `weaken%`). |
+| `ProvenanceLedger/Witness/Time.lean` | The same for O23's four results (`O23_ckpt`, `O23_late`, `ckpt_between_honest`, `late_after_honest`; not the sorting and counting helpers): each `wit` applies the theorem to a seal with a faulty attester, and each `drop_` uses a nonempty seal at the boundary, `O23_ckpt.drop_hdup` showing one faulty attester counted twice breaks `T_ckpt`. |
 | `MerkleVectors.lean` | `lake exe merkle-vectors`: the conformance vectors the Rust tests check `tlog_core` against. |
 
 ## The Merkle bridge (SPEC §20 O27)

@@ -3,8 +3,8 @@ import ProvenanceLedger
 /-!
 # Axiom check
 
-`lake env lean AxiomCheck.lean` (after `lake build`) prints the axioms of the log's and the Merkle
-bridge's main theorems, then checks every theorem of the `ProvenanceLedger` modules: each may
+`lake env lean AxiomCheck.lean` (after `lake build`) prints the axioms of the log's, the Merkle
+bridge's and O23's (`ProvenanceLedger.Time`) main theorems, then checks every theorem of the `ProvenanceLedger` modules: each may
 depend on `propext` and `Quot.sound` only. It fails on any other axiom (`Classical.choice`,
 `sorryAx`, `Lean.ofReduceBool`, …).
 -/
@@ -65,6 +65,15 @@ open ProvenanceLedger.Merkle in
 #print axioms extends_includes_unique
 open ProvenanceLedger.Merkle in
 #print axioms extends_headOf_iff_prefixOf
+
+open ProvenanceLedger.Time in
+#print axioms O23_ckpt
+open ProvenanceLedger.Time in
+#print axioms O23_late
+open ProvenanceLedger.Time in
+#print axioms ckpt_tight
+open ProvenanceLedger.Time in
+#print axioms tCkpt_eq_lowerMedian
 
 open Lean Elab Command in
 /-- Checks every theorem declared in a `ProvenanceLedger` module against the allowed axioms. -/
