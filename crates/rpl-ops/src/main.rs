@@ -3,7 +3,7 @@
 //! ```text
 //! rpl-ops keygen --origin <origin> --out <file>
 //! rpl-ops genesis --params <file.json> --out <genesis.bin> [--force]
-//! rpl-ops dev-setup [--dir <worker dir>] [--origin <origin>] [--force]
+//! rpl-ops dev-setup [--dir <worker dir>] [--origin <origin>] [--test-only-tsa-dir <dir>] [--force]
 //! ```
 //!
 //! - `keygen` generates a code-1 composite key (ML-DSA-87 + SLH-DSA-SHA2-128s) for the log
@@ -14,8 +14,12 @@
 //!   writes its canonical encoding (the log's entry 0) and prints its pin.
 //! - `dev-setup` generates, for the sequencer Worker's local development only, a dev key, a dev
 //!   genesis (the timestamp-authority phase with three placeholder authorities) and the Worker's
-//!   `.dev.vars` (`LOG_SIGNING_KEY` and a random `SUBMIT_TOKEN`), in `<dir>/.dev/` and
-//!   `<dir>/.dev.vars`. None of these files may be committed.
+//!   `.dev.vars` (`LOG_SIGNING_KEY`, and random `SUBMIT_TOKEN` and `SEAL_TOKEN`), in
+//!   `<dir>/.dev/` and `<dir>/.dev.vars`. None of these files may be committed. **TEST-ONLY:**
+//!   with `--test-only-tsa-dir <dir>`, the dev genesis instead pins the certificates `<dir>/*.cer`
+//!   (the TEST-ONLY fixture authorities in `crates/rpl-tlog/tests/fixtures/tsa`), so a local
+//!   Worker accepts seal records with tokens signed by their committed keys; see
+//!   [`test_only_tsas`]. Nothing else in this tool reads test material.
 //!
 //! **Grease collisions.** Azul's checkpoint signing adds a grease signature line under the log's
 //! origin whose signed-note key ID is one of 256 fixed values (`SHA-256("grease\n" ‖ b)[:4]`).
@@ -55,7 +59,7 @@ const DEV_VARS_HEADER: &str =
 const USAGE: &str = "usage:
   rpl-ops keygen --origin <origin> --out <file>
   rpl-ops genesis --params <file.json> --out <genesis.bin> [--force]
-  rpl-ops dev-setup [--dir <worker dir>] [--origin <origin>] [--force]";
+  rpl-ops dev-setup [--dir <worker dir>] [--origin <origin>] [--test-only-tsa-dir <dir>] [--force]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -128,10 +132,15 @@ fn run(args: &[String]) -> Result<(), String> {
             )
         }
         "dev-setup" => {
-            let o = Opts::parse(rest, &["--dir", "--origin"], &["--force"])?;
+            let o = Opts::parse(
+                rest,
+                &["--dir", "--origin", "--test-only-tsa-dir"],
+                &["--force"],
+            )?;
             dev_setup(
                 Path::new(o.get("--dir").unwrap_or(".")),
                 o.get("--origin"),
+                o.get("--test-only-tsa-dir").map(Path::new),
                 o.flag("--force"),
             )
         }
@@ -323,16 +332,65 @@ fn dev_config_origin(dir: &Path) -> Result<String, String> {
         .ok_or_else(|| format!("{}: no \"origin\" string", path.display()))
 }
 
-fn dev_setup(dir: &Path, origin: Option<&str>, force: bool) -> Result<(), String> {
+/// **TEST-ONLY.** The authorities pinned by the certificates `<dir>/*.cer`, for a local dev
+/// genesis: one authority per file stem with its trailing digits removed (so `d.cer` and
+/// `d2.cer` are one authority with two pins, as in the fixtures), named
+/// `test-only-tsa-<stem>`, in name order, each pin the SHA-256 of the file's bytes.
+///
+/// # Errors
+///
+/// A message if the directory can't be read or holds no certificate.
+pub fn test_only_tsas(dir: &Path) -> Result<Vec<params::TsaJson>, String> {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(io_err(dir))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "cer"))
+        .collect();
+    files.sort();
+    let mut groups: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for f in &files {
+        let stem = f
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("{}: not a UTF-8 file name", f.display()))?;
+        let group = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+        let group = if group.is_empty() { stem } else { group };
+        let bytes = fs::read(f).map_err(io_err(f))?;
+        groups
+            .entry(format!("test-only-tsa-{group}"))
+            .or_default()
+            .push(encode_hex(&Sha256::digest(&bytes)));
+    }
+    if groups.is_empty() {
+        return Err(format!("{}: no *.cer certificates", dir.display()));
+    }
+    Ok(groups
+        .into_iter()
+        .map(|(name, pins)| params::TsaJson { name, pins })
+        .collect())
+}
+
+fn dev_setup(
+    dir: &Path,
+    origin: Option<&str>,
+    test_only_tsa_dir: Option<&Path>,
+    force: bool,
+) -> Result<(), String> {
     let origin = match origin {
         Some(o) => o.to_owned(),
         None => dev_config_origin(dir)?,
     };
+    // Read before writing anything, so a bad directory leaves no partial setup.
+    let test_only = test_only_tsa_dir.map(test_only_tsas).transpose()?;
     let dev_dir: PathBuf = dir.join(".dev");
     fs::create_dir_all(&dev_dir).map_err(io_err(&dev_dir))?;
 
     let key = new_log_key(&origin)?;
-    let json = dev_genesis_json(&origin, key.public_key());
+    let mut json = dev_genesis_json(&origin, key.public_key());
+    if let Some(tsas) = test_only {
+        json.timestamp_authorities = tsas;
+    }
     let genesis = build_genesis(&json)?;
 
     let json_path = dev_dir.join("genesis.json");
@@ -344,29 +402,51 @@ fn dev_setup(dir: &Path, origin: Option<&str>, force: bool) -> Result<(), String
 
     let mut token = Zeroizing::new([0u8; 32]);
     getrandom::fill(token.as_mut()).map_err(|e| format!("random source: {e}"))?;
+    let mut seal_token = Zeroizing::new([0u8; 32]);
+    getrandom::fill(seal_token.as_mut()).map_err(|e| format!("random source: {e}"))?;
     // Built in one zeroizing buffer reserved up front, so no secret is ever copied into a
     // reallocated or temporary string.
     let secret = key.to_bytes();
     let mut vars = Zeroizing::new(String::with_capacity(
-        DEV_VARS_HEADER.len() + 16 + 2 * secret.len() + 14 + 2 * token.len() + 2,
+        DEV_VARS_HEADER.len()
+            + 16
+            + 2 * secret.len()
+            + 14
+            + 2 * token.len()
+            + 12
+            + 2 * seal_token.len()
+            + 2,
     ));
     vars.push_str(DEV_VARS_HEADER);
     vars.push_str("LOG_SIGNING_KEY=");
     push_hex(&mut vars, &secret);
     vars.push_str("\nSUBMIT_TOKEN=");
     push_hex(&mut vars, token.as_ref());
+    vars.push_str("\nSEAL_TOKEN=");
+    push_hex(&mut vars, seal_token.as_ref());
     vars.push('\n');
     let vars_path = dir.join(".dev.vars");
     write_new_file(&vars_path, vars.as_bytes(), force, true).map_err(io_err(&vars_path))?;
 
     println!("dev setup for the origin {origin}:");
     println!(
-        "  {} (mode 0600): LOG_SIGNING_KEY, SUBMIT_TOKEN",
+        "  {} (mode 0600): LOG_SIGNING_KEY, SUBMIT_TOKEN, SEAL_TOKEN",
         vars_path.display()
     );
     println!("  {}", json_path.display());
     print_genesis(&genesis, &bin_path);
     println!("key_id: {}", encode_hex(&rpl_key_id(key.public_key())));
+    if test_only_tsa_dir.is_some() {
+        println!(
+            "TEST-ONLY: the dev genesis pins the TEST-ONLY authorities {:?}; never use it for a \
+             real log",
+            genesis
+                .timestamp_authorities()
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
     println!(
         "Build the Worker against this genesis with RPL_GENESIS_FILE=.dev/genesis.bin \
          (relative to the Worker crate); see the Worker's README."
@@ -512,7 +592,7 @@ mod tests {
             r#"{ "origin": "rpl-dev.example/log" }"#,
         )
         .unwrap();
-        dev_setup(&dir, None, false).unwrap();
+        dev_setup(&dir, None, None, false).unwrap();
         let genesis =
             Genesis::from_bytes(&fs::read(dir.join(".dev/genesis.bin")).unwrap()).unwrap();
         assert_eq!(genesis.origin(), "rpl-dev.example/log");
@@ -532,6 +612,8 @@ mod tests {
         .unwrap();
         assert!(genesis.log_keys().contains(key.public_key()));
         assert_eq!(get("SUBMIT_TOKEN").len(), 64);
+        assert_eq!(get("SEAL_TOKEN").len(), 64);
+        assert_ne!(get("SEAL_TOKEN"), get("SUBMIT_TOKEN"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -542,12 +624,53 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         // Refuses to overwrite without --force; replaces everything with it.
-        assert!(dev_setup(&dir, None, false).is_err());
-        dev_setup(&dir, Some("other.example/log"), true).unwrap();
+        assert!(dev_setup(&dir, None, None, false).is_err());
+        dev_setup(&dir, Some("other.example/log"), None, true).unwrap();
         let g2 = Genesis::from_bytes(&fs::read(dir.join(".dev/genesis.bin")).unwrap()).unwrap();
         assert_eq!(g2.origin(), "other.example/log");
         assert_ne!(g2.log_keys(), genesis.log_keys());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dev_setup_can_pin_the_test_only_authorities() {
+        let dir = tmp_dir("dev-setup-tsa");
+        fs::write(
+            dir.join("config.dev.json"),
+            r#"{ "origin": "rpl-dev.example/log" }"#,
+        )
+        .unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rpl-tlog/tests/fixtures/tsa");
+        dev_setup(&dir, None, Some(&fixtures), false).unwrap();
+        let genesis =
+            Genesis::from_bytes(&fs::read(dir.join(".dev/genesis.bin")).unwrap()).unwrap();
+        let tsas: Vec<(&str, usize)> = genesis
+            .timestamp_authorities()
+            .iter()
+            .map(|t| (t.name.as_str(), t.pins.len()))
+            .collect();
+        assert_eq!(
+            tsas,
+            [
+                ("test-only-tsa-a", 1),
+                ("test-only-tsa-b", 1),
+                ("test-only-tsa-c", 1),
+                ("test-only-tsa-d", 2)
+            ]
+        );
+        assert_eq!(genesis.k_tsa(), 3);
+        let a = fs::read(fixtures.join("a.cer")).unwrap();
+        assert_eq!(
+            genesis.timestamp_authorities()[0].pins[0],
+            <[u8; 32]>::from(Sha256::digest(&a))
+        );
+        // A directory without certificates fails before anything is written.
+        let empty = tmp_dir("dev-setup-tsa-empty");
+        let err = dev_setup(&empty, Some("x.example/log"), Some(&empty), false).unwrap_err();
+        assert!(err.contains("no *.cer"), "{err}");
+        assert!(!empty.join(".dev").exists());
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&empty).unwrap();
     }
 
     #[test]
