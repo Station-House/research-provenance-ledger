@@ -1,0 +1,64 @@
+//! Selects, validates and embeds the deployment's config and genesis, by `DEPLOY_ENV` (as Azul's
+//! workers select their per-environment config).
+//!
+//! - The config is `config.<DEPLOY_ENV>.json` (`DEPLOY_ENV` defaults to `dev`).
+//! - The genesis is `RPL_GENESIS_FILE` if set (a path relative to this crate, or absolute), else
+//!   `genesis.<DEPLOY_ENV>.bin`. It must decode as an `rpl_tlog::Genesis` whose origin is the
+//!   config's origin. The committed `genesis.dev.bin` is a **build-only** genesis: nobody holds
+//!   its log key, so a Worker built with it refuses to sign. For local development,
+//!   `rpl-ops dev-setup` writes `.dev/genesis.bin` with a fresh key; build with
+//!   `RPL_GENESIS_FILE=.dev/genesis.bin`.
+
+use std::{env, fs, path::PathBuf};
+
+#[path = "src/config.rs"]
+#[allow(dead_code)]
+mod config;
+
+fn main() {
+    let deploy_env = env::var("DEPLOY_ENV").unwrap_or_else(|_| "dev".to_owned());
+    assert!(
+        !deploy_env.is_empty()
+            && deploy_env
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        "DEPLOY_ENV must be ASCII letters, digits and '-'"
+    );
+    let dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+
+    let config_path = dir.join(format!("config.{deploy_env}.json"));
+    let config_text = fs::read_to_string(&config_path)
+        .unwrap_or_else(|e| panic!("reading {}: {e}", config_path.display()));
+    let config: config::Config = serde_json::from_str(&config_text)
+        .unwrap_or_else(|e| panic!("parsing {}: {e}", config_path.display()));
+    config
+        .validate()
+        .unwrap_or_else(|e| panic!("{}: {e}", config_path.display()));
+
+    let genesis_path = match env::var("RPL_GENESIS_FILE") {
+        Ok(p) if !p.is_empty() => dir.join(p),
+        _ => dir.join(format!("genesis.{deploy_env}.bin")),
+    };
+    let genesis_bytes = fs::read(&genesis_path)
+        .unwrap_or_else(|e| panic!("reading the genesis {}: {e}", genesis_path.display()));
+    let genesis = rpl_tlog::Genesis::from_bytes(&genesis_bytes)
+        .unwrap_or_else(|e| panic!("{}: not a valid genesis: {e}", genesis_path.display()));
+    assert_eq!(
+        genesis.origin(),
+        config.origin,
+        "the genesis {} is for another origin than {}",
+        genesis_path.display(),
+        config_path.display()
+    );
+
+    fs::write(out.join("config.json"), &config_text).expect("writing config.json");
+    fs::write(out.join("genesis.bin"), &genesis_bytes).expect("writing genesis.bin");
+
+    println!("cargo::rustc-env=DEPLOY_ENV={deploy_env}");
+    println!("cargo::rerun-if-env-changed=DEPLOY_ENV");
+    println!("cargo::rerun-if-env-changed=RPL_GENESIS_FILE");
+    println!("cargo::rerun-if-changed={}", config_path.display());
+    println!("cargo::rerun-if-changed={}", genesis_path.display());
+    println!("cargo::rerun-if-changed=src/config.rs");
+}

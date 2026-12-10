@@ -1,0 +1,51 @@
+[package]
+name = "rpl-log-worker"
+description = "The Research Provenance Ledger's sequencer: a C2SP tlog-tiles log with composite post-quantum checkpoints and per-batch receipts, on Cloudflare Workers (Azul's generic log Durable Objects)"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+readme = "README.md"
+
+[lib]
+crate-type = ["cdylib"]
+
+[build-dependencies]
+# build.rs validates the per-environment config and genesis it embeds.
+rpl-tlog = { path = "../rpl-tlog", version = "0.3.1" }
+serde.workspace = true
+serde_json = "1.0"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["json", "matched-path"] }
+base64.workspace = true
+futures-util = { version = "0.3", default-features = false }
+generic_log_worker.workspace = true
+# The composite signer's hedged randomness: `getrandom::SysRng`, from the Workers runtime's
+# `crypto.getRandomValues` on wasm32 (`wasm_js`).
+getrandom = { version = "0.4", features = ["sys_rng", "wasm_js"] }
+log = "0.4"
+rpl-tlog = { path = "../rpl-tlog", version = "0.3.1" }
+serde.workspace = true
+serde_json = "1.0"
+sha2.workspace = true
+signed_note.workspace = true
+subtle = { version = "2.6", default-features = false }
+tlog_checkpoint.workspace = true
+tlog_core.workspace = true
+tlog_entry.workspace = true
+tlog_tiles.workspace = true
+tower-service = "0.3.3"
+worker = { version = "0.8.5", features = ["http", "axum"] }
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
+
+# The end-to-end test (`tests/e2e.rs`, ignored by default) runs natively against `wrangler dev`.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+reqwest = { version = "0.12", default-features = false }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true
