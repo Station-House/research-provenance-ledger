@@ -1,30 +1,33 @@
-// The RPL seal publisher Worker (a Cron Trigger every P_seal = 10 min, SPEC D61). Only a local
-// `dev` environment is defined: no account, no routes, nothing deployable. Run it with
-// `../rpl-log-worker/node_modules/.bin/wrangler -c wrangler.jsonc -e dev dev --test-scheduled`
-// and fire the cron with `curl 'http://localhost:<port>/__scheduled?time=<ms>'` (see README.md;
-// scripts/e2e.sh does this against a local log, a fake GitHub and TEST-ONLY authorities).
-// `wrangler dev` never fires the cron by itself.
+// The RPL seal publisher Worker (a Cron Trigger every P_seal = 10 min, SPEC D61). Three
+// environments, and no default (the top-level build refuses):
 //
-// Secrets (dev only: the gitignored `.dev.vars`, which `wrangler dev` loads; in production
-// `wrangler secret put`): SEAL_TOKEN (the operator's bearer token for the sequencer's POST /seal
-// and POST /seal/nudge), GITHUB_TOKEN (the mirror's fine-grained push token: Contents read and
-// write on the mirror repository only; see README.md for the token and the branch protection) and
-// STATE_HMAC_KEY (at least 32 bytes, e.g. `openssl rand -hex 32`: authenticates the state
-// objects in the bucket; keep a copy for `rpl-publisher bootstrap-worker-state`).
+// - `dev`: local only. Run it with
+//   `../rpl-log-worker/node_modules/.bin/wrangler -c wrangler.jsonc -e dev dev --test-scheduled`
+//   and fire the cron with `curl 'http://localhost:<port>/__scheduled?time=<ms>'` (see
+//   README.md; scripts/e2e.sh does this against a local log, a fake GitHub and TEST-ONLY
+//   authorities). `wrangler dev` never fires the cron by itself.
+// - `staging` and `production`: the deployed publishers (docs/DEPLOY.md is the runbook; nothing
+//   in this repository deploys them). Each builds with its own `DEPLOY_ENV`, so build.rs embeds
+//   `config.<env>.json` and the sequencer's `genesis.<env>.bin`, and refuses while this file
+//   still holds a placeholder `REPLACE_WITH_<ENV>_...` for that environment. Neither enables a
+//   TEST-ONLY feature. No routes and no fetch handler: the cron is the only trigger.
 //
-// Production (placeholders only; no production environment is defined here, and nothing here is
-// deployed): an `env.production` with its own `name`, `"workers_dev": false`, no routes, the
-// cron `*/10 * * * *`, a build command `DEPLOY_ENV=production worker-build --release` (which
-// embeds `config.production.json` and the production genesis), `limits.cpu_ms` sized for a
-// sealing run plus one rolling-audit step (README.md), and the R2 binding `publisher_state` on a dedicated,
-// private bucket (`<PRODUCTION_STATE_BUCKET>`), never the log's public tile bucket.
+// No account ID here: the operator's shell selects the account (`CLOUDFLARE_ACCOUNT_ID`).
+//
+// Secrets (dev: the gitignored `.dev.vars`, which `wrangler dev` loads; staging and production:
+// `wrangler secret put`, docs/DEPLOY.md): SEAL_TOKEN (the operator's bearer token for the
+// sequencer's POST /seal and POST /seal/nudge, the same value as the log Worker's), GITHUB_TOKEN
+// (the mirror's fine-grained push token: Contents read and write on the mirror repository only;
+// see README.md for the token and the branch protection) and STATE_HMAC_KEY (at least 32 bytes,
+// e.g. `openssl rand -hex 32`: authenticates the state objects in the bucket; keep a copy for
+// `rpl-publisher bootstrap-worker-state`).
 {
     "name": "rpl-publisher",
     "main": "build/worker/shim.mjs",
     "compatibility_date": "2025-09-25",
     "workers_dev": false,
     "build": {
-        "command": "echo 'No default environment. Use -e dev (local development only).' && exit 1"
+        "command": "echo 'No default environment. Use -e dev (local only), -e staging or -e production.' && exit 1"
     },
     "env": {
         "dev": {
@@ -50,6 +53,88 @@
                 {
                     "binding": "publisher_state",
                     "bucket_name": "rpl-dev-local-publisher-state"
+                }
+            ]
+        },
+        "staging": {
+            "name": "rpl-publisher-staging",
+            "build": {
+                // DEPLOY_ENV=staging: config.staging.json and ../rpl-log-worker/genesis.staging.bin
+                // (build.rs). No features: the TEST-ONLY fake GitHub is compiled out, and build.rs
+                // refuses the feature outside dev, any API base but https://api.github.com and a
+                // log URL that isn't https://. RPL_GENESIS_FILE and RPL_PUBLISHER_CONFIG_FILE
+                // must be unset.
+                "command": "(worker-build --version 2>/dev/null | grep -qx 0.8.5 || cargo install -q --locked worker-build@0.8.5) && DEPLOY_ENV=staging worker-build --release"
+            },
+            "workers_dev": false,
+            "preview_urls": false,
+            // P_seal = 10 min (D61); the Worker's STEP_INTERVAL_MS assumes this interval.
+            "triggers": {
+                "crons": [
+                    "*/10 * * * *"
+                ]
+            },
+            // One run: a seal (up to six token verifications, the scan of the entries since
+            // the saved state) and one rolling-audit step (at most 64 seal records, each a
+            // composite verification and up to six token and issuing-CA verifications, and
+            // 4096 entries). Estimated at a few seconds of CPU; 60 s is about tenfold headroom
+            // under the paid plan's 5 min ceiling (the Cron Trigger's wall-clock limit is
+            // 15 min, and waiting on fetches isn't CPU).
+            "limits": {
+                "cpu_ms": 60000
+            },
+            // Workers Logs: page on any error-level line (README.md).
+            "observability": {
+                "enabled": true
+            },
+            // A dedicated, private bucket for the publisher's state (the saved seal scan, the
+            // rolling audit's progress, the mirror's verified commit, the safety latch, the
+            // failure count). Never the log's tile bucket; no public access.
+            "r2_buckets": [
+                {
+                    "binding": "publisher_state",
+                    "bucket_name": "rpl-publisher-state-staging"
+                }
+            ]
+        },
+        "production": {
+            "name": "rpl-publisher",
+            "build": {
+                // DEPLOY_ENV=production: config.production.json and ../rpl-log-worker/genesis.production.bin
+                // (build.rs). No features: the TEST-ONLY fake GitHub is compiled out, and build.rs
+                // refuses the feature outside dev, any API base but https://api.github.com and a
+                // log URL that isn't https://. RPL_GENESIS_FILE and RPL_PUBLISHER_CONFIG_FILE
+                // must be unset.
+                "command": "(worker-build --version 2>/dev/null | grep -qx 0.8.5 || cargo install -q --locked worker-build@0.8.5) && DEPLOY_ENV=production worker-build --release"
+            },
+            "workers_dev": false,
+            "preview_urls": false,
+            // P_seal = 10 min (D61); the Worker's STEP_INTERVAL_MS assumes this interval.
+            "triggers": {
+                "crons": [
+                    "*/10 * * * *"
+                ]
+            },
+            // One run: a seal (up to six token verifications, the scan of the entries since
+            // the saved state) and one rolling-audit step (at most 64 seal records, each a
+            // composite verification and up to six token and issuing-CA verifications, and
+            // 4096 entries). Estimated at a few seconds of CPU; 60 s is about tenfold headroom
+            // under the paid plan's 5 min ceiling (the Cron Trigger's wall-clock limit is
+            // 15 min, and waiting on fetches isn't CPU).
+            "limits": {
+                "cpu_ms": 60000
+            },
+            // Workers Logs: page on any error-level line (README.md).
+            "observability": {
+                "enabled": true
+            },
+            // A dedicated, private bucket for the publisher's state (the saved seal scan, the
+            // rolling audit's progress, the mirror's verified commit, the safety latch, the
+            // failure count). Never the log's tile bucket; no public access.
+            "r2_buckets": [
+                {
+                    "binding": "publisher_state",
+                    "bucket_name": "rpl-publisher-state"
                 }
             ]
         }

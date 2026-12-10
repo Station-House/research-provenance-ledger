@@ -16,8 +16,16 @@
 //!   its log key, so a Worker built with it refuses to sign. For local development,
 //!   `rpl-ops dev-setup` writes `.dev/genesis.bin` with a fresh key; build with
 //!   `RPL_GENESIS_FILE=.dev/genesis.bin`.
+//! - Outside `DEPLOY_ENV=dev`, the build refuses while `wrangler.jsonc` still holds a
+//!   placeholder for that environment: any `REPLACE_WITH_<ENV>_` (`<ENV>` the upper-cased
+//!   `DEPLOY_ENV`, `-` as `_`), the convention for resource IDs known only once the operator has
+//!   created them (docs/DEPLOY.md). `wrangler deploy -e <env>` runs this build first, so a
+//!   placeholder can't reach Cloudflare.
 
-use std::{env, fs, path::PathBuf};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
 
 #[path = "src/config.rs"]
 #[allow(dead_code)]
@@ -34,6 +42,7 @@ fn main() {
     );
     let dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    check_placeholders(&dir, &deploy_env);
 
     let config_path = match env::var("RPL_CONFIG_FILE") {
         Ok(p) if !p.is_empty() => dir.join(p),
@@ -93,4 +102,29 @@ fn main() {
     println!("cargo::rerun-if-changed={}", config_path.display());
     println!("cargo::rerun-if-changed={}", genesis_path.display());
     println!("cargo::rerun-if-changed=src/config.rs");
+    println!("cargo::rerun-if-changed=wrangler.jsonc");
+}
+
+/// Refuses a build for a deployed environment (any `DEPLOY_ENV` but `dev`) while `wrangler.jsonc`
+/// still holds one of its placeholders, `REPLACE_WITH_<ENV>_...`: a resource ID (a KV namespace,
+/// say) that exists only once the operator has created it and committed it in place of the
+/// placeholder (docs/DEPLOY.md). Only that environment's placeholders count, so staging can be
+/// built and deployed before production's resources exist.
+fn check_placeholders(dir: &Path, deploy_env: &str) {
+    if deploy_env == "dev" {
+        return;
+    }
+    let path = dir.join("wrangler.jsonc");
+    let text =
+        fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+    let marker = format!(
+        "REPLACE_WITH_{}_",
+        deploy_env.to_ascii_uppercase().replace('-', "_")
+    );
+    assert!(
+        !text.contains(&marker),
+        "{} still holds a placeholder {marker}...: create the resource and put its ID in its \
+         place (docs/DEPLOY.md) before building for DEPLOY_ENV={deploy_env}",
+        path.display()
+    );
 }
