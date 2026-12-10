@@ -5,6 +5,8 @@
 //!   absolute), else `config.<DEPLOY_ENV>.json` (`DEPLOY_ENV` defaults to `dev`).
 //!   `scripts/e2e.sh` sets it to a copy that points at its local log, fake GitHub and TEST-ONLY
 //!   authorities.
+//! - Outside `DEPLOY_ENV=dev`, the mirror's API base must be exactly `https://api.github.com`
+//!   and the log's URL `https://` (`Config::check_deploy_env`).
 //! - A config asking for the **TEST-ONLY** fake GitHub (`test_only_fake_github`) is refused
 //!   unless the build has the `test-only-fake-github` feature, which only the `dev` wrangler
 //!   environment's build enables; the feature itself is refused for any `DEPLOY_ENV` other than
@@ -50,6 +52,7 @@ fn main() {
     );
     config
         .check_test_only(fake_github)
+        .and_then(|()| config.check_deploy_env(&deploy_env))
         .and_then(|()| config.validate())
         .unwrap_or_else(|e| panic!("{}: {e}", config_path.display()));
 

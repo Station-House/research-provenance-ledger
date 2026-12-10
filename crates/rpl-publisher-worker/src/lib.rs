@@ -2,7 +2,7 @@
 
 use std::sync::LazyLock;
 
-use rpl_publisher::{OsEntropy, PublisherConfig, SecretToken};
+use rpl_publisher::{OsEntropy, SecretToken, worker_state::StateKey};
 use worker::{Env, ScheduleContext, ScheduledEvent, event};
 
 mod config;
@@ -15,7 +15,7 @@ mod tests;
 
 use github::{GitHubMirror, GitHubToken, Repo};
 use host::{FetchHttp, WorkerClock};
-use run::{Bucket, Level, Logger, Trigger};
+use run::{Bucket, Level, Logger, Setup, Trigger};
 
 /// The deployment's configuration, `config.<DEPLOY_ENV>.json`, embedded and validated by
 /// `build.rs`.
@@ -35,6 +35,10 @@ const SEAL_TOKEN: &str = "SEAL_TOKEN";
 
 /// The mirror's push token (fine-grained, `contents: write` on the mirror repository only).
 const GITHUB_TOKEN: &str = "GITHUB_TOKEN";
+
+/// The key that authenticates the state objects (`run`): at least 32 bytes, for example
+/// `openssl rand -hex 32`.
+const STATE_HMAC_KEY: &str = "STATE_HMAC_KEY";
 
 /// The state bucket, through the R2 binding.
 struct R2Bucket(worker::Bucket);
@@ -81,8 +85,11 @@ fn secret(env: &Env, name: &str) -> Result<String, String> {
         .map_err(|_| format!("the secret {name} is not set"))
 }
 
-/// The publisher's configuration and the mirror, from the embedded config and the secrets.
-fn setup(env: &Env, http: FetchHttp) -> Result<(PublisherConfig, GitHubMirror<FetchHttp>), String> {
+/// The publisher's configuration, the mirror and the state key, from the embedded config and
+/// the secrets.
+fn setup(env: &Env, http: FetchHttp) -> Result<Setup<FetchHttp>, String> {
+    let raw = zeroize::Zeroizing::new(secret(env, STATE_HMAC_KEY)?);
+    let state_key = StateKey::new(raw.as_bytes()).map_err(|e| format!("{STATE_HMAC_KEY}: {e}"))?;
     let seal = SecretToken::new(secret(env, SEAL_TOKEN)?).map_err(|e| e.to_string())?;
     let publisher = CONFIG
         .publisher(GENESIS_BYTES, seal)
@@ -95,7 +102,11 @@ fn setup(env: &Env, http: FetchHttp) -> Result<(PublisherConfig, GitHubMirror<Fe
         repo: m.repo.clone(),
         branch: m.branch.clone(),
     };
-    Ok((publisher, GitHubMirror::new(http, repo, token)))
+    Ok(Setup {
+        publisher,
+        mirror: GitHubMirror::new(http, repo, token),
+        state_key,
+    })
 }
 
 /// The Cron Trigger (`*/10 * * * *`, `P_seal`): one run (see [`run`]).

@@ -6,13 +6,19 @@
 //! - `POST git/trees` with `base_tree` applies path updates (nested paths included) to that tree;
 //! - `PATCH git/refs/heads/<branch>` with `force: false` moves the branch only if its current
 //!   commit is an ancestor of the new one (a fast forward), else `422` "Update is not a fast
-//!   forward": the real compare-and-swap;
+//!   forward" (or the status a test sets, `409`): the real compare-and-swap;
+//! - `GET commits/<sha>` (the REST commits API) answers the parents and the changed files
+//!   against the first parent (`added`, `modified`, `removed`), paginated at 300 files with a
+//!   `Link: rel="next"` header, as GitHub does;
+//! - `GET contents/<path>?ref=<commit>` refuses a file over 1 000 000 bytes with `403`
+//!   `too_large`, as GitHub does;
 //! - every request must carry `Authorization: Bearer <token>`, else `401`.
 //!
-//! Tests reach into the state directly (`FakeGitHub::foreign_commit` plays someone else pushing
-//! to the branch) and can inject faults: truncated tree listings, a commit pushed just before
-//! the next `PATCH` (a lost compare-and-swap), a transport error echoing the token. Optionally it
-//! also serves TEST-ONLY RFC 3161 authorities at `POST /tsa/<name>` (the end-to-end test).
+//! Tests reach into the state directly (`Repo::foreign_commit` plays someone else pushing to the
+//! branch, `Repo::foreign_merge` a merge) and can inject faults: truncated tree listings, a
+//! commit pushed just before the next `PATCH` (a lost compare-and-swap), a failed or dropped
+//! `PATCH`, a paginated commit, a redirect. Optionally it also serves TEST-ONLY RFC 3161
+//! authorities at `POST /tsa/<name>` (the end-to-end test).
 //!
 //! Nothing here talks to a real GitHub.
 
@@ -56,6 +62,16 @@ pub struct Repo {
     pub seen: Vec<Seen>,
     /// Answer every tree listing with `truncated: true`.
     pub truncate_trees: bool,
+    /// Answer tree listings of more than this many items with `truncated: true`.
+    pub truncate_trees_over: Option<usize>,
+    /// The status of a `PATCH` that isn't a fast forward (default `422`).
+    pub not_fast_forward_status: Option<u16>,
+    /// Answer every `GET commits/<sha>` with a `Link: rel="next"` header.
+    pub paginate_commits: bool,
+    /// Answer the next GitHub request with a `302` to this URL.
+    pub redirect_next: Option<String>,
+    /// Set by `route` for `serve`: a `Link` header to send.
+    link: Option<String>,
     /// Before the next `PATCH`, push this foreign commit (path, bytes) to the branch.
     pub race_next_patch: Option<(String, Vec<u8>)>,
     /// Answer the next `PATCH` with this status and message, without moving the ref.
@@ -164,6 +180,45 @@ impl Repo {
         let mut out = Vec::new();
         walk(self, &self.commits[commit].0, "", &mut out);
         out
+    }
+
+    /// Every file path in `commit`'s tree, with its blob.
+    pub fn files(&self, commit: &str) -> BTreeMap<String, String> {
+        fn walk(repo: &Repo, tree: &str, prefix: &str, out: &mut BTreeMap<String, String>) {
+            for (name, (kind, sha)) in &repo.trees[tree] {
+                let path = format!("{prefix}{name}");
+                if kind == "tree" {
+                    walk(repo, sha, &format!("{path}/"), out);
+                } else {
+                    out.insert(path, sha.clone());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(self, &self.commits[commit].0, "", &mut out);
+        out
+    }
+
+    /// Someone else merges a side branch into `branch`: a commit with two parents (the tip and
+    /// a new side commit off it setting `files`), whose tree is the side commit's.
+    pub fn foreign_merge(&mut self, branch: &str, files: &[(&str, Option<&[u8]>)]) -> String {
+        let tip = self.tip(branch);
+        let side = self.foreign_commit(branch, files);
+        self.branches.insert(branch.to_owned(), tip.clone());
+        let tree = self.commits[&side].0.clone();
+        let merge = self.put_commit(&tree, vec![tip, side], "a foreign merge");
+        self.branches.insert(branch.to_owned(), merge.clone());
+        merge
+    }
+
+    /// Someone else pushes `n` commits to `branch`, each changing nothing (no files).
+    pub fn empty_commits(&mut self, branch: &str, n: usize) {
+        for i in 0..n {
+            let parent = self.tip(branch);
+            let tree = self.commits[&parent].0.clone();
+            let c = self.put_commit(&tree, vec![parent], &format!("an empty commit {i}"));
+            self.branches.insert(branch.to_owned(), c);
+        }
     }
 
     /// The branch's commits, newest first, following first parents.
@@ -302,8 +357,23 @@ impl FakeGitHub {
             buf.extend_from_slice(&chunk[..n]);
         }
         let body = buf[header_end..header_end + len].to_vec();
+        let mut extra = String::new();
+        let redirect = if target.starts_with("/tsa/") {
+            None
+        } else {
+            self.lock().redirect_next.take()
+        };
         let (status, reply, content_type) = if let Some(name) = target.strip_prefix("/tsa/") {
             self.tsa_reply(name, &body)
+        } else if let Some(to) = redirect {
+            let authorization = header("authorization");
+            self.lock().seen.push(Seen {
+                method: method.clone(),
+                path: target.clone(),
+                authorization,
+            });
+            extra = format!("Location: {to}\r\n");
+            (302, Vec::new(), "text/plain")
         } else {
             let authorization = header("authorization");
             {
@@ -323,11 +393,14 @@ impl FakeGitHub {
             if method == "PATCH" && std::mem::take(&mut self.lock().drop_next_patch) {
                 return;
             }
+            if let Some(link) = self.lock().link.take() {
+                extra = format!("Link: {link}\r\n");
+            }
             (status, json.to_string().into_bytes(), "application/json")
         };
         let mut out = format!(
             "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
-             Connection: close\r\n\r\n",
+             {extra}Connection: close\r\n\r\n",
             reply.len()
         )
         .into_bytes();
@@ -411,7 +484,8 @@ impl FakeGitHub {
                                 item
                             })
                             .collect();
-                        let truncated = repo.truncate_trees;
+                        let truncated = repo.truncate_trees
+                            || repo.truncate_trees_over.is_some_and(|n| items.len() > n);
                         (
                             200,
                             json!({ "sha": sha, "tree": items, "truncated": truncated }),
@@ -438,12 +512,58 @@ impl FakeGitHub {
                     return not_found;
                 }
                 match repo.file_at(commit, file) {
+                    Some(bytes) if bytes.len() > 1_000_000 => (
+                        403,
+                        json!({
+                            "message": "This API returns blobs up to 1 MB in size. The requested blob is too large to fetch via the API, but you can use the Git Data API to request blobs up to 100 MB in size.",
+                            "errors": [{ "resource": "Blob", "field": "data", "code": "too_large" }],
+                        }),
+                    ),
                     Some(bytes) => (
                         200,
                         json!({ "type": "file", "path": file, "size": bytes.len(), "encoding": "base64", "content": b64(&bytes) }),
                     ),
                     None => not_found,
                 }
+            }
+            ("GET", p) if p.starts_with("commits/") => {
+                let sha = &p["commits/".len()..];
+                let Some((_, parents, message)) = repo.commits.get(sha).cloned() else {
+                    return not_found;
+                };
+                let new = repo.files(sha);
+                let old = parents.first().map(|p| repo.files(p)).unwrap_or_default();
+                let mut files = Vec::new();
+                for (path, blob) in &new {
+                    let status = match old.get(path) {
+                        None => "added",
+                        Some(o) if o != blob => "modified",
+                        Some(_) => continue,
+                    };
+                    // The diff quotes the new content (GitHub's `patch`).
+                    let diff = format!("+{}", b64(&repo.blobs[blob]));
+                    files.push(
+                        json!({ "filename": path, "status": status, "sha": blob, "patch": diff }),
+                    );
+                }
+                for path in old.keys().filter(|p| !new.contains_key(*p)) {
+                    files.push(json!({ "filename": path, "status": "removed" }));
+                }
+                if repo.paginate_commits || files.len() > 300 {
+                    files.truncate(300);
+                    repo.link = Some(format!(
+                        "<https://api.github.example/repositories/1/commits/{sha}?page=2>; rel=\"next\""
+                    ));
+                }
+                (
+                    200,
+                    json!({
+                        "sha": sha,
+                        "commit": { "message": message },
+                        "parents": parents.iter().map(|s| json!({ "sha": s })).collect::<Vec<_>>(),
+                        "files": files,
+                    }),
+                )
             }
             ("POST", "git/blobs") => {
                 let Some(bytes) = body["content"]
@@ -517,7 +637,8 @@ impl FakeGitHub {
                 }
                 let force = body["force"].as_bool().unwrap_or(false);
                 if !force && !repo.is_ancestor(&current, sha) {
-                    return (422, json!({ "message": "Update is not a fast forward" }));
+                    let status = repo.not_fast_forward_status.unwrap_or(422);
+                    return (status, json!({ "message": "Update is not a fast forward" }));
                 }
                 repo.branches.insert(branch.clone(), sha.to_owned());
                 (

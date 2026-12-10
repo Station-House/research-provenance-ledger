@@ -57,9 +57,7 @@ jobs:
       - name: Worker build (worker-build, dev environment)
         working-directory: crates/rpl-log-worker
         run: DEPLOY_ENV=dev worker-build --release
-      - name: Worker build (worker-build, dev environment), the publisher
-        working-directory: crates/rpl-publisher-worker
-        run: DEPLOY_ENV=dev worker-build --release
+      # The publisher Worker's worker-build runs in the e2e job (its wrangler build), not here.
 
   # The sequencer and the seal publisher Worker end to end under `wrangler dev` (Miniflare,
   # local state only: no Cloudflare account, nothing deployed, a fake GitHub), through

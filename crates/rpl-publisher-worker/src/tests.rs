@@ -1,8 +1,8 @@
 //! Unit tests, run natively: [`GitHubMirror`] against a fake GitHub on loopback (a small
-//! in-process HTTP server with Git's compare-and-swap; `tests/common/fake_github.rs`), and whole
-//! triggers ([`Trigger`]) against `rpl-publisher`'s offline sequencer (its `tests/common`, with
-//! `rpl-tlog`'s TEST-ONLY authorities), that mirror and an in-memory state bucket. Nothing here
-//! contacts a real GitHub, log or authority.
+//! in-process HTTP server with Git's compare-and-swap and GitHub's commit and contents APIs;
+//! `tests/common/fake_github.rs`), and whole triggers ([`Trigger`]) against `rpl-publisher`'s
+//! offline sequencer (its `tests/common`, with `rpl-tlog`'s TEST-ONLY authorities), that mirror
+//! and an in-memory state bucket. Nothing here contacts a real GitHub, log or authority.
 
 // Checkpoints `a`, `b`, `c` with their notes; fakes whose async methods answer at once.
 #![allow(clippy::many_single_char_names, clippy::unused_async_trait_impl)]
@@ -14,9 +14,10 @@ use std::{
 
 use rpl_publisher::{
     ErrorClass, HeadUpdate, Http, HttpError, HttpResponse, Mirror, MirrorRefusal, PublishError,
-    PublisherConfig, mirror::note_checkpoint,
+    mirror::note_checkpoint,
+    worker_state::{MirrorTip, StateKey, open_object, seal_object},
 };
-use rpl_tlog::{Checkpoint, ConsistencyProofs, Hash};
+use rpl_tlog::{Checkpoint, ConsistencyProofs, Hash, SealScanState};
 
 #[path = "../../rpl-publisher/tests/common/mod.rs"]
 mod common;
@@ -29,19 +30,25 @@ use fake_github::FakeGitHub;
 use crate::{
     config::Config,
     github::{
-        ENTRIES_DIR, GitHubError, GitHubHttp, GitHubMirror, GitHubToken, HEAD_FILE, Method, Repo,
-        entry_path,
+        ENTRIES_DIR, GitHubError, GitHubHttp, GitHubMirror, GitHubToken, HEAD_FILE,
+        MAX_CATCHUP_COMMITS, Method, Repo, entry_path,
     },
     run::{
-        Bucket, FAILURES, LAST_FULL_SCAN, Level, Logger, MIRROR_TIP, SCAN_STATE, STOPPED, Trigger,
-        Verdict,
+        AUDIT_STATE, Bucket, FAILURES, Level, Logger, MIRROR_TIP, SCAN_STATE, STOPPED, Setup,
+        Trigger, Verdict,
     },
 };
 
 const TOKEN: &str = "ghp_TEST-ONLY-not-a-real-token-0123456789";
 const BRANCH: &str = "main";
+const STATE_KEY: &[u8] = b"TEST-ONLY-state-hmac-key-0123456789abcdef";
 
-/// `GitHubHttp` over `reqwest` (no redirects, the cap enforced while reading).
+fn state_key() -> StateKey {
+    StateKey::new(STATE_KEY).unwrap()
+}
+
+/// `GitHubHttp` over `reqwest` (no redirects, no proxy, the cap enforced while reading, the
+/// headers returned).
 struct Native(reqwest::Client);
 
 impl Native {
@@ -49,6 +56,7 @@ impl Native {
         Self(
             reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
                 .build()
                 .unwrap(),
         )
@@ -81,6 +89,16 @@ impl GitHubHttp for Native {
             .await
             .map_err(|e| HttpError::Transport(e.without_url().to_string()))?;
         let status = resp.status().as_u16();
+        let headers = resp
+            .headers()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.as_str().to_owned(),
+                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
         let mut body = Vec::new();
         while let Some(chunk) = resp
             .chunk()
@@ -94,7 +112,7 @@ impl GitHubHttp for Native {
         }
         Ok(HttpResponse {
             status,
-            headers: Vec::new(),
+            headers,
             body,
         })
     }
@@ -128,16 +146,19 @@ fn repo(fake: &FakeGitHub) -> Repo {
     }
 }
 
-/// A new mirror (a new run) over the fake, trusting `tip` if given.
-fn mirror(fake: &FakeGitHub, tip: Option<&str>) -> GitHubMirror<Native> {
-    let m = GitHubMirror::new(
+/// A new mirror (a new run) over the fake, not yet verified.
+fn mirror(fake: &FakeGitHub) -> GitHubMirror<Native> {
+    GitHubMirror::new(
         Native::new(),
         repo(fake),
         GitHubToken::new(TOKEN.into()).unwrap(),
-    );
-    if let Some(t) = tip {
-        m.trust_tip(t);
-    }
+    )
+}
+
+/// A new mirror (a new run), verified from `saved`.
+async fn verified(fake: &FakeGitHub, saved: Option<&MirrorTip>) -> GitHubMirror<Native> {
+    let m = mirror(fake);
+    m.verify_tip(saved).await.unwrap();
     m
 }
 
@@ -186,15 +207,64 @@ fn refusal(e: &GitHubError) -> Option<&MirrorRefusal> {
     <GitHubMirror<Native> as Mirror>::refusal(e)
 }
 
+/// A mirror with `a` then `b` published by this mirror: `(world, fake, tip, a, note_a, b,
+/// note_b)` with `tip` the verified commit after `b`.
+async fn two_published() -> (
+    World,
+    FakeGitHub,
+    MirrorTip,
+    Checkpoint,
+    Vec<u8>,
+    Checkpoint,
+    Vec<u8>,
+) {
+    let fake = fake().await;
+    let world = World::new();
+    let m = verified(&fake, None).await;
+    let (a, note_a) = next(&world, 3);
+    put(&m, None, &a, &note_a, &[]).await.unwrap();
+    let (b, note_b) = next(&world, 10);
+    put(&m, Some(&a), &b, &note_b, &proof(&world, &a, &b))
+        .await
+        .unwrap();
+    let tip = m.verified_tip().unwrap();
+    (world, fake, tip, a, note_a, b, note_b)
+}
+
+/// `verify_tip` from `saved` fails with a safety error; the branch is untouched.
+async fn refused(fake: &FakeGitHub, saved: Option<&MirrorTip>) -> GitHubError {
+    let tip = fake.lock().tip(BRANCH);
+    let m = mirror(fake);
+    let err = m.verify_tip(saved).await.unwrap_err();
+    assert!(err.is_safety(), "{err}");
+    assert_eq!(m.safety_fault(), Some(err.to_string()));
+    assert_eq!(m.verified_tip(), None);
+    assert!(matches!(m.head().await, Err(GitHubError::NotVerified)));
+    assert_eq!(fake.lock().tip(BRANCH), tip, "nothing written");
+    err
+}
+
+fn history(e: &GitHubError, part: &str) -> bool {
+    matches!(e, GitHubError::History { why, .. } if why.contains(part))
+}
+
 #[tokio::test]
 async fn publishes_one_commit_per_checkpoint_in_the_mirror_format() {
     let fake = fake().await;
     let world = World::new();
-    let m = mirror(&fake, None);
+    let initial = fake.lock().tip(BRANCH);
+    // The first run: an empty mirror, and its commit becomes the verified one.
+    let m = mirror(&fake);
+    assert_eq!(
+        m.verify_tip(None).await.unwrap(),
+        MirrorTip {
+            commit: initial.clone(),
+            head_size: None
+        }
+    );
     assert_eq!(m.head().await.unwrap(), None);
     assert_eq!(m.published_head().await.unwrap(), None);
     assert_eq!(m.history().await.unwrap(), Vec::<Vec<u8>>::new());
-    let initial = fake.lock().tip(BRANCH);
 
     let (a, note_a) = next(&world, 3);
     put(&m, None, &a, &note_a, &[]).await.unwrap();
@@ -215,7 +285,14 @@ async fn publishes_one_commit_per_checkpoint_in_the_mirror_format() {
         paths,
         ["README", "checkpoint", "checkpoints/00000000000000000004"]
     );
-    assert_eq!(m.trusted_tip().as_deref(), Some(c1.as_str()));
+    assert_eq!(
+        m.verified_tip(),
+        Some(MirrorTip {
+            commit: c1.clone(),
+            head_size: Some(a.size)
+        }),
+        "verified by construction"
+    );
 
     let (b, note_b) = next(&world, 300);
     put(&m, Some(&a), &b, &note_b, &proof(&world, &a, &b))
@@ -226,7 +303,6 @@ async fn publishes_one_commit_per_checkpoint_in_the_mirror_format() {
         let tip = r.tip(BRANCH);
         assert_eq!(r.commits[&tip].1, std::slice::from_ref(&c1));
         assert_eq!(r.log(BRANCH).len(), 3, "initial, a, b");
-        // The commit adds the entry and moves the copy; nothing else changes.
         assert_eq!(
             r.paths(&tip),
             [
@@ -236,19 +312,23 @@ async fn publishes_one_commit_per_checkpoint_in_the_mirror_format() {
                 entry_path(b.size)
             ]
         );
-        assert_eq!(
-            r.file_at(&tip, &entry_path(a.size)),
-            r.file_at(&c1, &entry_path(a.size))
-        );
-        assert_eq!(r.file_at(&tip, "README"), r.file_at(&c1, "README"));
         assert_eq!(r.file_at(&tip, HEAD_FILE).unwrap(), note_b);
     }
-    // A new run (a new mirror) without a trusted commit lists, and agrees.
-    let fresh = mirror(&fake, None);
+    // A new run from the commit verified before both publishes walks them (each adds one entry
+    // above the last and moves the copy) and agrees.
+    let fresh = verified(
+        &fake,
+        Some(&MirrorTip {
+            commit: initial,
+            head_size: None,
+        }),
+    )
+    .await;
     assert_eq!(fresh.head().await.unwrap(), Some(note_b.clone()));
     assert_eq!(fresh.published_head().await.unwrap(), Some(note_b.clone()));
     assert_eq!(fresh.history().await.unwrap(), [note_a, note_b]);
-    // Every request carried the token as a bearer credential, and nothing else did.
+    assert_eq!(fresh.verified_tip(), m.verified_tip());
+    // Every request carried the token as a bearer credential.
     assert!(
         fake.lock()
             .seen
@@ -257,24 +337,20 @@ async fn publishes_one_commit_per_checkpoint_in_the_mirror_format() {
     );
 }
 
-/// The point of the trusted commit: at the steady state a run reads a constant number of
-/// objects, never listing `checkpoints/`, however many checkpoints the mirror holds.
+/// The point of the verified commit: a run reads a constant number of objects, never listing
+/// `checkpoints/`, however many checkpoints the mirror holds.
 #[tokio::test]
-async fn a_run_at_the_trusted_tip_costs_the_same_whatever_the_mirror_size() {
+async fn a_run_at_the_verified_tip_costs_the_same_whatever_the_mirror_size() {
     let fake = fake().await;
     let world = World::new();
     let mut prev: Option<Checkpoint> = None;
     let mut costs = Vec::new();
     let mut tip = None;
     for i in 0..12 {
-        let m = mirror(&fake, tip.as_deref());
         let before = fake.lock().seen.len();
+        let m = verified(&fake, tip.as_ref()).await;
         let head = m.head().await.unwrap();
-        assert_eq!(
-            head.as_deref().and_then(note_checkpoint),
-            prev.clone(),
-            "the head is the last published"
-        );
+        assert_eq!(head.as_deref().and_then(note_checkpoint), prev.clone());
         let (cp, note) = next(&world, 5);
         let pf = prev
             .as_ref()
@@ -282,71 +358,76 @@ async fn a_run_at_the_trusted_tip_costs_the_same_whatever_the_mirror_size() {
         put(&m, prev.as_ref(), &cp, &note, &pf).await.unwrap();
         let r = fake.lock();
         costs.push(r.seen.len() - before);
-        if i > 0 {
-            assert_eq!(
-                r.seen[before..]
-                    .iter()
-                    .filter(|s| s.path.contains("/git/trees/") && s.method == "GET")
-                    .count(),
-                0,
-                "no listing at a trusted tip (run {i})"
-            );
-        }
+        assert!(
+            r.seen[before..]
+                .iter()
+                .all(|s| !s.path.contains(&format!("/git/trees/{ENTRIES_DIR}"))),
+            "no listing of checkpoints/ (run {i})"
+        );
+        // Only the root tree is listed (one listing per run), never a second one.
+        assert!(
+            r.seen[before..]
+                .iter()
+                .filter(|s| s.path.contains("/git/trees/"))
+                .count()
+                <= 1,
+            "run {i}"
+        );
         drop(r);
-        tip = m.trusted_tip();
+        tip = m.verified_tip();
         prev = Some(cp);
     }
-    // The first run lists (no trusted commit yet); every later run costs the same.
     assert!(costs[1..].iter().all(|c| *c == costs[1]), "{costs:?}");
-    assert!(costs[1] <= 10, "{costs:?}");
-    // The untrusted path lists, and still finds the same head (the largest entry).
-    let m = mirror(&fake, None);
-    let before = fake.lock().count("GET", "/git/trees/");
-    assert_eq!(
-        m.head().await.unwrap().as_deref().and_then(note_checkpoint),
-        prev
-    );
-    assert_eq!(fake.lock().count("GET", "/git/trees/"), before + 2);
+    assert!(costs[1] <= 14, "{costs:?}");
 }
 
 #[tokio::test]
 async fn a_lost_compare_and_swap_is_head_moved_and_writes_nothing() {
-    let fake = fake().await;
-    let world = World::new();
-    let m = mirror(&fake, None);
-    let (a, note_a) = next(&world, 3);
-    put(&m, None, &a, &note_a, &[]).await.unwrap();
+    let (world, fake, tip, a, note_a) = {
+        let fake = fake().await;
+        let world = World::new();
+        let m = verified(&fake, None).await;
+        let (a, note_a) = next(&world, 3);
+        put(&m, None, &a, &note_a, &[]).await.unwrap();
+        let tip = m.verified_tip().unwrap();
+        (world, fake, tip, a, note_a)
+    };
     let (b, note_b) = next(&world, 10);
-
-    // Someone pushes between this run's read and its ref update.
-    fake.lock().race_next_patch = Some(("README".into(), b"edited by someone else\n".to_vec()));
-    let err = put(&m, Some(&a), &b, &note_b, &proof(&world, &a, &b))
-        .await
-        .unwrap_err();
-    assert_eq!(
-        refusal(&err),
-        Some(&MirrorRefusal::HeadMoved {
-            expected: Some(a.size),
-            found: Some(a.size)
-        }),
-        "{err}"
-    );
-    {
-        let r = fake.lock();
-        let tip = r.tip(BRANCH);
+    for status in [None, Some(409)] {
+        // Someone pushes between this run's read and its ref update (a commit that changes
+        // nothing, which the history check allows), and GitHub answers 422 (or 409).
+        let m = verified(&fake, Some(&tip)).await;
+        {
+            let mut r = fake.lock();
+            r.race_next_patch = Some((HEAD_FILE.into(), note_a.clone()));
+            r.not_fast_forward_status = status;
+        }
+        let err = put(&m, Some(&a), &b, &note_b, &proof(&world, &a, &b))
+            .await
+            .unwrap_err();
         assert_eq!(
-            r.commits[&tip].2, "a foreign commit",
+            refusal(&err),
+            Some(&MirrorRefusal::HeadMoved {
+                expected: Some(a.size),
+                found: Some(a.size)
+            }),
+            "{status:?}: {err}"
+        );
+        let r = fake.lock();
+        let t = r.tip(BRANCH);
+        assert_eq!(
+            r.commits[&t].2, "a foreign commit",
             "the race's commit stands"
         );
         assert_eq!(
-            r.file_at(&tip, &entry_path(b.size)),
+            r.file_at(&t, &entry_path(b.size)),
             None,
             "ours never landed"
         );
-        assert_eq!(r.file_at(&tip, HEAD_FILE).unwrap(), note_a);
     }
 
     // A stale `previous` is refused before anything is written.
+    let m = verified(&fake, Some(&tip)).await;
     let commits = fake.lock().commits.len();
     let (c, note_c) = next(&world, 1);
     let err = put(&m, None, &c, &note_c, &[]).await.unwrap_err();
@@ -356,215 +437,330 @@ async fn a_lost_compare_and_swap_is_head_moved_and_writes_nothing() {
     );
     assert_eq!(fake.lock().commits.len(), commits);
 
-    // The next run, on the foreign commit (untrusted: it lists), publishes over it.
-    let m = mirror(&fake, m.trusted_tip().as_deref());
-    put(&m, Some(&a), &b, &note_b, &proof(&world, &a, &b))
+    // The branch moving after the run verified it: the next read refuses (the next run
+    // verifies the new tip).
+    fake.lock()
+        .foreign_commit(BRANCH, &[(HEAD_FILE, Some(&note_a))]);
+    assert!(matches!(
+        m.head().await.unwrap_err(),
+        GitHubError::TipMoved { .. }
+    ));
+
+    // The next run walks the foreign (empty) commits and publishes over them.
+    let m = verified(&fake, Some(&tip)).await;
+    let (d, note_d) = next(&world, 1);
+    put(&m, Some(&a), &d, &note_d, &proof(&world, &a, &d))
         .await
         .unwrap();
     let r = fake.lock();
-    assert_eq!(r.file_at(&r.tip(BRANCH), HEAD_FILE).unwrap(), note_b);
-    assert_eq!(
-        r.file_at(&r.tip(BRANCH), "README").unwrap(),
-        b"edited by someone else\n"
-    );
+    assert_eq!(r.file_at(&r.tip(BRANCH), HEAD_FILE).unwrap(), note_d);
 }
 
+/// m4 (7): the mirror re-checks the update itself.
 #[tokio::test]
-async fn an_existing_entry_at_the_new_size_is_size_taken_unless_it_is_the_same_checkpoint() {
-    let fake = fake().await;
-    let world = World::new();
-    let m = mirror(&fake, None);
-    let (a, note_a) = next(&world, 3);
-    put(&m, None, &a, &note_a, &[]).await.unwrap();
-    let (b, note_b) = next(&world, 10);
-
-    // A different checkpoint of size(b) hidden at entry_path(b) by a commit whose copy is still
-    // a: trusted (as a rewritten state bucket could name it), the head is a, and the publish
-    // reads the path rather than assuming it free.
-    let other = Checkpoint {
-        root: Hash([7; 32]),
-        ..b.clone()
-    };
-    let hidden = fake
-        .lock()
-        .foreign_commit(BRANCH, &[(&entry_path(b.size), Some(&world.sign(&other)))]);
-    let m = mirror(&fake, Some(&hidden));
-    assert_eq!(m.head().await.unwrap(), Some(note_a.clone()));
-    let err = put(&m, Some(&a), &b, &note_b, &proof(&world, &a, &b))
+async fn an_update_that_isnt_an_extension_or_whose_note_differs_is_refused() {
+    let (world, fake, tip, a, _, b, note_b) = two_published().await;
+    let m = verified(&fake, Some(&tip)).await;
+    let (c, note_c) = next(&world, 4);
+    let commits = fake.lock().commits.len();
+    // A proof from `a`, not from the head `b`... with `b` as previous: not an extension.
+    let err = put(&m, Some(&b), &c, &note_c, &proof(&world, &a, &c))
         .await
         .unwrap_err();
-    assert_eq!(
-        refusal(&err),
-        Some(&MirrorRefusal::SizeTaken(b.size)),
+    assert_eq!(refusal(&err), Some(&MirrorRefusal::NotAnExtension), "{err}");
+    // The note of another checkpoint.
+    let err = put(&m, Some(&b), &c, &note_b, &proof(&world, &b, &c))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(&err), Some(&MirrorRefusal::NoteMismatch), "{err}");
+    assert_eq!(fake.lock().commits.len(), commits, "nothing written");
+    assert_eq!(m.safety_fault(), None, "refusals, not evidence");
+}
+
+/// B2: a GitHub-only writer can't delete, modify or roll back the mirror unnoticed.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one case per forbidden change
+async fn a_history_the_publisher_couldnt_have_written_is_a_safety_stop() {
+    // Each case: a foreign commit (or several) on top of a mirror with `a` and `b`.
+    type Case = fn(&mut fake_github::Repo, &Checkpoint, &[u8], &Checkpoint, &[u8]);
+    let cases: &[(&str, Case, &str)] = &[
+        (
+            "a deleted entry",
+            |r, a, _, _, _| {
+                r.foreign_commit(BRANCH, &[(&entry_path(a.size), None)]);
+            },
+            "is removed",
+        ),
+        (
+            "a rolled-back head (the newest entry deleted, the copy an older one)",
+            |r, a, note_a, b, _| {
+                r.foreign_commit(
+                    BRANCH,
+                    &[(&entry_path(b.size), None), (HEAD_FILE, Some(note_a))],
+                );
+                let _ = a;
+            },
+            "is removed",
+        ),
+        (
+            "a modified entry",
+            |r, a, _, _, note_b| {
+                r.foreign_commit(BRANCH, &[(&entry_path(a.size), Some(note_b))]);
+            },
+            "is modified",
+        ),
+        (
+            "the copy deleted",
+            |r, _, _, _, _| {
+                r.foreign_commit(BRANCH, &[(HEAD_FILE, None)]);
+            },
+            "checkpoint is removed",
+        ),
+        (
+            "another path",
+            |r, _, _, _, _| {
+                r.foreign_commit(BRANCH, &[("README", Some(b"edited\n"))]);
+            },
+            "is not a mirror path",
+        ),
+        (
+            "a file in checkpoints/",
+            |r, _, _, _, _| {
+                r.foreign_commit(BRANCH, &[(&format!("{ENTRIES_DIR}/notes.txt"), Some(b"x"))]);
+            },
+            "is not a mirror path",
+        ),
+        (
+            "an entry below the head",
+            |r, a, note_a, _, _| {
+                r.foreign_commit(BRANCH, &[(&entry_path(a.size - 1), Some(note_a))]);
+            },
+            "isn't above the largest one",
+        ),
+        (
+            "two entries in one commit",
+            |r, _, note_a, b, _| {
+                r.foreign_commit(
+                    BRANCH,
+                    &[
+                        (&entry_path(b.size + 1), Some(note_a)),
+                        (&entry_path(b.size + 2), Some(note_a)),
+                    ],
+                );
+            },
+            "more than one entry added",
+        ),
+        (
+            "a merge",
+            |r, _, _, _, note_b| {
+                r.foreign_merge(BRANCH, &[(HEAD_FILE, Some(note_b))]);
+            },
+            "is a merge",
+        ),
+        (
+            "too long a chain",
+            |r, _, _, _, _| r.empty_commits(BRANCH, MAX_CATCHUP_COMMITS + 1),
+            "more than 32 commits",
+        ),
+        (
+            "a paginated file list",
+            |r, _, _, _, note_b| {
+                r.foreign_commit(BRANCH, &[(HEAD_FILE, Some(note_b))]);
+                r.paginate_commits = true;
+            },
+            "paginated",
+        ),
+    ];
+    for (name, case, part) in cases {
+        let (_, fake, tip, a, note_a, b, note_b) = two_published().await;
+        case(&mut fake.lock(), &a, &note_a, &b, &note_b);
+        let err = refused(&fake, Some(&tip)).await;
+        assert!(history(&err, part), "{name}: {err}");
+    }
+
+    // A commit list over 300 files (GitHub paginates it).
+    let (_, fake, tip, ..) = two_published().await;
+    let files: Vec<(String, Vec<u8>)> = (0..301)
+        .map(|i| (format!("junk/{i}"), vec![b'x']))
+        .collect();
+    let refs: Vec<(&str, Option<&[u8]>)> = files
+        .iter()
+        .map(|(p, b)| (p.as_str(), Some(b.as_slice())))
+        .collect();
+    fake.lock().foreign_commit(BRANCH, &refs);
+    let err = refused(&fake, Some(&tip)).await;
+    assert!(
+        history(&err, "paginated") || history(&err, "300 files"),
         "{err}"
     );
-    assert_eq!(fake.lock().tip(BRANCH), hidden, "nothing written");
 
-    // The same checkpoint already there (other signature lines): kept, and the copy points at
-    // it, in one commit.
-    let same = world.sign(&b);
-    let commit = fake
-        .lock()
-        .foreign_commit(BRANCH, &[(&entry_path(b.size), Some(&same))]);
-    let m = mirror(&fake, Some(&commit));
-    put(&m, Some(&a), &b, &note_b, &proof(&world, &a, &b))
-        .await
-        .unwrap();
-    let r = fake.lock();
-    let tip = r.tip(BRANCH);
-    assert_eq!(
-        r.file_at(&tip, &entry_path(b.size)).unwrap(),
-        same,
-        "never rewritten"
-    );
-    assert_eq!(r.file_at(&tip, HEAD_FILE).unwrap(), same);
+    // A verified commit that isn't an ancestor of the tip (a history rewritten under it): the
+    // walk reaches the root.
+    let (_, fake, ..) = two_published().await;
+    let other = MirrorTip {
+        commit: "ab".repeat(20),
+        head_size: None,
+    };
+    let err = refused(&fake, Some(&other)).await;
+    assert!(history(&err, "root commit"), "{err}");
 }
 
 #[tokio::test]
-async fn a_foreign_head_copy_is_refused_and_never_overwritten() {
-    let fake = fake().await;
-    let world = World::new();
-    let m = mirror(&fake, None);
+async fn the_copy_at_the_tip_must_be_the_largest_entry() {
+    // A copy pointing back at an older entry (a rollback of the copy alone): refused, kept.
+    let (_, fake, tip, _, note_a, _, _) = two_published().await;
+    let stale = fake
+        .lock()
+        .foreign_commit(BRANCH, &[(HEAD_FILE, Some(&note_a))]);
+    let err = refused(&fake, Some(&tip)).await;
+    assert!(
+        matches!(refusal(&err), Some(MirrorRefusal::ForeignHeadCopy { .. })),
+        "{err}"
+    );
+    assert_eq!(fake.lock().file_at(&stale, HEAD_FILE).unwrap(), note_a);
 
-    // A copy with no entries.
+    // A changed note.
+    let (_, fake, tip, _, _, _, note_b) = two_published().await;
+    let mut forged = note_b.clone();
+    let n = forged.len();
+    forged[n - 10] ^= 1;
+    fake.lock()
+        .foreign_commit(BRANCH, &[(HEAD_FILE, Some(&forged))]);
+    let err = refused(&fake, Some(&tip)).await;
+    assert!(
+        matches!(refusal(&err), Some(MirrorRefusal::ForeignHeadCopy { len }) if *len == n),
+        "{err}"
+    );
+
+    // A larger entry hidden with no copy (the copy left at the old head).
+    let (world, fake, tip, _, _, b, _) = two_published().await;
+    let (c, note_c) = next(&world, 5);
+    assert!(c.size > b.size);
+    fake.lock()
+        .foreign_commit(BRANCH, &[(&entry_path(c.size), Some(&note_c))]);
+    let err = refused(&fake, Some(&tip)).await;
+    assert!(
+        matches!(refusal(&err), Some(MirrorRefusal::ForeignHeadCopy { .. })),
+        "{err}"
+    );
+
+    // A copy with no entries: with no verified commit, the mirror isn't empty (bootstrap); from
+    // a verified empty commit, a foreign copy.
+    let fake = self::fake().await;
+    let empty = verified(&fake, None).await.verified_tip().unwrap();
     fake.lock()
         .foreign_commit(BRANCH, &[(HEAD_FILE, Some(b"not a checkpoint"))]);
-    let (a, note_a) = next(&world, 3);
-    let err = put(&m, None, &a, &note_a, &[]).await.unwrap_err();
+    let err = refused(&fake, None).await;
+    assert!(matches!(err, GitHubError::NotBootstrapped), "{err}");
+    let err = refused(&fake, Some(&empty)).await;
     assert_eq!(
         refusal(&err),
         Some(&MirrorRefusal::ForeignHeadCopy { len: 16 }),
         "{err}"
     );
-    fake.lock().foreign_commit(BRANCH, &[(HEAD_FILE, None)]);
-    put(&m, None, &a, &note_a, &[]).await.unwrap();
+}
 
-    // A copy that is a changed note.
-    let mut forged = note_a.clone();
-    let n = forged.len();
-    forged[n - 10] ^= 1;
-    let tampered = fake
-        .lock()
-        .foreign_commit(BRANCH, &[(HEAD_FILE, Some(&forged))]);
-    // Even when that commit is named trusted, the copy is checked against its entry.
-    let m = mirror(&fake, Some(&tampered));
+/// B1: a copy over a note's length (GitHub's contents API refuses past 1 MB) is a foreign
+/// copy, judged from its size without reading it; an oversize largest entry is corruption.
+#[tokio::test]
+async fn an_oversize_copy_or_entry_is_a_safety_stop() {
+    let big = vec![b'x'; 1_200_000];
+    // On a non-empty mirror.
+    let (_, fake, tip, ..) = two_published().await;
+    fake.lock()
+        .foreign_commit(BRANCH, &[(HEAD_FILE, Some(&big))]);
+    let blobs = fake.lock().count("GET", "/git/blobs/");
+    let err = refused(&fake, Some(&tip)).await;
     assert_eq!(
-        m.head().await.unwrap(),
-        Some(note_a.clone()),
-        "the largest entry"
-    );
-    assert_eq!(m.published_head().await.unwrap(), Some(forged.clone()));
-    assert_eq!(
-        m.trusted_tip(),
-        None,
-        "an inconsistent commit is never trusted"
-    );
-    let err = m.repair_head(&note_a).await.unwrap_err();
-    assert!(
-        matches!(refusal(&err), Some(MirrorRefusal::ForeignHeadCopy { .. })),
+        refusal(&err),
+        Some(&MirrorRefusal::ForeignHeadCopy { len: big.len() }),
         "{err}"
     );
-    let (b, note_b) = next(&world, 10);
-    let err = put(&m, Some(&a), &b, &note_b, &proof(&world, &a, &b))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(refusal(&err), Some(MirrorRefusal::ForeignHeadCopy { .. })),
+    assert_eq!(
+        fake.lock().count("GET", "/git/blobs/"),
+        blobs,
+        "never fetched"
+    );
+    // On an empty mirror.
+    let fake = self::fake().await;
+    let empty = verified(&fake, None).await.verified_tip().unwrap();
+    fake.lock()
+        .foreign_commit(BRANCH, &[(HEAD_FILE, Some(&big))]);
+    let err = refused(&fake, Some(&empty)).await;
+    assert_eq!(
+        refusal(&err),
+        Some(&MirrorRefusal::ForeignHeadCopy { len: big.len() }),
         "{err}"
     );
-    let r = fake.lock();
-    assert_eq!(r.tip(BRANCH), tampered, "nothing written");
-    assert_eq!(r.file_at(&tampered, HEAD_FILE).unwrap(), forged);
+    // An oversize entry above the head, with the copy pointing at it: the contents API's 403.
+    let (_, fake, tip, _, _, b, _) = two_published().await;
+    fake.lock().foreign_commit(
+        BRANCH,
+        &[
+            (&entry_path(b.size + 1), Some(&big)),
+            (HEAD_FILE, Some(&big)),
+        ],
+    );
+    let err = refused(&fake, Some(&tip)).await;
+    assert!(
+        matches!(&err, GitHubError::Corrupt(m) if m.contains("doesn't hold a checkpoint")),
+        "{err}"
+    );
 }
 
 #[tokio::test]
-async fn a_stale_or_missing_head_copy_is_repaired_in_one_commit() {
-    let fake = fake().await;
-    let world = World::new();
-    let m = mirror(&fake, None);
-    let (a, note_a) = next(&world, 3);
-    put(&m, None, &a, &note_a, &[]).await.unwrap();
-    let (b, note_b) = next(&world, 10);
-    put(&m, Some(&a), &b, &note_b, &proof(&world, &a, &b))
-        .await
-        .unwrap();
-    // The copy is a correct, current one: nothing to repair.
-    assert!(!m.repair_head(&note_b).await.unwrap());
-
-    for stale in [Some(note_a.as_slice()), None] {
-        let foreign = fake.lock().foreign_commit(BRANCH, &[(HEAD_FILE, stale)]);
-        // That commit named trusted (a rewritten state bucket): a missing copy is listed (never
-        // an empty mirror without a listing); a stale copy that is its own entry is taken as the
-        // head, the documented limit of a forged trusted commit, closed by the daily listing.
-        let forged = mirror(&fake, Some(&foreign));
-        let expected = if stale.is_some() { &note_a } else { &note_b };
-        assert_eq!(forged.head().await.unwrap().as_ref(), Some(expected));
-        let m = mirror(&fake, m.trusted_tip().as_deref());
-        // The head is the largest entry, whatever the copy says.
-        assert_eq!(m.head().await.unwrap(), Some(note_b.clone()));
-        assert_eq!(m.published_head().await.unwrap(), stale.map(<[u8]>::to_vec));
-        // A head that moved is refused.
-        assert!(matches!(
-            refusal(&m.repair_head(&note_a).await.unwrap_err()),
-            Some(MirrorRefusal::HeadMoved { .. })
-        ));
-        assert!(m.repair_head(&note_b).await.unwrap());
-        let r = fake.lock();
-        let tip = r.tip(BRANCH);
-        assert_eq!(r.file_at(&tip, HEAD_FILE).unwrap(), note_b);
-        assert_eq!(
-            r.commits[&tip].2,
-            format!(
-                "rpl-publisher: repair the head copy (checkpoint {})",
-                b.size
-            )
-        );
-        assert_eq!(m.trusted_tip().as_deref(), Some(tip.as_str()));
-    }
-}
-
-#[tokio::test]
-async fn a_truncated_listing_fails_closed() {
-    let fake = fake().await;
-    let world = World::new();
-    let m = mirror(&fake, None);
-    let (a, note_a) = next(&world, 3);
-    put(&m, None, &a, &note_a, &[]).await.unwrap();
+async fn a_truncated_listing_fails_closed_and_a_run_never_lists_checkpoints() {
+    let (_, fake, tip, ..) = two_published().await;
+    // Listings of more than 3 items are truncated: checkpoints/ with its entries would be, the
+    // root (README, checkpoint, checkpoints) isn't.
+    let m = verified(&fake, Some(&tip)).await;
+    fake.lock().truncate_trees_over = Some(1);
+    assert!(matches!(
+        m.history().await.unwrap_err(),
+        GitHubError::Truncated { .. }
+    ));
+    fake.lock().truncate_trees_over = Some(3);
+    let m = verified(&fake, Some(&tip)).await;
+    assert!(m.head().await.unwrap().is_some());
+    // With no verified commit, emptiness is judged from the root alone (truncated: an error to
+    // retry, never "empty").
     fake.lock().truncate_trees = true;
-    let fresh = mirror(&fake, None);
-    assert!(matches!(
-        fresh.history().await.unwrap_err(),
-        GitHubError::Truncated { .. }
-    ));
-    assert!(matches!(
-        fresh.head().await.unwrap_err(),
-        GitHubError::Truncated { .. }
-    ));
-    // At the trusted tip nothing is listed, so the head is still read (an audit isn't).
-    let trusted = mirror(&fake, m.trusted_tip().as_deref());
-    assert_eq!(trusted.head().await.unwrap(), Some(note_a));
-    assert!(matches!(
-        trusted.history().await.unwrap_err(),
-        GitHubError::Truncated { .. }
-    ));
+    let err = mirror(&fake).verify_tip(None).await.unwrap_err();
+    assert!(matches!(err, GitHubError::Truncated { .. }), "{err}");
+    assert!(!err.is_safety());
 }
 
+/// n5, m3: `history` (audits) accepts only regular files named by size in `checkpoints/`.
 #[tokio::test]
 async fn anything_else_in_checkpoints_is_corruption() {
     let fake = fake().await;
-    fake.lock()
-        .foreign_commit(BRANCH, &[(&format!("{ENTRIES_DIR}/notes.txt"), Some(b"x"))]);
-    let err = mirror(&fake, None).head().await.unwrap_err();
-    assert!(matches!(err, GitHubError::Corrupt(_)), "{err}");
-    let fake = self::fake().await;
-    fake.lock()
-        .foreign_commit(BRANCH, &[(&entry_path(5), Some(b"not a note"))]);
-    let err = mirror(&fake, None).head().await.unwrap_err();
+    let world = World::new();
+    let (a, note_a) = next(&world, 3);
+    // A mirror someone else wrote, with a stray file, bootstrapped at its tip (as an operator's
+    // `bootstrap-worker-state` would refuse to, after `check-mirror`).
+    let t = fake.lock().foreign_commit(
+        BRANCH,
+        &[
+            (&entry_path(a.size), Some(&note_a)),
+            (HEAD_FILE, Some(&note_a)),
+            (&format!("{ENTRIES_DIR}/notes.txt"), Some(b"x")),
+        ],
+    );
+    let m = verified(
+        &fake,
+        Some(&MirrorTip {
+            commit: t,
+            head_size: Some(a.size),
+        }),
+    )
+    .await;
+    let err = m.history().await.unwrap_err();
     assert!(
-        err.to_string()
-            .contains("doesn't hold a checkpoint of size 5"),
+        matches!(&err, GitHubError::Corrupt(e) if e.contains("notes.txt")),
         "{err}"
     );
+    assert!(err.is_safety());
+    assert!(m.safety_fault().is_some());
 }
 
 #[tokio::test]
@@ -580,7 +776,7 @@ async fn the_token_never_appears_in_errors_or_debug_output() {
         },
         GitHubToken::new(TOKEN.into()).unwrap(),
     );
-    let err = m.head().await.unwrap_err();
+    let err = m.verify_tip(None).await.unwrap_err();
     for text in [err.to_string(), format!("{err:?}"), format!("{m:?}")] {
         assert!(!text.contains(TOKEN), "{text}");
     }
@@ -595,7 +791,7 @@ async fn the_token_never_appears_in_errors_or_debug_output() {
     // GitHub echoing it in a message.
     let fake = fake().await;
     let world = World::new();
-    let m = mirror(&fake, None);
+    let m = verified(&fake, None).await;
     let (a, note_a) = next(&world, 3);
     fake.lock().fail_next_patch = Some((500, format!("internal error near {TOKEN}")));
     let err = put(&m, None, &a, &note_a, &[]).await.unwrap_err();
@@ -613,19 +809,63 @@ async fn the_token_never_appears_in_errors_or_debug_output() {
         repo(&fake),
         GitHubToken::new("ghp_wrong".into()).unwrap(),
     );
-    let err = put(&wrong, None, &a, &note_a, &[]).await.unwrap_err();
+    let err = wrong.verify_tip(None).await.unwrap_err();
     assert!(
         matches!(err, GitHubError::Status { status: 401, .. }),
         "{err}"
     );
     assert!(!format!("{err:?}").contains("ghp_wrong"));
+
+    // m4 (3): a redirect is an error, and the credential never follows it.
+    fake.lock().redirect_next = Some(format!("{}/elsewhere", fake.base()));
+    let err = mirror(&fake).verify_tip(None).await.unwrap_err();
+    assert!(
+        matches!(err, GitHubError::Status { status: 302, .. }),
+        "{err}"
+    );
+    assert!(
+        fake.lock()
+            .seen
+            .iter()
+            .all(|s| !s.path.contains("elsewhere")),
+        "not followed"
+    );
+}
+
+/// m1: `FetchHttp`'s redaction of every `Authorization` value (the whole value and the token).
+#[test]
+fn authorization_values_are_redacted_from_transport_errors() {
+    let headers = [
+        ("content-type", "application/octet-stream"),
+        ("Authorization", "Bearer seal-TEST-ONLY-secret"),
+    ];
+    let secrets = crate::host::authorization_values(&headers);
+    assert_eq!(
+        secrets,
+        ["Bearer seal-TEST-ONLY-secret", "seal-TEST-ONLY-secret"]
+    );
+    let e = crate::host::redact(
+        HttpError::Transport(
+            "fetch failed: header authorization: Bearer seal-TEST-ONLY-secret; token \
+             seal-TEST-ONLY-secret"
+                .into(),
+        ),
+        &secrets,
+    );
+    assert!(!e.to_string().contains("seal-TEST-ONLY-secret"), "{e}");
+    assert!(e.to_string().contains("<redacted>"), "{e}");
+    assert_eq!(
+        crate::host::redact(HttpError::Timeout, &secrets),
+        HttpError::Timeout
+    );
 }
 
 #[tokio::test]
 async fn a_ref_update_without_an_answer_is_unknown_and_the_next_run_resolves_it() {
     let fake = fake().await;
     let world = World::new();
-    let m = mirror(&fake, None);
+    let m = verified(&fake, None).await;
+    let tip = m.verified_tip().unwrap();
     let (a, note_a) = next(&world, 3);
     // A validation failure that leaves the branch where it was: a status error, not HeadMoved.
     fake.lock().fail_next_patch = Some((422, "Protected branch update failed".into()));
@@ -638,11 +878,10 @@ async fn a_ref_update_without_an_answer_is_unknown_and_the_next_run_resolves_it(
     fake.lock().drop_next_patch = true;
     let err = put(&m, None, &a, &note_a, &[]).await.unwrap_err();
     assert!(matches!(err, GitHubError::RefUpdateUnknown(_)), "{err}");
-    // It had landed: the next run finds it, listing (the commit isn't one it trusts).
-    let m = mirror(&fake, m.trusted_tip().as_deref());
-    let listings = fake.lock().count("GET", "/git/trees/");
+    assert_eq!(m.verified_tip(), Some(tip.clone()), "unchanged");
+    // It had landed: the next run walks it from the verified commit.
+    let m = verified(&fake, Some(&tip)).await;
     assert_eq!(m.head().await.unwrap(), Some(note_a.clone()));
-    assert!(fake.lock().count("GET", "/git/trees/") > listings);
     assert_eq!(m.published_head().await.unwrap(), Some(note_a));
 }
 
@@ -655,6 +894,8 @@ struct MemBucket {
     fail_get: Cell<bool>,
     /// Fail reads of keys ending with this.
     fail_key: RefCell<Option<&'static str>>,
+    /// Fail writes of keys ending with this.
+    fail_put_key: RefCell<Option<&'static str>>,
 }
 
 impl Bucket for MemBucket {
@@ -666,6 +907,9 @@ impl Bucket for MemBucket {
     }
 
     async fn put(&self, key: &str, value: &[u8]) -> Result<(), String> {
+        if self.fail_put_key.borrow().is_some_and(|k| key.ends_with(k)) {
+            return Err("injected R2 write failure".into());
+        }
         self.objects.borrow_mut().insert(key.into(), value.to_vec());
         Ok(())
     }
@@ -679,6 +923,26 @@ impl MemBucket {
     fn text(&self, cfg: &Config, name: &str) -> Option<String> {
         self.get_now(cfg, name)
             .map(|b| String::from_utf8(b).unwrap())
+    }
+
+    /// The authenticated payload of `name`.
+    fn payload(&self, cfg: &Config, name: &str) -> Option<Vec<u8>> {
+        let key = cfg.state_key(name);
+        self.get_now(cfg, name)
+            .map(|b| open_object(&state_key(), &key, &b).unwrap().to_vec())
+    }
+
+    /// Writes `payload` at `name` with a valid tag (what the Worker, or the operator's
+    /// bootstrap, writes).
+    fn put_auth(&self, cfg: &Config, name: &str, payload: &[u8]) {
+        let key = cfg.state_key(name);
+        self.objects
+            .borrow_mut()
+            .insert(key.clone(), seal_object(&state_key(), &key, payload));
+    }
+
+    fn remove(&self, cfg: &Config, name: &str) {
+        self.objects.borrow_mut().remove(&cfg.state_key(name));
     }
 }
 
@@ -732,7 +996,7 @@ fn worker_config() -> Config {
     serde_json::from_str(include_str!("../config.dev.json")).unwrap()
 }
 
-const HOUR: u64 = 3_600_000;
+const MIN: u64 = 60_000;
 
 struct Rig<'w> {
     world: &'w World,
@@ -741,33 +1005,41 @@ struct Rig<'w> {
     bucket: MemBucket,
     http: Flaky<'w>,
     lines: Lines,
+    /// Triggers so far (each is scheduled 10 minutes after the last).
+    triggers: Cell<u64>,
 }
 
 impl<'w> Rig<'w> {
     async fn new(world: &'w World) -> Self {
+        Self::with_config(world, worker_config()).await
+    }
+
+    async fn with_config(world: &'w World, cfg: Config) -> Self {
         Self {
             world,
             fake: fake().await,
-            cfg: worker_config(),
+            cfg,
             bucket: MemBucket::default(),
             http: Flaky {
                 inner: MockHttp(world),
                 down: Cell::new(false),
             },
             lines: Lines::default(),
+            triggers: Cell::new(0),
         }
     }
 
-    fn setup(&self) -> (PublisherConfig, GitHubMirror<Native>) {
-        (common::config(self.world), mirror(&self.fake, None))
+    fn setup(&self) -> Setup<Native> {
+        Setup {
+            publisher: common::config(self.world),
+            mirror: mirror(&self.fake),
+            state_key: state_key(),
+        }
     }
 
-    /// One trigger scheduled at `at` (ms since the start of the world's day).
-    async fn trigger_with(
-        &self,
-        at: u64,
-        setup: Result<(PublisherConfig, GitHubMirror<Native>), String>,
-    ) -> Verdict {
+    async fn trigger_with(&self, setup: Result<Setup<Native>, String>) -> Verdict {
+        let n = self.triggers.get() + 1;
+        self.triggers.set(n);
         let trigger = Trigger {
             config: &self.cfg,
             bucket: &self.bucket,
@@ -775,13 +1047,13 @@ impl<'w> Rig<'w> {
             clock: &MockClock(self.world),
             entropy: &CountingEntropy(self.world),
             log: &self.lines,
-            scheduled_ms: START_MS + at,
+            scheduled_ms: START_MS + n * 10 * MIN,
         };
         trigger.run(setup).await
     }
 
-    async fn trigger(&self, at: u64) -> Verdict {
-        self.trigger_with(at, Ok(self.setup())).await
+    async fn trigger(&self) -> Verdict {
+        self.trigger_with(Ok(self.setup())).await
     }
 
     fn requests(&self) -> usize {
@@ -797,41 +1069,41 @@ fn has(lines: &[(Level, String)], level: Level, part: &str) -> bool {
 async fn a_trigger_seals_and_the_next_resumes_from_the_bucket_without_listing() {
     let world = World::new();
     let rig = Rig::new(&world).await;
+    let initial = rig.fake.lock().tip(BRANCH);
     world.add_entries(5);
-    // 12:00: the day's first trigger after 03:00, so the forced rescan (nothing saved anyway).
-    assert_eq!(rig.trigger(12 * HOUR).await, Verdict::Done { forced: true });
+    assert_eq!(rig.trigger().await, Verdict::Done);
     let lines = rig.lines.take();
     assert!(has(&lines, Level::Info, "sealed: "), "{lines:?}");
-    assert!(has(&lines, Level::Info, "passed its audit"), "{lines:?}");
+    // The audit's first cycle completes at once on a small log.
+    assert!(
+        has(&lines, Level::Info, "audit: cycle complete"),
+        "{lines:?}"
+    );
     assert!(lines.iter().all(|(l, _)| *l == Level::Info), "{lines:?}");
     let first_tip = rig.fake.lock().tip(BRANCH);
-    assert_eq!(
-        rig.bucket.text(&rig.cfg, MIRROR_TIP),
-        Some(first_tip.clone())
-    );
-    assert!(rig.bucket.get_now(&rig.cfg, SCAN_STATE).is_some());
-    assert_eq!(
-        rig.bucket.text(&rig.cfg, LAST_FULL_SCAN),
-        Some((START_MS / 86_400_000).to_string())
-    );
+    assert_ne!(first_tip, initial);
+    let tip = MirrorTip::from_bytes(&rig.bucket.payload(&rig.cfg, MIRROR_TIP).unwrap()).unwrap();
+    assert_eq!(tip.commit, first_tip);
+    assert!(rig.bucket.payload(&rig.cfg, SCAN_STATE).is_some());
+    assert!(rig.bucket.payload(&rig.cfg, AUDIT_STATE).is_some());
 
-    // 12:10, after new entries: resumed from the bucket's state, at the trusted tip.
+    // After new entries: resumed from the bucket's state, from the verified commit.
     world.add_entries(7);
-    let listings = rig.fake.lock().count("GET", "/git/trees/");
-    assert_eq!(
-        rig.trigger(12 * HOUR + 600_000).await,
-        Verdict::Done { forced: false }
-    );
+    let before = rig.requests();
+    assert_eq!(rig.trigger().await, Verdict::Done);
     let lines = rig.lines.take();
     assert!(
         has(&lines, Level::Info, "scan state: resumed at size"),
         "{lines:?}"
     );
     assert!(has(&lines, Level::Info, "sealed: "), "{lines:?}");
-    assert_eq!(
-        rig.fake.lock().count("GET", "/git/trees/"),
-        listings,
-        "no listing"
+    assert!(
+        rig.fake.lock().seen[before..]
+            .iter()
+            .filter(|s| s.path.contains("/git/trees/"))
+            .count()
+            == 1,
+        "only the root tree"
     );
     {
         let r = rig.fake.lock();
@@ -839,12 +1111,9 @@ async fn a_trigger_seals_and_the_next_resumes_from_the_bucket_without_listing() 
         assert_eq!(r.commits[&r.tip(BRANCH)].1, [first_tip]);
     }
 
-    // 12:20, nothing new: idle, nothing written.
+    // Nothing new: idle, nothing written.
     let commits = rig.fake.lock().commits.len();
-    assert_eq!(
-        rig.trigger(12 * HOUR + 1_200_000).await,
-        Verdict::Done { forced: false }
-    );
+    assert_eq!(rig.trigger().await, Verdict::Done);
     let lines = rig.lines.take();
     assert!(has(&lines, Level::Info, "idle: "), "{lines:?}");
     assert_eq!(rig.fake.lock().commits.len(), commits);
@@ -855,12 +1124,13 @@ async fn a_safety_stop_sets_the_latch_and_the_latch_blocks_every_later_run() {
     let world = World::new();
     let rig = Rig::new(&world).await;
     world.add_entries(5);
-    assert_eq!(rig.trigger(12 * HOUR).await, Verdict::Done { forced: true });
+    assert_eq!(rig.trigger().await, Verdict::Done);
     rig.lines.take();
 
     // The mirror's head copy is tampered with.
     let tip = rig.fake.lock().tip(BRANCH);
-    let mut forged = rig.fake.lock().file_at(&tip, HEAD_FILE).unwrap();
+    let good = rig.fake.lock().file_at(&tip, HEAD_FILE).unwrap();
+    let mut forged = good.clone();
     let n = forged.len();
     forged[n - 10] ^= 1;
     let tampered = rig
@@ -869,24 +1139,21 @@ async fn a_safety_stop_sets_the_latch_and_the_latch_blocks_every_later_run() {
         .foreign_commit(BRANCH, &[(HEAD_FILE, Some(&forged))]);
     world.add_entries(3);
     let tsa = world.tsa_posts.get();
-    assert_eq!(
-        rig.trigger(12 * HOUR + 600_000).await,
-        Verdict::Latched { written: true }
-    );
+    assert_eq!(rig.trigger().await, Verdict::Latched { written: true });
     let lines = rig.lines.take();
     assert!(has(&lines, Level::Error, "SAFETY STOP"), "{lines:?}");
     let latch = rig.bucket.text(&rig.cfg, STOPPED).unwrap();
     assert!(
-        latch.contains("Safety") && latch.contains("published head"),
+        latch.contains("Safety") && latch.contains("readers' copy"),
         "{latch}"
     );
     assert_eq!(rig.fake.lock().tip(BRANCH), tampered, "never overwritten");
     assert_eq!(world.tsa_posts.get(), tsa, "no authority asked");
 
     // Every later trigger does nothing but log.
-    for i in 2..5 {
+    for _ in 0..3 {
         let requests = rig.requests();
-        assert_eq!(rig.trigger(12 * HOUR + i * 600_000).await, Verdict::Stopped);
+        assert_eq!(rig.trigger().await, Verdict::Stopped);
         let lines = rig.lines.take();
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(
@@ -897,21 +1164,157 @@ async fn a_safety_stop_sets_the_latch_and_the_latch_blocks_every_later_run() {
     }
     assert_eq!(world.tsa_posts.get(), tsa);
 
-    // An operator resolves it (puts the copy back) and deletes the latch: runs resume.
-    let good = rig.fake.lock().file_at(&tip, HEAD_FILE).unwrap();
+    // The operator puts the copy back (the copy may be rewritten; only entries are immutable)
+    // and deletes the latch: runs resume.
     rig.fake
         .lock()
         .foreign_commit(BRANCH, &[(HEAD_FILE, Some(&good))]);
-    rig.bucket
-        .objects
-        .borrow_mut()
-        .remove(&rig.cfg.state_key(STOPPED));
-    assert_eq!(
-        rig.trigger(13 * HOUR).await,
-        Verdict::Done { forced: false }
-    );
+    rig.bucket.remove(&rig.cfg, STOPPED);
+    assert_eq!(rig.trigger().await, Verdict::Done);
     let lines = rig.lines.take();
     assert!(has(&lines, Level::Info, "sealed: "), "{lines:?}");
+}
+
+#[tokio::test]
+async fn a_deleted_entry_latches_and_clearing_it_takes_a_bootstrap() {
+    let world = World::new();
+    let rig = Rig::new(&world).await;
+    world.add_entries(5);
+    assert_eq!(rig.trigger().await, Verdict::Done);
+    world.add_entries(5);
+    assert_eq!(rig.trigger().await, Verdict::Done);
+    rig.lines.take();
+    // A GitHub-only writer deletes the first entry.
+    let tip = rig.fake.lock().tip(BRANCH);
+    let first = rig
+        .fake
+        .lock()
+        .paths(&tip)
+        .into_iter()
+        .find(|p| p.starts_with("checkpoints/"))
+        .unwrap();
+    let note = rig.fake.lock().file_at(&tip, &first).unwrap();
+    rig.fake.lock().foreign_commit(BRANCH, &[(&first, None)]);
+    assert_eq!(rig.trigger().await, Verdict::Latched { written: true });
+    let latch = rig.bucket.text(&rig.cfg, STOPPED).unwrap();
+    assert!(latch.contains("is removed"), "{latch}");
+
+    // The runbook: the deletion reverted and the latch deleted, the forbidden commit is still
+    // in the history since the verified commit, so the next run latches again.
+    let reverted = rig
+        .fake
+        .lock()
+        .foreign_commit(BRANCH, &[(&first, Some(&note))]);
+    rig.bucket.remove(&rig.cfg, STOPPED);
+    assert_eq!(rig.trigger().await, Verdict::Latched { written: true });
+    // After checking the mirror on a clone, the operator's bootstrap moves the verified commit
+    // past it (written here as `bootstrap-worker-state` writes it): runs resume.
+    let head = rig.fake.lock().file_at(&reverted, HEAD_FILE).unwrap();
+    rig.bucket.put_auth(
+        &rig.cfg,
+        MIRROR_TIP,
+        &MirrorTip {
+            commit: reverted,
+            head_size: Some(note_checkpoint(&head).unwrap().size),
+        }
+        .to_bytes(),
+    );
+    rig.bucket.remove(&rig.cfg, STOPPED);
+    world.add_entries(2);
+    rig.lines.take();
+    assert_eq!(rig.trigger().await, Verdict::Done);
+    assert!(has(&rig.lines.take(), Level::Info, "sealed: "));
+
+    // No verified commit and a mirror that isn't empty: never trusted, a bootstrap.
+    let world = World::new();
+    let rig = Rig::new(&world).await;
+    world.add_entries(5);
+    assert_eq!(rig.trigger().await, Verdict::Done);
+    rig.bucket.remove(&rig.cfg, MIRROR_TIP);
+    assert_eq!(rig.trigger().await, Verdict::Latched { written: true });
+    let latch = rig.bucket.text(&rig.cfg, STOPPED).unwrap();
+    assert!(latch.contains("bootstrap-worker-state"), "{latch}");
+
+    // m4 (6): a foreign copy on an empty mirror, through a whole trigger.
+    let world = World::new();
+    let rig = Rig::new(&world).await;
+    world.add_entries(5);
+    rig.fake
+        .lock()
+        .foreign_commit(BRANCH, &[(HEAD_FILE, Some(b"junk"))]);
+    assert_eq!(rig.trigger().await, Verdict::Latched { written: true });
+}
+
+/// Decision 4: every state object the Worker trusts is authenticated; a bad tag is evidence.
+#[tokio::test]
+async fn a_tampered_state_object_latches_and_an_unreadable_one_is_retried() {
+    for name in [SCAN_STATE, MIRROR_TIP, AUDIT_STATE] {
+        let world = World::new();
+        let rig = Rig::new(&world).await;
+        world.add_entries(5);
+        assert_eq!(rig.trigger().await, Verdict::Done);
+        world.add_entries(3);
+        rig.lines.take();
+        // Rewritten by someone without the key (the payload kept, the tag wrong), or written
+        // unauthenticated.
+        let key = rig.cfg.state_key(name);
+        let payload = rig.bucket.payload(&rig.cfg, name).unwrap();
+        let other = StateKey::new(b"TEST-ONLY-another-key-0123456789abcdef").unwrap();
+        for bytes in [seal_object(&other, &key, &payload), payload.clone()] {
+            rig.bucket.objects.borrow_mut().insert(key.clone(), bytes);
+            rig.bucket.remove(&rig.cfg, STOPPED);
+            let requests = rig.requests();
+            assert_eq!(
+                rig.trigger().await,
+                Verdict::Latched { written: true },
+                "{name}"
+            );
+            let latch = rig.bucket.text(&rig.cfg, STOPPED).unwrap();
+            assert!(
+                latch.contains("fails its authentication") && latch.contains(name),
+                "{name}: {latch}"
+            );
+            if name != AUDIT_STATE {
+                // Checked before anything is written to GitHub.
+                assert!(
+                    rig.fake.lock().seen[requests..]
+                        .iter()
+                        .all(|s| s.method == "GET"),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    // An R2 read error on the scan state: a failure, retried; never a scan from leaf 0.
+    let world = World::new();
+    let rig = Rig::new(&world).await;
+    world.add_entries(5);
+    assert_eq!(rig.trigger().await, Verdict::Done);
+    world.add_entries(3);
+    rig.lines.take();
+    let state = rig.bucket.get_now(&rig.cfg, SCAN_STATE);
+    *rig.bucket.fail_key.borrow_mut() = Some(SCAN_STATE);
+    let tsa = world.tsa_posts.get();
+    assert_eq!(rig.trigger().await, Verdict::Failed { consecutive: 1 });
+    let lines = rig.lines.take();
+    assert!(
+        has(&lines, Level::Warn, "the state bucket can't be read"),
+        "{lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|(_, m)| m.contains("full scan")),
+        "{lines:?}"
+    );
+    assert_eq!(rig.bucket.get_now(&rig.cfg, SCAN_STATE), state, "untouched");
+    assert_eq!(world.tsa_posts.get(), tsa, "nothing sent");
+    *rig.bucket.fail_key.borrow_mut() = None;
+    assert_eq!(rig.trigger().await, Verdict::Done);
+    let lines = rig.lines.take();
+    assert!(
+        has(&lines, Level::Info, "scan state: resumed at size"),
+        "{lines:?}"
+    );
 }
 
 #[tokio::test]
@@ -921,10 +1324,7 @@ async fn transient_failures_are_counted_and_alert_at_the_threshold() {
     world.add_entries(5);
     rig.http.down.set(true);
     for n in 1..=4u32 {
-        assert_eq!(
-            rig.trigger(12 * HOUR + u64::from(n) * 600_000).await,
-            Verdict::Failed { consecutive: n }
-        );
+        assert_eq!(rig.trigger().await, Verdict::Failed { consecutive: n });
         let lines = rig.lines.take();
         let level = if n >= rig.cfg.alert_after_failures {
             Level::Error
@@ -941,29 +1341,24 @@ async fn transient_failures_are_counted_and_alert_at_the_threshold() {
     }
     assert_eq!(rig.bucket.text(&rig.cfg, FAILURES).as_deref(), Some("4"));
     assert_eq!(rig.bucket.get_now(&rig.cfg, STOPPED), None, "never latched");
-    // The day's rescan didn't complete, so it is still due.
-    assert_eq!(rig.bucket.get_now(&rig.cfg, LAST_FULL_SCAN), None);
 
     rig.http.down.set(false);
-    assert_eq!(rig.trigger(13 * HOUR).await, Verdict::Done { forced: true });
+    assert_eq!(rig.trigger().await, Verdict::Done);
     assert_eq!(rig.bucket.text(&rig.cfg, FAILURES).as_deref(), Some("0"));
 
     // A missing secret is a failure too, counted, never a latch.
     assert_eq!(
-        rig.trigger_with(
-            13 * HOUR + 600_000,
-            Err("the secret GITHUB_TOKEN is not set".into())
-        )
-        .await,
+        rig.trigger_with(Err("the secret STATE_HMAC_KEY is not set".into()))
+            .await,
         Verdict::Failed { consecutive: 1 }
     );
     let lines = rig.lines.take();
-    assert!(has(&lines, Level::Warn, "GITHUB_TOKEN"), "{lines:?}");
+    assert!(has(&lines, Level::Warn, "STATE_HMAC_KEY"), "{lines:?}");
 
     // An unreadable bucket: nothing runs (the latch can't be checked), and it pages.
     rig.bucket.fail_get.set(true);
     let requests = rig.requests();
-    assert_eq!(rig.trigger(13 * HOUR + 1_200_000).await, Verdict::NoState);
+    assert_eq!(rig.trigger().await, Verdict::NoState);
     let lines = rig.lines.take();
     assert!(
         has(&lines, Level::Error, "ALERT: the state bucket"),
@@ -972,170 +1367,189 @@ async fn transient_failures_are_counted_and_alert_at_the_threshold() {
     assert_eq!(rig.requests(), requests);
 }
 
-/// The scan state's text with its first counted seal dropped (and the count fixed).
-fn drop_first_counted(state: &[u8]) -> Vec<u8> {
-    let text = String::from_utf8(state.to_vec()).unwrap();
-    let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
-    // magic, verifier, policy, ctx, key id domain, origin, pin, size, root, floor, count, ...
-    let count_at = 10;
-    let count: usize = lines[count_at].trim().parse().unwrap();
-    assert!(count >= 2, "{text}");
-    let new_count = format!("{}\n", count - 1);
-    lines[count_at] = &new_count;
-    lines.remove(count_at + 1);
-    lines.concat().into_bytes()
-}
-
+/// m4 (5): a mirror write failure is counted, never latched, and the verified commit stays.
 #[tokio::test]
-async fn the_daily_forced_rescan_audits_the_saved_state() {
+async fn mirror_write_failures_are_counted_and_leave_the_verified_commit() {
     let world = World::new();
     let rig = Rig::new(&world).await;
-    for (i, at) in [12 * HOUR, 12 * HOUR + 600_000, 12 * HOUR + 1_200_000]
-        .into_iter()
-        .enumerate()
-    {
-        world.add_entries(4);
-        assert_eq!(rig.trigger(at).await, Verdict::Done { forced: i == 0 });
+    world.add_entries(5);
+    assert_eq!(rig.trigger().await, Verdict::Done);
+    let tip = rig.bucket.get_now(&rig.cfg, MIRROR_TIP);
+    for (i, fault) in ["protection", "dropped", "raced"].into_iter().enumerate() {
+        world.add_entries(2);
+        {
+            let mut r = rig.fake.lock();
+            match fault {
+                "protection" => {
+                    r.fail_next_patch = Some((422, "Protected branch update failed".into()));
+                }
+                "dropped" => r.fail_next_patch = Some((502, "Bad gateway".into())),
+                _ => {
+                    let t = r.tip(BRANCH);
+                    let copy = r.file_at(&t, HEAD_FILE).unwrap();
+                    r.race_next_patch = Some((HEAD_FILE.into(), copy));
+                }
+            }
+        }
+        let n = u32::try_from(i).unwrap() + 1;
+        assert_eq!(
+            rig.trigger().await,
+            Verdict::Failed { consecutive: n },
+            "{fault}"
+        );
+        assert_eq!(rig.bucket.get_now(&rig.cfg, STOPPED), None, "{fault}");
+        if fault != "raced" {
+            assert_eq!(rig.bucket.get_now(&rig.cfg, MIRROR_TIP), tip, "{fault}");
+        }
     }
-    rig.lines.take();
+    // The next run walks whatever landed and seals.
+    assert_eq!(rig.trigger().await, Verdict::Done);
+}
 
-    // The next day at 03:00: the forced rescan, whose audit passes.
-    let tomorrow = 24 * HOUR;
-    let tip = rig.bucket.text(&rig.cfg, MIRROR_TIP);
-    let listings = rig.fake.lock().count("GET", "/git/trees/");
-    assert_eq!(
-        rig.trigger(tomorrow + 3 * HOUR).await,
-        Verdict::Done { forced: true }
-    );
+/// The rolling audit: a cycle over a multi-bundle log in bounded steps, its progress apart from
+/// the scan state; a rewritten state is caught at the end of a cycle, and the latch keeps the
+/// evidence even when it can't be written.
+#[tokio::test]
+async fn the_rolling_audit_completes_cycles_and_catches_a_rewritten_state() {
+    let world = World::new();
+    let mut cfg = worker_config();
+    cfg.audit.max_entries = 256;
+    let rig = Rig::with_config(&world, cfg).await;
+    world.add_entries(600);
+    assert_eq!(rig.trigger().await, Verdict::Done);
     let lines = rig.lines.take();
     assert!(
         has(
             &lines,
             Level::Info,
-            "scan state: not used (the daily forced full rescan)"
+            "audit: read entries 0..256 of the cycle"
         ),
         "{lines:?}"
     );
-    assert!(has(&lines, Level::Info, "passed its audit"), "{lines:?}");
-    assert!(
-        rig.fake.lock().count("GET", "/git/trees/") > listings,
-        "the forced rescan lists the mirror"
-    );
-    assert_eq!(
-        rig.bucket.text(&rig.cfg, MIRROR_TIP),
-        tip,
-        "the same tip, re-verified"
-    );
-    // 03:10: done for the day.
-    world.add_entries(2);
-    assert_eq!(
-        rig.trigger(tomorrow + 3 * HOUR + 600_000).await,
-        Verdict::Done { forced: false }
-    );
-
-    // A rewritten state (a counted seal dropped) is caught by the next day's rescan.
-    let state = rig.bucket.get_now(&rig.cfg, SCAN_STATE).unwrap();
-    let rewritten = drop_first_counted(&state);
-    assert!(rpl_tlog::SealScanState::from_bytes(&rewritten).is_ok());
-    rig.bucket
-        .objects
-        .borrow_mut()
-        .insert(rig.cfg.state_key(SCAN_STATE), rewritten);
-    rig.lines.take();
-    assert_eq!(
-        rig.trigger(2 * tomorrow + 3 * HOUR).await,
-        Verdict::Latched { written: true }
-    );
+    let state = rig.bucket.get_now(&rig.cfg, SCAN_STATE);
+    assert_eq!(rig.trigger().await, Verdict::Done);
+    assert!(has(
+        &rig.lines.take(),
+        Level::Info,
+        "audit: read entries 256..512"
+    ));
+    assert_eq!(rig.trigger().await, Verdict::Done);
     let lines = rig.lines.take();
     assert!(
-        has(&lines, Level::Error, "the forced rescan's audit"),
+        has(&lines, Level::Info, "audit: cycle complete"),
         "{lines:?}"
     );
+    assert_eq!(
+        rig.bucket.get_now(&rig.cfg, SCAN_STATE),
+        state,
+        "the audit never writes the scan state"
+    );
+
+    // A state rewritten with the key (a bug, or a key holder): a counted seal dropped. The next
+    // cycle catches it; the latch can't be written, yet the evidence is left as it was.
+    world.add_entries(3);
+    assert_eq!(rig.trigger().await, Verdict::Done);
+    let main =
+        SealScanState::from_bytes(&rig.bucket.payload(&rig.cfg, SCAN_STATE).unwrap()).unwrap();
+    assert!(main.counted_at().len() >= 2);
+    let text = String::from_utf8(main.to_bytes()).unwrap();
+    let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let count = format!("{}\n", main.counted_at().len() - 1);
+    lines[10] = &count;
+    lines.remove(11);
+    let forged = lines.concat().into_bytes();
+    SealScanState::from_bytes(&forged).unwrap();
+    rig.bucket.put_auth(&rig.cfg, SCAN_STATE, &forged);
+    let evidence = rig.bucket.get_now(&rig.cfg, SCAN_STATE);
+    *rig.bucket.fail_put_key.borrow_mut() = Some(STOPPED);
+    let verdict = loop {
+        match rig.trigger().await {
+            Verdict::Done => {}
+            v => break v,
+        }
+        assert!(rig.triggers.get() < 20, "the audit never caught it");
+    };
+    assert_eq!(verdict, Verdict::Latched { written: false });
+    let lines = rig.lines.take();
     assert!(
-        rig.bucket
-            .text(&rig.cfg, STOPPED)
-            .unwrap()
-            .contains("counts")
+        has(&lines, Level::Error, "the rolling audit disagrees"),
+        "{lines:?}"
+    );
+    assert_eq!(rig.bucket.get_now(&rig.cfg, SCAN_STATE), evidence);
+}
+
+#[tokio::test]
+async fn an_unreadable_or_stale_audit_alerts() {
+    let world = World::new();
+    let mut cfg = worker_config();
+    cfg.audit.max_entries = 256;
+    cfg.audit.alert_after_hours = 1;
+    let rig = Rig::with_config(&world, cfg).await;
+    world.add_entries(2000);
+    assert_eq!(rig.trigger().await, Verdict::Done);
+    rig.lines.take();
+    // The audit state can't be read: the run still succeeds, and it pages.
+    *rig.bucket.fail_key.borrow_mut() = Some(AUDIT_STATE);
+    assert_eq!(rig.trigger().await, Verdict::Done);
+    let lines = rig.lines.take();
+    assert!(
+        has(
+            &lines,
+            Level::Error,
+            "ALERT: the rolling audit's state can't be read"
+        ),
+        "{lines:?}"
+    );
+    *rig.bucket.fail_key.borrow_mut() = None;
+    // Six more triggers (an hour): the cycle (2000 entries, 256 a step) isn't done: it pages.
+    let mut paged = false;
+    for _ in 0..6 {
+        assert_eq!(rig.trigger().await, Verdict::Done);
+        paged |= has(&rig.lines.take(), Level::Error, "hasn't completed");
+    }
+    assert!(paged);
+    // An authenticated audit state that doesn't decode: a page, and a new cycle.
+    rig.bucket.put_auth(&rig.cfg, AUDIT_STATE, b"garbage");
+    assert_eq!(rig.trigger().await, Verdict::Done);
+    let lines = rig.lines.take();
+    assert!(has(&lines, Level::Error, "doesn't decode"), "{lines:?}");
+    assert!(
+        has(&lines, Level::Info, "audit: read entries 0..256"),
+        "{lines:?}"
     );
 }
 
 #[tokio::test]
-async fn the_core_sees_a_foreign_head_copy_as_a_safety_error() {
+async fn the_core_and_check_mirror_over_the_github_mirror() {
     let world = World::new();
     let fake = fake().await;
     world.add_entries(3);
-    let m = mirror(&fake, None);
+    let m = verified(&fake, None).await;
     let config = common::config(&world);
     common::run(&world, &config, &m).await.unwrap();
-    let tip = fake.lock().tip(BRANCH);
-    let mut forged = fake.lock().file_at(&tip, HEAD_FILE).unwrap();
-    forged[0] ^= 1;
-    fake.lock()
-        .foreign_commit(BRANCH, &[(HEAD_FILE, Some(&forged))]);
-    let err = common::run(&world, &config, &mirror(&fake, None))
-        .await
-        .unwrap_err();
-    assert!(matches!(err, PublishError::BadHeadCopy(_)), "{err}");
-    assert_eq!(err.class(), ErrorClass::Safety);
-    // `check_mirror` reports it too, and otherwise verifies the GitHub mirror end to end.
+    let tip = m.verified_tip().unwrap();
+    // `check_mirror` verifies the GitHub mirror end to end.
     let log = common::log_config(&world);
-    let err = rpl_publisher::check_mirror(
-        &log,
-        &common::options(),
-        &MockHttp(&world),
-        &mirror(&fake, None),
-        &MockClock(&world),
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(err, PublishError::BadHeadCopy(_)), "{err}");
-    let good = fake.lock().file_at(&tip, HEAD_FILE).unwrap();
-    fake.lock()
-        .foreign_commit(BRANCH, &[(HEAD_FILE, Some(&good))]);
     let report = rpl_publisher::check_mirror(
         &log,
         &common::options(),
         &MockHttp(&world),
-        &mirror(&fake, None),
+        &verified(&fake, Some(&tip)).await,
         &MockClock(&world),
     )
     .await
     .unwrap();
     assert_eq!(report.mirrored.len(), 1);
-}
-
-#[tokio::test]
-async fn a_forced_rescan_that_cannot_read_the_saved_state_is_retried() {
-    let world = World::new();
-    let rig = Rig::new(&world).await;
-    world.add_entries(4);
-    assert_eq!(rig.trigger(2 * HOUR).await, Verdict::Done { forced: false });
-    *rig.bucket.fail_key.borrow_mut() = Some(SCAN_STATE);
-    world.add_entries(2);
-    assert_eq!(rig.trigger(3 * HOUR).await, Verdict::Done { forced: true });
-    let lines = rig.lines.take();
-    assert!(
-        has(
-            &lines,
-            Level::Warn,
-            "couldn't read the saved state to audit"
-        ),
-        "{lines:?}"
-    );
-    assert_eq!(
-        rig.bucket.get_now(&rig.cfg, LAST_FULL_SCAN),
-        None,
-        "not done today"
-    );
-    *rig.bucket.fail_key.borrow_mut() = None;
-    assert_eq!(
-        rig.trigger(3 * HOUR + 600_000).await,
-        Verdict::Done { forced: true }
-    );
-    let lines = rig.lines.take();
-    assert!(has(&lines, Level::Info, "passed its audit"), "{lines:?}");
-    assert_eq!(
-        rig.bucket.text(&rig.cfg, LAST_FULL_SCAN),
-        Some((START_MS / 86_400_000).to_string())
-    );
+    // A foreign copy: the core never runs past `verify_tip`, which refuses it.
+    let mut forged = fake.lock().file_at(&tip.commit, HEAD_FILE).unwrap();
+    forged[0] ^= 1;
+    fake.lock()
+        .foreign_commit(BRANCH, &[(HEAD_FILE, Some(&forged))]);
+    let m = mirror(&fake);
+    let err = m.verify_tip(Some(&tip)).await.unwrap_err();
+    assert!(err.is_safety(), "{err}");
+    // And the core, if it ran on an unverified mirror anyway, stops on a mirror fault.
+    let err = common::run(&world, &config, &m).await.unwrap_err();
+    assert_eq!(err.class(), ErrorClass::Mirror, "{err}");
+    assert!(matches!(err, PublishError::Mirror(_)), "{err}");
 }

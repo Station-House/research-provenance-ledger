@@ -23,7 +23,12 @@
     ],
     "options": {},
     "state_prefix": "rpl-publisher/",
-    "full_rescan_hour_utc": 3,
+    "audit": {
+        "max_entries": 4096,
+        "max_seal_records": 16,
+        "max_tile_fetches": 64,
+        "alert_after_hours": 168
+    },
     "alert_after_failures": 3,
     "test_only_fake_github": false
 }

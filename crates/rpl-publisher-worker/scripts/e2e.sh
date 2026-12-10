@@ -9,8 +9,8 @@
 #    log ($BASE_URL), at a fake GitHub and at the TEST-ONLY authorities, both served on
 #    127.0.0.1:$FAKE_PORT by the test itself, with `test_only_fake_github` on (the dev
 #    environment's build has the TEST-ONLY `test-only-fake-github` feature; build.rs refuses that
-#    config without it), and `.dev.vars` (gitignored) with SEAL_TOKEN and a TEST-ONLY
-#    GITHUB_TOKEN;
+#    config without it), and `.dev.vars` (gitignored) with SEAL_TOKEN, a TEST-ONLY GITHUB_TOKEN
+#    and a TEST-ONLY STATE_HMAC_KEY;
 # 2. builds the test, then starts `wrangler -e dev dev --test-scheduled` for the publisher on
 #    $PUB_PORT with local state in a new temporary directory, built against the log's dev
 #    genesis ($RPL_PUBLISHER_GENESIS) and that config;
@@ -81,14 +81,21 @@ cat >.dev/config.json <<JSON
     ],
     "options": { "poll_interval_ms": 500, "poll_attempts": 120 },
     "state_prefix": "rpl-publisher/",
-    "full_rescan_hour_utc": 3,
+    "audit": {
+        "max_entries": 4096,
+        "max_seal_records": 16,
+        "max_tile_fetches": 64,
+        "alert_after_hours": 168
+    },
     "alert_after_failures": 3,
     "test_only_fake_github": true
 }
 JSON
 github_token="TEST-ONLY-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+state_key="TEST-ONLY-$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
 umask 077
-printf 'SEAL_TOKEN=%s\nGITHUB_TOKEN=%s\n' "$SEAL_TOKEN" "$github_token" >.dev.vars
+printf 'SEAL_TOKEN=%s\nGITHUB_TOKEN=%s\nSTATE_HMAC_KEY=%s\n' "$SEAL_TOKEN" "$github_token" \
+    "$state_key" >.dev.vars
 umask 022
 
 # The sequencer's script exports RPL_GENESIS_FILE relative to its own crate: the native builds
@@ -125,6 +132,7 @@ if [ "$code" = "000" ]; then
 fi
 
 BASE_URL="$BASE_URL" SUBMIT_TOKEN="$SUBMIT_TOKEN" PUB_URL="$pub_url" FAKE_PORT="$fake_port" \
-    GITHUB_TOKEN="$github_token" WRANGLER_LOG="$log" WRANGLER="$wrangler" \
+    GITHUB_TOKEN="$github_token" STATE_HMAC_KEY="$state_key" WRANGLER_LOG="$log" \
+    WRANGLER="$wrangler" \
     PERSIST="$state/state" \
     cargo test -p rpl-publisher-worker --test e2e -- --ignored --nocapture

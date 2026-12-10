@@ -5,7 +5,8 @@
 //!
 //! ```sh
 //! BASE_URL=http://localhost:8787 SUBMIT_TOKEN=... PUB_URL=http://localhost:8788 FAKE_PORT=8789 \
-//!   GITHUB_TOKEN=... RPL_PUBLISHER_GENESIS=<abs path> WRANGLER_LOG=<the Worker's log> \
+//!   GITHUB_TOKEN=... STATE_HMAC_KEY=... RPL_PUBLISHER_GENESIS=<abs path> \
+//!   WRANGLER_LOG=<the Worker's log> \
 //!   WRANGLER=<wrangler> PERSIST=<its --persist-to> \
 //!   cargo test -p rpl-publisher-worker --test e2e -- --ignored --nocapture
 //! ```
@@ -15,13 +16,21 @@
 //! keys), which the Worker's build-time config (`scripts/e2e.sh`'s `.dev/config.json`) names.
 //! Nothing here contacts a real GitHub or a real authority.
 //!
-//! It fires the cron through `/__scheduled?time=<ms>`, with scheduled times on today's UTC
-//! date after 03:00, so the first trigger is the day's forced full rescan and the later ones
-//! aren't, and checks: a seal lands in the fake mirror as one commit; the second trigger resumes
-//! from the R2 state and lists nothing; a tampered head copy is a safety stop that sets the
-//! latch; the latch blocks the next trigger entirely (no request to GitHub or an authority);
-//! and, once the copy is put back and the latch deleted (`wrangler r2 object delete --local`),
-//! runs resume.
+//! It fires the cron through `/__scheduled?time=<ms>` and checks:
+//!
+//! 1. a seal lands in the fake mirror as one commit, and the rolling audit completes a cycle;
+//! 2. the next trigger resumes from the R2 state and lists only the mirror's root tree;
+//! 3. an idle trigger writes nothing;
+//! 4. a forbidden commit (a deletion under `checkpoints/`) pushed to the fake GitHub is a safety
+//!    stop that sets the latch, and the latch blocks the next trigger entirely (no request to
+//!    GitHub or an authority);
+//! 5. the runbook: the operator reverts the deletion and deletes the latch, and the next trigger
+//!    latches again (the forbidden commit is still in the history since the verified commit);
+//!    the operator then writes the bootstrap's authenticated `mirror-tip` for the current tip
+//!    (`wrangler r2 object put --local`, as `rpl-publisher bootstrap-worker-state` prints) and
+//!    deletes the latch, and the next trigger seals;
+//! 6. a tampered R2 `scan-state` (its tag doesn't verify) is a safety stop; with the object put
+//!    back and the latch deleted, runs resume.
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -34,9 +43,13 @@ mod fake_github;
 use std::{sync::Arc, time::Duration};
 
 use fake_github::{FakeGitHub, TsaHandler};
+use rpl_publisher::worker_state::{MirrorTip, StateKey, seal_object};
 use rpl_tlog::{CosignedCheckpoint, Genesis, WitnessPolicy};
 
 const PREFIX: &str = "test-only-tsa-";
+/// The publisher's local state bucket (`wrangler.jsonc`) and the e2e config's prefix.
+const STATE_BUCKET: &str = "rpl-dev-local-publisher-state";
+const PREFIX_STATE: &str = "rpl-publisher/";
 const BRANCH: &str = "main";
 const DAY_MS: u64 = 86_400_000;
 const HOUR_MS: u64 = 3_600_000;
@@ -184,12 +197,55 @@ async fn add_entry(client: &reqwest::Client, base: &str, policy: &WitnessPolicy,
         .send()
         .await
         .unwrap();
+    assert_eq!(resp.status(), 200, "add-entry {what}");
     let index: u64 = resp.headers()["rpl-leaf-index"]
         .to_str()
         .unwrap()
         .parse()
         .unwrap();
     covering(client, base, policy, index).await;
+}
+
+/// `wrangler r2 object <args> --local` on the publisher's local state.
+async fn r2(args: &[&str]) -> Vec<u8> {
+    let out = tokio::process::Command::new(env("WRANGLER"))
+        .args(["r2", "object"])
+        .args(args)
+        .args(["--local", "--persist-to", &env("PERSIST")])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "wrangler r2 object {args:?}: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+/// The state bucket's object for `name` (under the e2e's prefix).
+fn object(name: &str) -> String {
+    format!("{STATE_BUCKET}/{PREFIX_STATE}{name}")
+}
+
+/// Writes `bytes` to the state bucket's `name`.
+async fn r2_put(dir: &std::path::Path, name: &str, bytes: &[u8]) {
+    let file = dir.join(name);
+    std::fs::write(&file, bytes).unwrap();
+    r2(&["put", &object(name), "--file", file.to_str().unwrap()]).await;
+}
+
+/// Reads the state bucket's `name`.
+async fn r2_get(dir: &std::path::Path, name: &str) -> Vec<u8> {
+    let file = dir.join(format!("{name}.got"));
+    r2(&["get", &object(name), "--file", file.to_str().unwrap()]).await;
+    std::fs::read(&file).unwrap()
+}
+
+/// Deletes the safety latch (the operator's last step).
+async fn delete_latch() {
+    r2(&["delete", &object("stopped")]).await;
 }
 
 /// The mirror's head copy at the branch's tip, opened under the genesis.
@@ -208,6 +264,7 @@ fn mirrored_head(fake: &FakeGitHub, policy: &WitnessPolicy) -> CosignedCheckpoin
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs both Workers under `wrangler dev` (scripts/e2e.sh)"]
+#[allow(clippy::too_many_lines)] // one scenario, step by step
 async fn publisher_worker_end_to_end() {
     let base = env("BASE_URL").trim_end_matches('/').to_owned();
     let genesis =
@@ -215,25 +272,29 @@ async fn publisher_worker_end_to_end() {
     let policy = WitnessPolicy::from_genesis(&genesis).unwrap();
     let port: u16 = env("FAKE_PORT").parse().unwrap();
     let fake = FakeGitHub::start(port, BRANCH, &env("GITHUB_TOKEN"), Some(tsa_handler())).await;
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let worker = Worker {
         url: env("PUB_URL").trim_end_matches('/').to_owned(),
         log: env("WRANGLER_LOG"),
         client: client.clone(),
     };
+    let key = StateKey::new(env("STATE_HMAC_KEY").as_bytes()).unwrap();
+    let scratch = std::path::PathBuf::from(env("PERSIST")).join("e2e-objects");
+    std::fs::create_dir_all(&scratch).unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap();
     let today = u64::try_from(now.as_millis()).unwrap() / DAY_MS * DAY_MS;
     let at = |minutes: u64| today + 12 * HOUR_MS + minutes * MINUTE_MS;
+    let done = "rpl-publisher-worker: audit: ";
 
-    // 1. The first trigger: the day's forced full rescan (nothing saved yet), which catches the
-    //    empty mirror up and seals the new entry: one commit, the copy byte-identical to the
-    //    new entry.
+    // 1. The first trigger: an empty mirror (its commit becomes the verified one), the new
+    //    entries sealed in one commit, the copy byte-identical to the new entry; then the
+    //    rolling audit's first cycle, which on this small log completes in one step.
     add_entry(&client, &base, &policy, "first").await;
-    let lines = worker.fire(at(0), "rpl-publisher-worker: sealed: ").await;
-    assert!(lines.contains("the daily forced full rescan"), "{lines}");
-    assert!(lines.contains("passed its audit"), "{lines}");
+    let lines = worker.fire(at(0), done).await;
+    assert!(lines.contains("rpl-publisher-worker: sealed: "), "{lines}");
+    assert!(lines.contains("audit: cycle complete at size"), "{lines}");
     let first = mirrored_head(&fake, &policy);
     let (tip1, asked) = {
         let r = fake.lock();
@@ -246,17 +307,18 @@ async fn publisher_worker_end_to_end() {
     };
     assert_eq!(asked, 4, "one request per authority");
 
-    // 2. A new entry, the next trigger: resumed from the R2 state, at the trusted commit (no
-    //    listing of checkpoints/), one more commit on top of the first.
+    // 2. A new entry, the next trigger: resumed from the R2 state, from the verified commit
+    //    (the root tree listed once, never checkpoints/), one more commit on top of the first.
     add_entry(&client, &base, &policy, "second").await;
     let listings = fake.lock().count("GET", "/git/trees/");
-    let lines = worker.fire(at(10), "rpl-publisher-worker: sealed: ").await;
+    let lines = worker.fire(at(10), done).await;
+    assert!(lines.contains("rpl-publisher-worker: sealed: "), "{lines}");
     assert!(lines.contains("scan state: resumed at size"), "{lines}");
     assert!(!lines.contains("full scan"), "{lines}");
     assert_eq!(
         fake.lock().count("GET", "/git/trees/"),
-        listings,
-        "no listing"
+        listings + 1,
+        "the root tree only"
     );
     let second = mirrored_head(&fake, &policy);
     assert!(second.checkpoint().size > first.checkpoint().size);
@@ -269,59 +331,87 @@ async fn publisher_worker_end_to_end() {
 
     // 3. Nothing new: idle, nothing written.
     let commits = fake.lock().commits.len();
-    worker.fire(at(20), "rpl-publisher-worker: idle: ").await;
+    let lines = worker.fire(at(20), done).await;
+    assert!(lines.contains("rpl-publisher-worker: idle: "), "{lines}");
     assert_eq!(fake.lock().commits.len(), commits);
 
-    // 4. The mirror's head copy is tampered with: a safety stop, the latch set, the copy left.
-    let tip = fake.lock().tip(BRANCH);
-    let good = fake.lock().file_at(&tip, "checkpoint").unwrap();
-    let mut forged = good.clone();
-    let n = forged.len();
-    forged[n - 10] ^= 1;
-    let tampered = fake
+    // 4. A forbidden commit: someone with the push token deletes the first entry. A safety
+    //    stop, the latch set, nothing written, no authority asked.
+    let first_path = format!("checkpoints/{:020}", first.checkpoint().size);
+    let first_note = fake
         .lock()
-        .foreign_commit(BRANCH, &[("checkpoint", Some(&forged))]);
+        .file_at(&fake.lock().tip(BRANCH), &first_path)
+        .unwrap();
+    let deleted = fake.lock().foreign_commit(BRANCH, &[(&first_path, None)]);
     add_entry(&client, &base, &policy, "third").await;
     let asked = fake.lock().tsa_requests;
     let lines = worker.fire(at(30), "SAFETY STOP").await;
+    assert!(lines.contains("is removed"), "{lines}");
     assert!(
         lines.contains("The safety latch rpl-publisher/stopped is set"),
         "{lines}"
     );
-    assert_eq!(fake.lock().tip(BRANCH), tampered, "never overwritten");
+    assert_eq!(fake.lock().tip(BRANCH), deleted, "nothing written");
     assert_eq!(fake.lock().tsa_requests, asked, "no authority asked");
 
-    // 5. The latch blocks the next trigger: no request to GitHub or an authority at all.
+    //    The latch blocks the next trigger: no request to GitHub or an authority at all.
     let seen = fake.lock().seen.len();
     let lines = worker.fire(at(40), "STOPPED: the safety latch").await;
-    assert!(lines.contains("published head"), "{lines}");
+    assert!(lines.contains("is removed"), "{lines}");
     assert_eq!(fake.lock().seen.len(), seen, "no request to GitHub");
     assert_eq!(fake.lock().tsa_requests, asked);
 
-    // 6. The operator puts the copy back and deletes the latch: the next trigger seals the entry
-    //    that waited.
-    fake.lock()
-        .foreign_commit(BRANCH, &[("checkpoint", Some(&good))]);
-    let out = tokio::process::Command::new(env("WRANGLER"))
-        .args([
-            "r2",
-            "object",
-            "delete",
-            "rpl-dev-local-publisher-state/rpl-publisher/stopped",
-            "--local",
-            "--persist-to",
-            &env("PERSIST"),
-        ])
-        .output()
-        .await
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "wrangler r2 object delete: {}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+    // 5. The runbook. Reverting the deletion and deleting the latch isn't enough: the forbidden
+    //    commit stays in the history since the verified commit.
+    let reverted = fake
+        .lock()
+        .foreign_commit(BRANCH, &[(&first_path, Some(&first_note))]);
+    delete_latch().await;
+    let lines = worker.fire(at(50), "SAFETY STOP").await;
+    assert!(lines.contains("is removed"), "{lines}");
+    //    After checking the mirror on a clone, the operator uploads the bootstrap's
+    //    authenticated mirror-tip for the reverted tip, then deletes the latch: runs resume.
+    let tip_object = seal_object(
+        &key,
+        &format!("{PREFIX_STATE}mirror-tip"),
+        &MirrorTip {
+            commit: reverted,
+            head_size: Some(second.checkpoint().size),
+        }
+        .to_bytes(),
     );
-    let lines = worker.fire(at(50), "rpl-publisher-worker: sealed: ").await;
+    r2_put(&scratch, "mirror-tip", &tip_object).await;
+    delete_latch().await;
+    let lines = worker.fire(at(60), done).await;
+    assert!(lines.contains("rpl-publisher-worker: sealed: "), "{lines}");
     assert!(!lines.contains("STOPPED"), "{lines}");
-    assert!(mirrored_head(&fake, &policy).checkpoint().size > second.checkpoint().size);
+    let third = mirrored_head(&fake, &policy);
+    assert!(third.checkpoint().size > second.checkpoint().size);
+
+    // 6. The R2 scan state rewritten by someone without STATE_HMAC_KEY (here: its payload
+    //    re-tagged with another key): a safety stop before anything is sent.
+    let good = r2_get(&scratch, "scan-state").await;
+    let payload =
+        rpl_publisher::worker_state::open_object(&key, &format!("{PREFIX_STATE}scan-state"), &good)
+            .unwrap()
+            .to_vec();
+    let other = StateKey::new(b"TEST-ONLY-not-the-workers-key-0123456789").unwrap();
+    r2_put(
+        &scratch,
+        "scan-state",
+        &seal_object(&other, &format!("{PREFIX_STATE}scan-state"), &payload),
+    )
+    .await;
+    add_entry(&client, &base, &policy, "fourth").await;
+    let asked = fake.lock().tsa_requests;
+    let lines = worker.fire(at(70), "SAFETY STOP").await;
+    assert!(lines.contains("fails its authentication"), "{lines}");
+    assert_eq!(fake.lock().tsa_requests, asked, "no authority asked");
+    //    The object put back, the latch deleted: the next trigger resumes and seals.
+    r2_put(&scratch, "scan-state", &good).await;
+    delete_latch().await;
+    let lines = worker.fire(at(80), done).await;
+    assert!(lines.contains("rpl-publisher-worker: sealed: "), "{lines}");
+    assert!(lines.contains("scan state: resumed at size"), "{lines}");
+    assert!(mirrored_head(&fake, &policy).checkpoint().size > third.checkpoint().size);
 }

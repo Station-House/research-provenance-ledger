@@ -21,7 +21,11 @@ use crate::github::{GitHubHttp, Method};
 /// a `3xx` comes back as is and no credential travels to another origin), refuses a body over
 /// the caller's cap as soon as its announced length or the bytes read exceed it, and aborts any
 /// request still open after the backstop timeout (the core applies its own, shorter, timeouts).
-/// Errors never carry a header.
+/// A request is also aborted, with its response stream, whenever it ends without a complete
+/// response: a body over the cap, a transport error, or the caller dropping the future (the
+/// core's own timeout), so no connection slot is left held. Errors never carry a header, and
+/// every `Authorization` value sent (the whole value, and the credential after `Bearer `) is
+/// replaced by `<redacted>` in any error text the runtime returns.
 #[derive(Clone, Copy, Debug)]
 pub struct FetchHttp {
     backstop_ms: u64,
@@ -54,10 +58,13 @@ impl FetchHttp {
         if let Some(b) = body {
             init.with_body(Some(Uint8Array::from(b).into()));
         }
+        let secrets = authorization_values(headers);
+        let redact = |e: HttpError| redact(e, &secrets);
         let request = Request::new_with_init(url, &init)
-            .map_err(|e| HttpError::Transport(format!("request: {e}")))?;
-        let controller = AbortController::default();
-        let signal = controller.signal();
+            .map_err(|e| redact(HttpError::Transport(format!("request: {e}"))))?;
+        // Aborted on every way out but a complete response (dropped with the future, too).
+        let mut guard = AbortOnDrop(Some(AbortController::default()));
+        let signal = guard.signal();
         let exchange = pin!(async {
             let mut resp = Fetch::Request(request)
                 .send_with_signal(&signal)
@@ -67,12 +74,67 @@ impl FetchHttp {
         });
         let backstop = pin!(Delay::from(Duration::from_millis(self.backstop_ms)));
         match select(exchange, backstop).await {
-            Either::Left((out, _)) => out,
-            Either::Right(((), _)) => {
-                controller.abort();
-                Err(HttpError::Timeout)
+            Either::Left((Ok(resp), _)) => {
+                guard.disarm();
+                Ok(resp)
+            }
+            Either::Left((Err(e), _)) => Err(redact(e)),
+            Either::Right(((), _)) => Err(HttpError::Timeout),
+        }
+    }
+}
+
+/// An `AbortController` that aborts its request when dropped, unless disarmed after a complete
+/// response.
+struct AbortOnDrop(Option<AbortController>);
+
+impl AbortOnDrop {
+    fn signal(&self) -> worker::AbortSignal {
+        self.0
+            .as_ref()
+            .map_or_else(worker::AbortSignal::abort, AbortController::signal)
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(c) = self.0.take() {
+            c.abort();
+        }
+    }
+}
+
+/// The `Authorization` values among `headers`: each whole value and, for `Bearer <token>`, the
+/// token alone.
+pub(crate) fn authorization_values(headers: &[(&str, &str)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("authorization") && !value.is_empty() {
+            out.push((*value).to_owned());
+            if let Some((_, token)) = value.split_once(' ')
+                && !token.trim().is_empty()
+            {
+                out.push(token.trim().to_owned());
             }
         }
+    }
+    out
+}
+
+/// `e` with every one of `secrets` replaced by `<redacted>` in its text.
+pub(crate) fn redact(e: HttpError, secrets: &[String]) -> HttpError {
+    match e {
+        HttpError::Transport(mut s) => {
+            for secret in secrets {
+                s = s.replace(secret.as_str(), "<redacted>");
+            }
+            HttpError::Transport(s)
+        }
+        other => other,
     }
 }
 

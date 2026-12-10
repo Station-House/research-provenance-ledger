@@ -11,8 +11,9 @@
 //! ```
 //!
 //! `<size>` is the tree size zero-padded to 20 decimal digits, and each file is the note exactly
-//! as the log served it. Nothing else may be in `checkpoints/`; other files at the root (a
-//! `README`) are left alone. The branch must exist before the first run.
+//! as the log served it. The branch must exist before the first run, with at least one commit
+//! (a `README`, say). From the Worker's first run on, no commit may touch anything but those
+//! paths (below).
 //!
 //! # Atomic publish, and the ref as the compare-and-swap
 //!
@@ -27,60 +28,70 @@
 //! existing entry at the new size) is made against the head as of the exact commit the new
 //! commit is built on. `force: false` accepts the update only if the branch's current commit is
 //! an ancestor of the new one, whose only ancestors are the commit read and its ancestors. So
-//! if the branch moved forward since it was read, the update fails (`422`) and the publish is
-//! refused with [`MirrorRefusal::HeadMoved`]; it never lands on a head it wasn't checked
-//! against. (The one case `force: false` can't tell apart, the branch moved **back** to an
-//! ancestor of the commit read, needs a force-push, which the branch protection forbids; and even
-//! then the update only restores the commits it was built on, never a fork.) A failed or
+//! if the branch moved forward since it was read, the update fails (`409` or `422`) and the
+//! publish is refused with [`MirrorRefusal::HeadMoved`]; it never lands on a head it wasn't
+//! checked against. (The one case `force: false` can't tell apart, the branch moved **back** to
+//! an ancestor of the commit read, needs a force-push, which the branch protection forbids; and
+//! even then the update only restores the commits it was built on, never a fork.) A failed or
 //! unanswered ref update whose outcome is unknown is a retryable [`GitHubError`]: the next run
 //! reads the branch again.
 //!
-//! # The head, and the cost per run
+//! # The head: a verified commit, and the history proven from it
 //!
 //! The contract's head is the **largest entry**, as in `DirMirror`. Listing `checkpoints/` to
-//! find it costs one entry per mirrored checkpoint, so it isn't done on every run. Instead the
-//! mirror keeps a **trusted commit** ([`GitHubMirror::trust_tip`], persisted by the Worker in
-//! its state bucket): a commit at which the head copy is known to be byte-identical to the
-//! largest entry (or both are absent), either because this mirror listed `checkpoints/` at it,
-//! or because this mirror made it from a trusted commit (it adds one entry larger than every
-//! existing one and points the copy at it, or only rewrites the copy to the largest entry).
-//! Commits are content-addressed, so a trusted commit's tree can't change.
+//! find it costs one entry per mirrored checkpoint (and GitHub truncates a large listing), so a
+//! run never lists. Instead the Worker keeps the mirror's **verified commit**
+//! (`rpl_publisher::worker_state::MirrorTip`, authenticated in its state bucket): a commit at
+//! which the head copy is known to be the largest entry, and that entry's size. Each run starts
+//! with [`GitHubMirror::verify_tip`], which proves the branch's history from that commit to the
+//! tip, at a cost bounded by the number of new commits, not by the mirror's size:
 //!
-//! - **The branch's tip is the trusted commit** (the steady state: the last run's own commit):
-//!   the head is the head copy, read and cross-checked byte for byte against
-//!   `checkpoints/<its size>`. By the trust argument above, that is exactly the largest entry.
-//!   Three requests, whatever the mirror's size.
-//! - **Anything else** (the first run, a commit someone else pushed, the daily forced rescan, a
-//!   missing copy, or a copy that doesn't match its entry): `checkpoints/` is listed (failing
-//!   closed on a truncated listing) and the head is the largest entry, as in `DirMirror`. If the
-//!   copy is byte-identical to it (or both are absent), the tip becomes trusted. An empty mirror
-//!   is only ever concluded from a listing.
+//! - a **linear first-parent walk** back from the tip to the verified commit, at most
+//!   [`MAX_CATCHUP_COMMITS`] commits; a merge commit, a root reached without meeting the verified
+//!   commit, or a longer chain is a [`GitHubError::History`] (the Worker's safety latch);
+//! - each commit on the way is read with `GET /commits/{sha}` and its changed files checked
+//!   against a **strict allowlist**: at most one `checkpoints/<20-digit size>`, `added` (no
+//!   rename), of a size above every entry so far (the verified head's size, then each added
+//!   one); and `checkpoint`, `added` or `modified`. Anything else (a deletion, a modified entry, a
+//!   rename, any other path) is a `History` error, as is a file list that may be partial (a
+//!   `Link: rel="next"`, [`MAX_COMMIT_FILES`] files or more, or none) or a commit too large to
+//!   be one the publisher wrote. `/compare` is never used (it truncates its file list silently
+//!   and shows only the net diff);
+//! - at the tip, with `max` the largest entry so tracked, `checkpoint` and `checkpoints/<max>`
+//!   must both be regular files and byte-identical (with no entries, `checkpoint` must be
+//!   absent): a copy that isn't the largest entry is refused
+//!   ([`MirrorRefusal::ForeignHeadCopy`]), and a missing largest entry or copy is a `History`
+//!   error.
 //!
-//! So the contract holds literally, and only the first run after something other than this
-//! mirror wrote to the branch (and the daily forced rescan) pays for a listing. A publish at an
-//! existing size is refused ([`MirrorRefusal::SizeTaken`]) by reading that path, never assumed
-//! free.
+//! Then the tip is the verified commit: every later read in the run checks that the branch is
+//! still there ([`GitHubError::TipMoved`] otherwise: the next run verifies the new tip), and a
+//! commit this mirror makes from it is verified by construction. Because every commit since the
+//! verified one only adds entries above the largest and repoints the copy, nothing mirrored has
+//! been deleted or rewritten, no entry above the head is hidden, and the head copy is the
+//! largest entry: the contract's head, literally.
 //!
-//! **The trust boundary.** The trusted commit is kept in the Worker's state bucket, which is
-//! trusted like the configuration (as the saved scan state is). Whoever can rewrite the bucket
-//! can name any commit as trusted, but that only matters if it is the branch's tip, and a tip a
-//! listing would judge differently (a copy that is an earlier entry, or a larger entry with no
-//! copy) takes a commit on the branch: write access to GitHub as well. At such a forged trusted
-//! tip the head is still the copy checked against its own entry, so a run can at most take an
-//! earlier entry as the head, or miss the hidden one, and publishes only a checkpoint proven to
-//! extend the head it read. Mirroring a fork that way would also need the log to fork, that is
-//! the log key: an attacker with the bucket, the branch and the log key holds everything a
-//! Cloudflare account compromise gives (the push token is a Cloudflare secret), and can already
-//! push a forged fast-forward commit directly (SPEC §7.3, §21). The daily forced rescan lists
-//! again, and [`rpl_publisher::check_mirror`] (`history`) audits every entry.
+//! With **no verified commit** (the first run), the mirror must be empty: the tip's root tree
+//! (one listing of a few items, never `checkpoints/`) has neither `checkpoint` nor
+//! `checkpoints`, and that commit becomes the verified one, so commits pushed before the first
+//! seal are checked too. A mirror that isn't empty, with no verified commit, is
+//! [`GitHubError::NotBootstrapped`]: the operator runs `rpl-publisher bootstrap-worker-state` on a
+//! clone (the whole `check-mirror`) and uploads its objects.
+//!
+//! **Operator recovery.** A forbidden commit stays between the verified commit and every later
+//! tip, so reverting it doesn't clear the latch: after deleting `stopped`, the next run latches
+//! again. The operator checks the mirror on a clone (`rpl-publisher check-mirror`), then runs
+//! `bootstrap-worker-state` to move the verified commit past it.
+//!
+//! [`Mirror::history`] (audits only) lists `checkpoints/` with the trees API and fails closed on
+//! a truncated listing; audit a large mirror from a clone.
 //!
 //! # The head copy
 //!
-//! A copy that is missing, or byte-identical to an earlier entry, is what an interrupted publish
-//! leaves in `DirMirror`; atomic commits never leave one, but a commit pushed by someone else can.
-//! [`Mirror::repair_head`] rewrites it (one commit). A copy that is byte-identical to no entry,
-//! or present with no entries, is never overwritten: every write refuses it
-//! ([`MirrorRefusal::ForeignHeadCopy`], a safety alarm).
+//! After [`GitHubMirror::verify_tip`] the copy is the largest entry, and a commit of this mirror
+//! keeps it so: [`Mirror::repair_head`] has nothing to do. A copy that is byte-identical to no
+//! entry, or present with no entries, is never overwritten: every write refuses it
+//! ([`MirrorRefusal::ForeignHeadCopy`], a safety alarm). An oversize copy (above a note's length)
+//! is one too, judged from its size in the tree without reading it.
 //!
 //! # The token
 //!
@@ -95,6 +106,7 @@ use base64::{Engine as _, prelude::BASE64_STANDARD};
 use rpl_publisher::{
     HeadUpdate, HttpError, HttpResponse, MAX_CHECKPOINT_NOTE_LEN, Mirror, MirrorRefusal,
     mirror::{check_update, note_checkpoint},
+    worker_state::{MirrorTip, is_object_name},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -107,11 +119,26 @@ pub const HEAD_FILE: &str = "checkpoint";
 /// The entries' directory.
 pub const ENTRIES_DIR: &str = "checkpoints";
 
+/// The most commits [`GitHubMirror::verify_tip`] walks back from the tip to the verified commit
+/// (each costs one request). The Worker makes at most one commit per run and saves the new
+/// verified commit after it, so a healthy run walks 0 or 1; 32 covers about five hours of runs
+/// whose saves failed (each such run counts as a failure, and pages after
+/// `alert_after_failures`). A longer chain is a safety stop; bootstrap moves the verified commit.
+pub const MAX_CATCHUP_COMMITS: usize = 32;
+
+/// GitHub's page size for a commit's files: a list this long may be partial (fail closed).
+pub const MAX_COMMIT_FILES: usize = 300;
+
 /// The largest JSON answer to a request about one object (a ref, a commit, a created object).
 const MAX_SMALL_RESPONSE: usize = 64 << 10;
 
 /// The largest JSON answer carrying one note (base64, with GitHub's line breaks, and metadata).
 const MAX_NOTE_RESPONSE: usize = MAX_CHECKPOINT_NOTE_LEN / 3 * 4 + (64 << 10);
+
+/// The largest `GET /commits/{sha}` answer: a publisher's commit changes two files of at most a
+/// note each and the answer quotes their diff (the old and the new copy, the new entry), so a
+/// larger answer isn't a commit the publisher wrote.
+const MAX_COMMIT_RESPONSE: usize = 8 << 20;
 
 /// The largest tree listing read: GitHub truncates a listing at 7 MB.
 const MAX_TREE_RESPONSE: usize = 8 << 20;
@@ -120,6 +147,15 @@ const MAX_TREE_RESPONSE: usize = 8 << 20;
 #[must_use]
 pub fn entry_path(size: u64) -> String {
     format!("{ENTRIES_DIR}/{size:020}")
+}
+
+/// The size an entry's path names, if it is in `checkpoints/` and exactly 20 decimal digits.
+fn entry_size(path: &str) -> Option<u64> {
+    path.strip_prefix(ENTRIES_DIR)?
+        .strip_prefix('/')
+        .filter(|n| n.len() == 20 && n.bytes().all(|b| b.is_ascii_digit()))?
+        .parse()
+        .ok()
 }
 
 /// An HTTP method the mirror uses.
@@ -148,7 +184,7 @@ impl Method {
 /// HTTP as the mirror uses it, with the same obligations as `rpl_publisher::Http`: never read
 /// more than `max_len` body bytes, never follow a redirect (a `3xx` is returned as is, so the
 /// token never travels to another origin), send the headers verbatim and never log them, and
-/// time out (a backstop).
+/// time out (a backstop). The response's headers must be returned (the mirror reads `Link`).
 #[allow(async_fn_in_trait)]
 pub trait GitHubHttp {
     /// Sends `method url` with `headers` and, if any, `body`.
@@ -205,6 +241,7 @@ pub struct Repo {
 }
 
 /// Why a [`GitHubMirror`] operation failed. No variant carries the token or a header.
+/// [`GitHubError::is_safety`] says which are evidence (the Worker's safety latch).
 #[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum GitHubError {
@@ -241,9 +278,40 @@ pub enum GitHubError {
         /// The listing.
         what: String,
     },
-    /// The branch's tree isn't a well-formed mirror.
+    /// The branch's tree isn't a well-formed mirror (a safety stop).
     #[error("corrupt mirror: {0}")]
     Corrupt(String),
+    /// The branch's history since the verified commit isn't one the publisher could have
+    /// written: a deletion, a modified or renamed entry, an entry not above the head, another
+    /// path, a merge, a chain too long, a missing ancestor, a file list that may be partial, or
+    /// a missing entry or copy at the tip (a safety stop; see the [module
+    /// documentation](self)).
+    #[error("the mirror's history since the verified commit {verified}: {why}")]
+    History {
+        /// The verified commit.
+        verified: String,
+        /// What is wrong.
+        why: String,
+    },
+    /// No verified commit, and the mirror isn't empty: the operator bootstraps the Worker's
+    /// state (a safety stop).
+    #[error(
+        "the mirror isn't empty and no verified commit is saved: check the mirror on a clone and \
+         run `rpl-publisher bootstrap-worker-state`"
+    )]
+    NotBootstrapped,
+    /// The branch moved during the run, after [`GitHubMirror::verify_tip`]: the next run
+    /// verifies the new tip.
+    #[error("the branch moved during the run (verified {verified}, now {now})")]
+    TipMoved {
+        /// The verified tip.
+        verified: String,
+        /// The branch's commit now.
+        now: String,
+    },
+    /// The mirror was read before [`GitHubMirror::verify_tip`] (a bug in the caller).
+    #[error("the mirror's tip wasn't verified before use")]
+    NotVerified,
     /// The update was refused.
     #[error("refused: {0}")]
     Refused(#[from] MirrorRefusal),
@@ -253,14 +321,30 @@ pub enum GitHubError {
     RefUpdateUnknown(String),
 }
 
-/// The head copy, classified against the entries.
+impl GitHubError {
+    /// Whether this is evidence against the mirror, not a fault: a corrupt tree, a history the
+    /// publisher couldn't have written, a non-empty mirror with no verified commit, or a head
+    /// copy no publish wrote. The Worker latches on these.
+    #[must_use]
+    pub fn is_safety(&self) -> bool {
+        matches!(
+            self,
+            Self::Corrupt(_)
+                | Self::History { .. }
+                | Self::NotBootstrapped
+                | Self::Refused(MirrorRefusal::ForeignHeadCopy { .. })
+        )
+    }
+}
+
+/// The head copy, classified against the largest entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Copy {
     /// No `checkpoint` file.
     Missing,
     /// Byte-identical to the entry of this size.
     Entry(u64),
-    /// Byte-identical to no entry (or present with no entries): its length.
+    /// Not the largest entry (or present with no entries, or oversize): its length.
     Foreign(usize),
 }
 
@@ -273,19 +357,6 @@ struct Snapshot {
     head: Option<(u64, Vec<u8>)>,
     /// The head copy.
     copy: Copy,
-    /// The head copy's bytes, if present and at most a note's length.
-    copy_bytes: Option<Vec<u8>>,
-}
-
-impl Snapshot {
-    /// Whether the copy is the largest entry (or both are absent): the trusted-commit invariant.
-    fn consistent(&self) -> bool {
-        match (&self.head, self.copy) {
-            (None, Copy::Missing) => true,
-            (Some((size, _)), Copy::Entry(s)) => *size == s,
-            _ => false,
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -306,9 +377,12 @@ struct CommitResponse {
 #[derive(Deserialize)]
 struct TreeItem {
     path: String,
+    mode: String,
     #[serde(rename = "type")]
     kind: String,
     sha: String,
+    #[serde(default)]
+    size: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -321,6 +395,7 @@ struct TreeResponse {
 struct ContentResponse {
     #[serde(rename = "type")]
     kind: String,
+    path: String,
     size: u64,
     #[serde(default)]
     encoding: Option<String>,
@@ -346,12 +421,21 @@ struct ErrorBody {
     message: Option<String>,
 }
 
-/// Whether `s` is a Git object name as GitHub writes it: 40 (SHA-1) or 64 (SHA-256) lowercase
-/// hex digits. Every name read from a response is checked before it goes into a URL or a body.
-fn is_object_name(s: &str) -> bool {
-    matches!(s.len(), 40 | 64)
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+#[derive(Deserialize)]
+struct CommitFile {
+    filename: String,
+    status: String,
+    #[serde(default)]
+    previous_filename: Option<String>,
+}
+
+/// `GET /commits/{sha}` (the REST commits API: the parents and the changed files).
+#[derive(Deserialize)]
+struct RestCommit {
+    sha: String,
+    parents: Vec<ObjectRef>,
+    #[serde(default)]
+    files: Option<Vec<CommitFile>>,
 }
 
 /// Base64 with GitHub's line breaks.
@@ -363,6 +447,71 @@ fn decode_base64(content: &str) -> Option<Vec<u8>> {
     BASE64_STANDARD.decode(compact).ok()
 }
 
+/// A file read from the mirror.
+enum File {
+    /// Absent.
+    Missing,
+    /// Its bytes (at most a note's length).
+    Bytes(Vec<u8>),
+    /// Longer than any note (its length, or a lower bound).
+    Oversize(u64),
+}
+
+/// The length of an oversize file, as a `usize` (saturating).
+fn len_of(n: u64) -> usize {
+    usize::try_from(n).unwrap_or(usize::MAX)
+}
+
+/// One commit of the walk: its name and changed files.
+type Walked = (String, Vec<CommitFile>);
+
+/// Checks one commit's changed files against the allowlist, with `max` the largest entry
+/// before it; returns the largest entry after it.
+fn check_files(
+    commit: &str,
+    files: &[CommitFile],
+    mut max: Option<u64>,
+    verified: &str,
+) -> Result<Option<u64>, GitHubError> {
+    let history = |why: String| GitHubError::History {
+        verified: verified.to_owned(),
+        why: format!("commit {commit}: {why}"),
+    };
+    let mut added = false;
+    for f in files {
+        let name: String = f.filename.chars().take(80).collect();
+        if f.previous_filename.is_some() {
+            return Err(history(format!("{name:?} was renamed")));
+        }
+        if f.filename == HEAD_FILE {
+            if f.status != "added" && f.status != "modified" {
+                return Err(history(format!("{HEAD_FILE} is {}", f.status)));
+            }
+            continue;
+        }
+        let Some(size) = entry_size(&f.filename) else {
+            return Err(history(format!(
+                "{name:?} ({}) is not a mirror path",
+                f.status
+            )));
+        };
+        if f.status != "added" {
+            return Err(history(format!("the entry {name} is {}", f.status)));
+        }
+        if added {
+            return Err(history("more than one entry added".into()));
+        }
+        if let Some(m) = max.filter(|m| size <= *m) {
+            return Err(history(format!(
+                "the entry {name} isn't above the largest one ({m})"
+            )));
+        }
+        added = true;
+        max = Some(size);
+    }
+    Ok(max)
+}
+
 /// A checkpoint mirror on a GitHub branch. See the [module documentation](self).
 pub struct GitHubMirror<T> {
     http: T,
@@ -370,9 +519,11 @@ pub struct GitHubMirror<T> {
     token: GitHubToken,
     /// `Bearer <token>`, built once.
     authorization: Zeroizing<String>,
-    trusted: RefCell<Option<String>>,
-    /// The last snapshot read (commits are immutable, so it stays valid for its commit).
-    cache: RefCell<Option<Snapshot>>,
+    /// The verified tip ([`GitHubMirror::verify_tip`]), moved on by this mirror's own commits.
+    verified: RefCell<Option<Snapshot>>,
+    /// The first safety-class error any operation returned (the Worker latches on it, even when
+    /// the core reports it as a mirror fault).
+    safety: RefCell<Option<String>>,
 }
 
 impl<T> fmt::Debug for GitHubMirror<T> {
@@ -380,13 +531,17 @@ impl<T> fmt::Debug for GitHubMirror<T> {
         f.debug_struct("GitHubMirror")
             .field("repo", &self.repo)
             .field("token", &self.token)
-            .field("trusted", &self.trusted.borrow())
+            .field(
+                "verified",
+                &self.verified.borrow().as_ref().map(|s| s.commit.clone()),
+            )
             .finish_non_exhaustive()
     }
 }
 
 impl<T: GitHubHttp> GitHubMirror<T> {
-    /// The mirror on `repo`'s branch, through `http`, pushing with `token`.
+    /// The mirror on `repo`'s branch, through `http`, pushing with `token`. Call
+    /// [`GitHubMirror::verify_tip`] before anything else.
     #[must_use]
     pub fn new(http: T, repo: Repo, token: GitHubToken) -> Self {
         let authorization = Zeroizing::new(format!("Bearer {}", token.0.as_str()));
@@ -395,31 +550,40 @@ impl<T: GitHubHttp> GitHubMirror<T> {
             repo,
             token,
             authorization,
-            trusted: RefCell::new(None),
-            cache: RefCell::new(None),
+            verified: RefCell::new(None),
+            safety: RefCell::new(None),
         }
-    }
-
-    /// Trusts `commit` (a commit this mirror made or listed in an earlier run, from the Worker's
-    /// state bucket): if it is the branch's tip, the head is read from the head copy, checked
-    /// against its entry, without listing `checkpoints/`. A malformed name is ignored.
-    pub fn trust_tip(&self, commit: &str) {
-        if is_object_name(commit) {
-            *self.trusted.borrow_mut() = Some(commit.to_owned());
-        }
-    }
-
-    /// The trusted commit, for the Worker to keep for the next run: the last commit this mirror
-    /// made, or the last one it listed with a head copy byte-identical to the largest entry.
-    #[must_use]
-    pub fn trusted_tip(&self) -> Option<String> {
-        self.trusted.borrow().clone()
     }
 
     /// The repository.
     #[must_use]
     pub fn repo(&self) -> &Repo {
         &self.repo
+    }
+
+    /// The verified commit to save for the next run: the tip [`GitHubMirror::verify_tip`]
+    /// verified, or the last commit this mirror made on it.
+    #[must_use]
+    pub fn verified_tip(&self) -> Option<MirrorTip> {
+        self.verified.borrow().as_ref().map(|s| MirrorTip {
+            commit: s.commit.clone(),
+            head_size: s.head.as_ref().map(|(n, _)| *n),
+        })
+    }
+
+    /// The first safety-class error ([`GitHubError::is_safety`]) any operation of this mirror
+    /// returned, if any.
+    #[must_use]
+    pub fn safety_fault(&self) -> Option<String> {
+        self.safety.borrow().clone()
+    }
+
+    /// Records `e` if it is safety-class, and passes it on.
+    fn note(&self, e: GitHubError) -> GitHubError {
+        if e.is_safety() && self.safety.borrow().is_none() {
+            *self.safety.borrow_mut() = Some(e.to_string());
+        }
+        e
     }
 
     /// `s` with the token replaced.
@@ -475,8 +639,8 @@ impl<T: GitHubHttp> GitHubMirror<T> {
             })
     }
 
-    /// The error for an unexpected status, with GitHub's message (first line, 200 characters,
-    /// redacted).
+    /// The error for an unexpected status, with GitHub's message (its first line, 200
+    /// characters, redacted).
     fn status_error(&self, what: String, resp: &HttpResponse) -> GitHubError {
         let message = serde_json::from_slice::<ErrorBody>(&resp.body)
             .ok()
@@ -496,6 +660,17 @@ impl<T: GitHubHttp> GitHubMirror<T> {
         }
     }
 
+    fn parse<R: for<'de> Deserialize<'de>>(
+        &self,
+        what: &str,
+        resp: &HttpResponse,
+    ) -> Result<R, GitHubError> {
+        serde_json::from_slice(&resp.body).map_err(|e| GitHubError::Malformed {
+            what: what.to_owned(),
+            reason: self.redact(&e.to_string()),
+        })
+    }
+
     /// `method path`, expecting `ok`, parsed as `R`.
     async fn json<R: for<'de> Deserialize<'de>>(
         &self,
@@ -510,10 +685,7 @@ impl<T: GitHubHttp> GitHubMirror<T> {
         if resp.status != ok {
             return Err(self.status_error(what, &resp));
         }
-        serde_json::from_slice(&resp.body).map_err(|e| GitHubError::Malformed {
-            what,
-            reason: self.redact(&e.to_string()),
-        })
+        self.parse(&what, &resp)
     }
 
     fn malformed(what: &str, reason: &str) -> GitHubError {
@@ -567,194 +739,298 @@ impl<T: GitHubHttp> GitHubMirror<T> {
         Ok(t.tree)
     }
 
-    /// Blob `sha`'s bytes, if at most a note's length; `Err(len)` with its length if longer.
-    async fn read_blob(&self, sha: &str) -> Result<Result<Vec<u8>, u64>, GitHubError> {
+    /// Blob `sha`'s bytes, if at most a note's length.
+    async fn read_blob(&self, sha: &str) -> Result<File, GitHubError> {
         let path = format!("git/blobs/{sha}");
-        let b: BlobResponse = self
+        let b: BlobResponse = match self
             .json(Method::Get, &path, None, 200, MAX_NOTE_RESPONSE)
-            .await?;
+            .await
+        {
+            Ok(b) => b,
+            // An answer over the cap is a blob longer than any note.
+            Err(GitHubError::Http {
+                error: HttpError::TooLarge { .. },
+                ..
+            }) => return Ok(File::Oversize(MAX_CHECKPOINT_NOTE_LEN as u64 + 1)),
+            Err(e) => return Err(e),
+        };
         if b.size > MAX_CHECKPOINT_NOTE_LEN as u64 {
-            return Ok(Err(b.size));
+            return Ok(File::Oversize(b.size));
         }
         if b.encoding != "base64" {
             return Err(Self::malformed(&path, "not base64"));
         }
         match decode_base64(&b.content) {
-            Some(bytes) if bytes.len() as u64 == b.size => Ok(Ok(bytes)),
+            Some(bytes) if bytes.len() as u64 == b.size => Ok(File::Bytes(bytes)),
             _ => Err(Self::malformed(&path, "content doesn't decode to its size")),
         }
     }
 
-    /// The file at `file` in `commit`: `None` if absent; `Some(Err(len))` if longer than a note.
-    async fn read_path(
-        &self,
-        commit: &str,
-        file: &str,
-    ) -> Result<Option<Result<Vec<u8>, u64>>, GitHubError> {
+    /// The regular file at `file` in `commit`, through the contents API: [`File::Missing`] if
+    /// absent, [`File::Oversize`] if longer than a note (GitHub answers `403` `too_large` past
+    /// 1 MB). Anything but a regular file at exactly that path (a directory, a submodule, or a
+    /// symlink, whose target the API serves under the target's path) is corruption.
+    async fn read_path(&self, commit: &str, file: &str) -> Result<File, GitHubError> {
         let path = format!("contents/{file}?ref={commit}");
-        let resp = self
-            .call(Method::Get, &path, None, MAX_NOTE_RESPONSE)
-            .await?;
+        let resp = match self.call(Method::Get, &path, None, MAX_NOTE_RESPONSE).await {
+            Ok(r) => r,
+            Err(GitHubError::Http {
+                error: HttpError::TooLarge { .. },
+                ..
+            }) => return Ok(File::Oversize(MAX_CHECKPOINT_NOTE_LEN as u64 + 1)),
+            Err(e) => return Err(e),
+        };
         let what = format!("GET {path}");
         match resp.status {
-            404 => return Ok(None),
+            404 => return Ok(File::Missing),
             200 => {}
+            403 if String::from_utf8_lossy(&resp.body).contains("too_large") => {
+                return Ok(File::Oversize(MAX_CHECKPOINT_NOTE_LEN as u64 + 1));
+            }
             _ => return Err(self.status_error(what, &resp)),
         }
-        let c: ContentResponse =
-            serde_json::from_slice(&resp.body).map_err(|_| Self::malformed(&what, "not a file"))?;
-        if c.kind != "file" {
-            return Err(Self::malformed(&what, "not a file"));
+        let not_a_file = || GitHubError::Corrupt(format!("{file} is not a regular file"));
+        let c: ContentResponse = serde_json::from_slice(&resp.body).map_err(|_| not_a_file())?;
+        if c.kind != "file" || c.path != file {
+            return Err(not_a_file());
         }
         if c.size > MAX_CHECKPOINT_NOTE_LEN as u64 {
-            return Ok(Some(Err(c.size)));
+            return Ok(File::Oversize(c.size));
         }
         if c.encoding.as_deref() != Some("base64") {
             return Err(Self::malformed(&what, "not base64"));
         }
         match c.content.as_deref().and_then(decode_base64) {
-            Some(bytes) if bytes.len() as u64 == c.size => Ok(Some(Ok(bytes))),
+            Some(bytes) if bytes.len() as u64 == c.size => Ok(File::Bytes(bytes)),
             _ => Err(Self::malformed(&what, "content doesn't decode to its size")),
         }
     }
 
-    /// The mirror at the branch's tip: from the cache if the tip hasn't moved, else read.
-    async fn snapshot(&self) -> Result<Snapshot, GitHubError> {
-        let tip = self.read_ref().await?;
-        if let Some(s) = self.cache.borrow().as_ref().filter(|s| s.commit == tip) {
-            return Ok(s.clone());
-        }
-        let snap = match self.fast_snapshot(&tip).await? {
-            Some(s) => s,
-            None => self.listed_snapshot(&tip).await?,
-        };
-        let mut trusted = self.trusted.borrow_mut();
-        if snap.consistent() {
-            *trusted = Some(tip);
-        } else if trusted.as_deref() == Some(tip.as_str()) {
-            // A commit named as trusted whose copy isn't its largest entry: never trusted.
-            *trusted = None;
-        }
-        drop(trusted);
-        *self.cache.borrow_mut() = Some(snap.clone());
-        Ok(snap)
-    }
-
-    /// At a trusted commit: the head copy, checked byte for byte against `checkpoints/<its
-    /// size>`. `None` if `commit` isn't trusted, or the copy is missing or isn't its entry (then
-    /// the caller lists).
-    async fn fast_snapshot(&self, commit: &str) -> Result<Option<Snapshot>, GitHubError> {
-        if self.trusted.borrow().as_deref() != Some(commit) {
-            return Ok(None);
-        }
-        // No copy, or one longer than a note: list. (An empty mirror is never concluded from a
-        // missing copy alone, even at a trusted commit.)
-        let Some(Ok(copy)) = self.read_path(commit, HEAD_FILE).await? else {
-            return Ok(None);
-        };
-        let Some(size) = note_checkpoint(&copy).map(|c| c.size) else {
-            return Ok(None);
-        };
-        match self.read_path(commit, &entry_path(size)).await? {
-            Some(Ok(entry)) if entry == copy => Ok(Some(Snapshot {
-                commit: commit.to_owned(),
-                head: Some((size, entry)),
-                copy: Copy::Entry(size),
-                copy_bytes: Some(copy),
-            })),
-            _ => Ok(None),
-        }
-    }
-
-    /// The root's items and the entries (size to blob) at `commit`, listed.
-    async fn list_entries(
+    /// The parents and the changed files of `commit` (`GET /commits/{sha}`), failing closed on a
+    /// list that may be partial.
+    async fn commit_files(
         &self,
         commit: &str,
-    ) -> Result<(Vec<TreeItem>, Vec<(u64, String)>), GitHubError> {
-        let tree = self.commit_tree(commit).await?;
-        let root = self.list_tree(&tree).await?;
-        let mut sizes = Vec::new();
-        if let Some(dir) = root.iter().find(|i| i.path == ENTRIES_DIR) {
-            if dir.kind != "tree" {
-                return Err(GitHubError::Corrupt(format!(
-                    "{ENTRIES_DIR} is not a directory"
+        verified: &str,
+    ) -> Result<(Vec<String>, Vec<CommitFile>), GitHubError> {
+        let history = |why: String| GitHubError::History {
+            verified: verified.to_owned(),
+            why,
+        };
+        let path = format!("commits/{commit}");
+        let what = format!("GET {path}");
+        let resp = match self
+            .call(Method::Get, &path, None, MAX_COMMIT_RESPONSE)
+            .await
+        {
+            Ok(r) => r,
+            Err(GitHubError::Http {
+                error: HttpError::TooLarge { .. },
+                ..
+            }) => {
+                return Err(history(format!(
+                    "commit {commit} is larger than any the publisher writes"
                 )));
             }
-            for item in self.list_tree(&dir.sha).await? {
-                let size = Some(item.path.as_str())
-                    .filter(|n| n.len() == 20 && n.bytes().all(|b| b.is_ascii_digit()))
-                    .and_then(|n| n.parse::<u64>().ok())
-                    .filter(|_| item.kind == "blob")
-                    .ok_or_else(|| {
-                        GitHubError::Corrupt(format!(
-                            "unexpected {} {:?} in {ENTRIES_DIR}/",
-                            item.kind,
-                            item.path.chars().take(64).collect::<String>()
-                        ))
-                    })?;
-                sizes.push((size, item.sha));
-            }
-        }
-        sizes.sort_unstable();
-        Ok((root, sizes))
-    }
-
-    /// The entry note in blob `sha`, checked to state a checkpoint of `size`.
-    async fn entry_note(&self, size: u64, sha: &str) -> Result<Vec<u8>, GitHubError> {
-        match self.read_blob(sha).await? {
-            Ok(note) if note_checkpoint(&note).is_some_and(|c| c.size == size) => Ok(note),
-            _ => Err(GitHubError::Corrupt(format!(
-                "{} doesn't hold a checkpoint of size {size}",
-                entry_path(size)
-            ))),
-        }
-    }
-
-    /// The mirror at `commit`, listing `checkpoints/`: the head is the largest entry.
-    async fn listed_snapshot(&self, commit: &str) -> Result<Snapshot, GitHubError> {
-        let (root, sizes) = self.list_entries(commit).await?;
-        let head = match sizes.last() {
-            Some((size, sha)) => Some((*size, self.entry_note(*size, sha).await?)),
-            None => None,
+            Err(e) => return Err(e),
         };
-        let (copy, copy_bytes) = match root.iter().find(|i| i.path == HEAD_FILE) {
-            None => (Copy::Missing, None),
-            Some(item) if item.kind != "blob" => {
-                return Err(GitHubError::Corrupt(format!("{HEAD_FILE} is not a file")));
-            }
-            Some(item) => match self.read_blob(&item.sha).await? {
-                Err(len) => (
-                    Copy::Foreign(usize::try_from(len).unwrap_or(usize::MAX)),
-                    None,
-                ),
-                Ok(bytes) => {
-                    let named = note_checkpoint(&bytes).map(|c| c.size);
-                    let entry = match (named, &head) {
-                        (Some(s), Some((h, note))) if s == *h => Some(note.clone()),
-                        (Some(s), _) => match sizes.iter().find(|(n, _)| *n == s) {
-                            Some((_, sha)) => Some(self.entry_note(s, sha).await?),
-                            None => None,
-                        },
-                        (None, _) => None,
-                    };
-                    let copy = match (named, entry) {
-                        (Some(s), Some(e)) if e == bytes => Copy::Entry(s),
-                        _ => Copy::Foreign(bytes.len()),
-                    };
-                    (copy, Some(bytes))
+        if resp.status != 200 {
+            return Err(self.status_error(what, &resp));
+        }
+        if resp
+            .header("link")
+            .is_some_and(|l| l.contains("rel=\"next\""))
+        {
+            return Err(history(format!("commit {commit}'s file list is paginated")));
+        }
+        let c: RestCommit = self.parse(&what, &resp)?;
+        if c.sha != commit {
+            return Err(Self::malformed(&what, "another commit"));
+        }
+        let parents = c
+            .parents
+            .into_iter()
+            .map(|p| Self::object_name(&what, p.sha))
+            .collect::<Result<Vec<_>, _>>()?;
+        let Some(files) = c.files else {
+            return Err(history(format!("commit {commit} has no file list")));
+        };
+        if files.len() >= MAX_COMMIT_FILES {
+            return Err(history(format!(
+                "commit {commit} changes {MAX_COMMIT_FILES} files or more (a list that may be \
+                 partial)"
+            )));
+        }
+        Ok((parents, files))
+    }
+
+    /// Proves the branch's history from `saved` (the verified commit of an earlier run, from
+    /// the Worker's authenticated state; `None` on the first run) to its tip, and checks the
+    /// head copy there (see the [module documentation](self)). On success the tip is the
+    /// verified commit the rest of the run reads from, and the result is what to save.
+    ///
+    /// # Errors
+    ///
+    /// [`GitHubError::History`], [`GitHubError::NotBootstrapped`], [`GitHubError::Corrupt`] or
+    /// [`MirrorRefusal::ForeignHeadCopy`] ([`GitHubError::is_safety`]: the Worker latches), or
+    /// a request's error (retry).
+    pub async fn verify_tip(&self, saved: Option<&MirrorTip>) -> Result<MirrorTip, GitHubError> {
+        self.verify_now(saved).await.map_err(|e| self.note(e))
+    }
+
+    async fn verify_now(&self, saved: Option<&MirrorTip>) -> Result<MirrorTip, GitHubError> {
+        let tip = self.read_ref().await?;
+        let snap = match saved {
+            None => {
+                // Empty, from the root tree alone (never a listing of checkpoints/).
+                let root = self.list_tree(&self.commit_tree(&tip).await?).await?;
+                if root
+                    .iter()
+                    .any(|i| i.path == HEAD_FILE || i.path == ENTRIES_DIR)
+                {
+                    return Err(GitHubError::NotBootstrapped);
                 }
+                Snapshot {
+                    commit: tip.clone(),
+                    head: None,
+                    copy: Copy::Missing,
+                }
+            }
+            Some(saved) => {
+                let chain = self.walk(&tip, saved).await?;
+                let mut max = saved.head_size;
+                for (commit, files) in chain.iter().rev() {
+                    max = check_files(commit, files, max, &saved.commit)?;
+                }
+                self.snapshot_at(&tip, max).await?
+            }
+        };
+        let max = snap.head.as_ref().map(|(n, _)| *n);
+        if let Copy::Foreign(len) = snap.copy {
+            return Err(MirrorRefusal::ForeignHeadCopy { len }.into());
+        }
+        let verified = MirrorTip {
+            commit: tip,
+            head_size: max,
+        };
+        *self.verified.borrow_mut() = Some(snap);
+        Ok(verified)
+    }
+
+    /// The first-parent walk from `tip` back to `saved`: the commits on the way, newest first.
+    async fn walk(&self, tip: &str, saved: &MirrorTip) -> Result<Vec<Walked>, GitHubError> {
+        let verified = saved.commit.as_str();
+        let history = |why: String| GitHubError::History {
+            verified: verified.to_owned(),
+            why,
+        };
+        let mut chain = Vec::new();
+        let mut at = tip.to_owned();
+        while at != verified {
+            if chain.len() == MAX_CATCHUP_COMMITS {
+                return Err(history(format!(
+                    "more than {MAX_CATCHUP_COMMITS} commits since it (or it isn't an ancestor \
+                     of the tip)"
+                )));
+            }
+            let (parents, files) = self.commit_files(&at, verified).await?;
+            let next = match parents.as_slice() {
+                [parent] => parent.clone(),
+                [] => {
+                    return Err(history(format!(
+                        "the root commit {at} was reached: it isn't an ancestor of the tip"
+                    )));
+                }
+                _ => return Err(history(format!("commit {at} is a merge"))),
+            };
+            chain.push((at, files));
+            at = next;
+        }
+        Ok(chain)
+    }
+
+    /// The mirror at `commit`, whose largest entry is `max` (proven by the walk): the head copy
+    /// from the root tree (an oversize one judged by its size, unread), compared byte for byte
+    /// with `checkpoints/<max>`.
+    async fn snapshot_at(&self, commit: &str, max: Option<u64>) -> Result<Snapshot, GitHubError> {
+        let root = self.list_tree(&self.commit_tree(commit).await?).await?;
+        let copy_file = match root.iter().find(|i| i.path == HEAD_FILE) {
+            None => File::Missing,
+            Some(item) if item.kind != "blob" || item.mode != "100644" => {
+                return Err(GitHubError::Corrupt(format!(
+                    "{HEAD_FILE} is not a regular file"
+                )));
+            }
+            Some(item) => match item.size {
+                Some(n) if n > MAX_CHECKPOINT_NOTE_LEN as u64 => File::Oversize(n),
+                _ => self.read_blob(&item.sha).await?,
             },
+        };
+        let Some(size) = max else {
+            let copy = match copy_file {
+                File::Missing => Copy::Missing,
+                File::Bytes(b) => Copy::Foreign(b.len()),
+                File::Oversize(n) => Copy::Foreign(len_of(n)),
+            };
+            return Ok(Snapshot {
+                commit: commit.to_owned(),
+                head: None,
+                copy,
+            });
+        };
+        let entry = match self.read_path(commit, &entry_path(size)).await? {
+            File::Bytes(b) if note_checkpoint(&b).is_some_and(|c| c.size == size) => b,
+            File::Missing => {
+                return Err(GitHubError::History {
+                    verified: commit.to_owned(),
+                    why: format!(
+                        "the largest entry {} is missing at the tip",
+                        entry_path(size)
+                    ),
+                });
+            }
+            _ => {
+                return Err(GitHubError::Corrupt(format!(
+                    "{} doesn't hold a checkpoint of size {size}",
+                    entry_path(size)
+                )));
+            }
+        };
+        let copy = match copy_file {
+            File::Missing => {
+                return Err(GitHubError::History {
+                    verified: commit.to_owned(),
+                    why: format!("{HEAD_FILE} is missing at the tip"),
+                });
+            }
+            File::Bytes(b) if b == entry => Copy::Entry(size),
+            File::Bytes(b) => Copy::Foreign(b.len()),
+            File::Oversize(n) => Copy::Foreign(len_of(n)),
         };
         Ok(Snapshot {
             commit: commit.to_owned(),
-            head,
+            head: Some((size, entry)),
             copy,
-            copy_bytes,
         })
     }
 
+    /// The verified snapshot, if the branch is still at it.
+    async fn snapshot(&self) -> Result<Snapshot, GitHubError> {
+        let Some(snap) = self.verified.borrow().clone() else {
+            return Err(GitHubError::NotVerified);
+        };
+        let tip = self.read_ref().await?;
+        if tip != snap.commit {
+            return Err(GitHubError::TipMoved {
+                verified: snap.commit,
+                now: tip,
+            });
+        }
+        Ok(snap)
+    }
+
     /// One commit on `snap.commit` that points every path in `paths` at a blob of `bytes`, then
-    /// the ref moved to it with `force: false`. On success the new commit is trusted.
+    /// the ref moved to it with `force: false`. Returns the new commit.
     async fn commit(
         &self,
         snap: &Snapshot,
@@ -762,7 +1038,7 @@ impl<T: GitHubHttp> GitHubMirror<T> {
         bytes: &[u8],
         message: &str,
         expected: Option<u64>,
-    ) -> Result<(), GitHubError> {
+    ) -> Result<String, GitHubError> {
         let base_tree = self.commit_tree(&snap.commit).await?;
         let blob: Created = self
             .json(
@@ -822,19 +1098,17 @@ impl<T: GitHubHttp> GitHubMirror<T> {
                         "{what}: the answer doesn't name the new commit"
                     )));
                 }
-                *self.trusted.borrow_mut() = Some(commit);
-                *self.cache.borrow_mut() = None;
-                Ok(())
+                Ok(commit)
             }
-            // Not a fast forward (or another validation failure): if the branch moved, the
-            // compare-and-swap lost.
-            422 => {
+            // Not a fast forward, a concurrent update, or another validation failure: if the
+            // branch moved, the compare-and-swap lost (GitHub documents both statuses).
+            409 | 422 => {
                 let now = self.read_ref().await?;
                 if now == snap.commit {
                     return Err(self.status_error(what, &resp));
                 }
                 let found = match self.read_path(&now, HEAD_FILE).await {
-                    Ok(Some(Ok(copy))) => note_checkpoint(&copy).map(|c| c.size),
+                    Ok(File::Bytes(copy)) => note_checkpoint(&copy).map(|c| c.size),
                     _ => None,
                 };
                 Err(MirrorRefusal::HeadMoved { expected, found }.into())
@@ -865,10 +1139,11 @@ impl<T: GitHubHttp> GitHubMirror<T> {
         let size = update.checkpoint.size;
         let existing = match &snap.head {
             Some((s, note)) if *s == size => Some(note.clone()),
+            // Never assumed free: read (an oversize file is a different checkpoint).
             _ => match self.read_path(&snap.commit, &entry_path(size)).await? {
-                None => None,
-                Some(Ok(note)) => Some(note),
-                Some(Err(_)) => return Err(MirrorRefusal::SizeTaken(size).into()),
+                File::Missing => None,
+                File::Bytes(note) => Some(note),
+                File::Oversize(_) => return Err(MirrorRefusal::SizeTaken(size).into()),
             },
         };
         let (note, new_entry) = match existing {
@@ -877,7 +1152,7 @@ impl<T: GitHubHttp> GitHubMirror<T> {
             Some(_) => return Err(MirrorRefusal::SizeTaken(size).into()),
             None => (update.note.to_vec(), true),
         };
-        if !new_entry && snap.copy_bytes.as_deref() == Some(note.as_slice()) {
+        if !new_entry && snap.copy == Copy::Entry(size) {
             return Ok(());
         }
         let mut paths = Vec::with_capacity(2);
@@ -886,14 +1161,23 @@ impl<T: GitHubHttp> GitHubMirror<T> {
         }
         paths.push(HEAD_FILE.to_owned());
         let message = format!("rpl-publisher: checkpoint {size}");
-        self.commit(
-            &snap,
-            &paths,
-            &note,
-            &message,
-            update.previous.map(|c| c.size),
-        )
-        .await
+        let commit = self
+            .commit(
+                &snap,
+                &paths,
+                &note,
+                &message,
+                update.previous.map(|c| c.size),
+            )
+            .await?;
+        // Made from the verified commit by adding the largest entry (or keeping it) and pointing
+        // the copy at it: verified by construction.
+        *self.verified.borrow_mut() = Some(Snapshot {
+            commit,
+            head: Some((size, note)),
+            copy: Copy::Entry(size),
+        });
+        Ok(())
     }
 
     async fn repair_now(&self, verified: &[u8]) -> Result<bool, GitHubError> {
@@ -908,39 +1192,74 @@ impl<T: GitHubHttp> GitHubMirror<T> {
         }
         match snap.copy {
             Copy::Foreign(len) => Err(MirrorRefusal::ForeignHeadCopy { len }.into()),
-            Copy::Entry(s) if Some(s) == verified_size => Ok(false),
-            // Missing, or an earlier entry.
-            _ => {
-                let size = verified_size.unwrap_or_default();
-                self.commit(
-                    &snap,
-                    &[HEAD_FILE.to_owned()],
-                    verified,
-                    &format!("rpl-publisher: repair the head copy (checkpoint {size})"),
-                    verified_size,
-                )
-                .await
-                .map(|()| true)
-            }
+            // `verify_tip` refuses a tip whose copy isn't the largest entry, and every commit of
+            // this mirror keeps it so: nothing to repair.
+            Copy::Entry(_) | Copy::Missing => Ok(false),
         }
     }
 
+    /// The entries (size to blob) at `commit`, listed (audits only), each a regular file.
+    async fn list_entries(&self, commit: &str) -> Result<Vec<(u64, String)>, GitHubError> {
+        let tree = self.commit_tree(commit).await?;
+        let root = self.list_tree(&tree).await?;
+        let mut sizes = Vec::new();
+        if let Some(dir) = root.iter().find(|i| i.path == ENTRIES_DIR) {
+            if dir.kind != "tree" {
+                return Err(GitHubError::Corrupt(format!(
+                    "{ENTRIES_DIR} is not a directory"
+                )));
+            }
+            for item in self.list_tree(&dir.sha).await? {
+                let size = Some(item.path.as_str())
+                    .filter(|n| n.len() == 20 && n.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .filter(|_| item.kind == "blob" && item.mode == "100644")
+                    .ok_or_else(|| {
+                        GitHubError::Corrupt(format!(
+                            "unexpected {} {:?} (mode {}) in {ENTRIES_DIR}/",
+                            item.kind,
+                            item.path.chars().take(64).collect::<String>(),
+                            item.mode.chars().take(8).collect::<String>()
+                        ))
+                    })?;
+                sizes.push((size, item.sha));
+            }
+        }
+        sizes.sort_unstable();
+        Ok(sizes)
+    }
+
     async fn history_now(&self) -> Result<Vec<Vec<u8>>, GitHubError> {
-        let tip = self.read_ref().await?;
-        let (_, sizes) = self.list_entries(&tip).await?;
+        let tip = self.snapshot().await?.commit;
+        let sizes = self.list_entries(&tip).await?;
         let mut notes = Vec::with_capacity(sizes.len());
         for (size, sha) in &sizes {
-            notes.push(self.entry_note(*size, sha).await?);
+            match self.read_blob(sha).await? {
+                File::Bytes(note) if note_checkpoint(&note).is_some_and(|c| c.size == *size) => {
+                    notes.push(note);
+                }
+                _ => {
+                    return Err(GitHubError::Corrupt(format!(
+                        "{} doesn't hold a checkpoint of size {size}",
+                        entry_path(*size)
+                    )));
+                }
+            }
         }
         Ok(notes)
     }
 
     async fn published_now(&self) -> Result<Option<Vec<u8>>, GitHubError> {
         let snap = self.snapshot().await?;
-        match (snap.copy, snap.copy_bytes) {
-            (Copy::Foreign(len), None) => Err(MirrorRefusal::ForeignHeadCopy { len }.into()),
-            (_, bytes) => Ok(bytes),
-        }
+        Ok(match (snap.copy, snap.head) {
+            (Copy::Missing, _) => None,
+            (Copy::Entry(_), Some((_, note))) => Some(note),
+            // Not what any publish wrote: bytes of the copy's length (capped just above a
+            // note's) that match no entry, so the core reports a foreign copy, a safety stop
+            // (`DirMirror::head_copy` reads a foreign copy the same way, capped).
+            (Copy::Foreign(len), _) => Some(vec![0; len.clamp(1, MAX_CHECKPOINT_NOTE_LEN + 1)]),
+            (Copy::Entry(_), None) => Some(vec![0]),
+        })
     }
 }
 
@@ -948,15 +1267,18 @@ impl<T: GitHubHttp> Mirror for GitHubMirror<T> {
     type Error = GitHubError;
 
     async fn head(&self) -> Result<Option<Vec<u8>>, GitHubError> {
-        Ok(self.snapshot().await?.head.map(|(_, note)| note))
+        match self.snapshot().await {
+            Ok(s) => Ok(s.head.map(|(_, note)| note)),
+            Err(e) => Err(self.note(e)),
+        }
     }
 
     async fn history(&self) -> Result<Vec<Vec<u8>>, GitHubError> {
-        self.history_now().await
+        self.history_now().await.map_err(|e| self.note(e))
     }
 
     async fn publish(&self, update: &HeadUpdate<'_>) -> Result<(), GitHubError> {
-        self.publish_now(update).await
+        self.publish_now(update).await.map_err(|e| self.note(e))
     }
 
     fn refusal(error: &GitHubError) -> Option<&MirrorRefusal> {
@@ -967,10 +1289,65 @@ impl<T: GitHubHttp> Mirror for GitHubMirror<T> {
     }
 
     async fn published_head(&self) -> Result<Option<Vec<u8>>, GitHubError> {
-        self.published_now().await
+        self.published_now().await.map_err(|e| self.note(e))
     }
 
     async fn repair_head(&self, verified: &[u8]) -> Result<bool, GitHubError> {
-        self.repair_now(verified).await
+        self.repair_now(verified).await.map_err(|e| self.note(e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(filename: &str, status: &str, previous: Option<&str>) -> CommitFile {
+        CommitFile {
+            filename: filename.into(),
+            status: status.into(),
+            previous_filename: previous.map(Into::into),
+        }
+    }
+
+    /// The allowlist on statuses the fake GitHub doesn't produce (renames, copies, mode
+    /// changes), and the paths it accepts.
+    #[test]
+    fn the_allowlist_takes_only_new_entries_above_the_head_and_the_copy() {
+        let ok = [
+            file(&entry_path(12), "added", None),
+            file(HEAD_FILE, "modified", None),
+        ];
+        assert_eq!(check_files("c", &ok, Some(10), "v").unwrap(), Some(12));
+        assert_eq!(
+            check_files("c", &[file(HEAD_FILE, "added", None)], None, "v").unwrap(),
+            None
+        );
+        assert_eq!(check_files("c", &[], Some(3), "v").unwrap(), Some(3));
+        for (files, max) in [
+            (vec![file(&entry_path(12), "renamed", Some("x"))], Some(10)),
+            (vec![file(&entry_path(12), "copied", None)], Some(10)),
+            (vec![file(&entry_path(12), "changed", None)], Some(10)),
+            (vec![file(HEAD_FILE, "changed", None)], Some(10)),
+            (vec![file(HEAD_FILE, "renamed", Some("y"))], Some(10)),
+            (vec![file(&entry_path(10), "added", None)], Some(10)),
+            (vec![file("checkpoints/12", "added", None)], Some(10)),
+            (
+                vec![file("checkpoints/0000000000000000001x", "added", None)],
+                None,
+            ),
+            (
+                vec![file("checkpoints/sub/00000000000000000012", "added", None)],
+                None,
+            ),
+            (vec![file("Checkpoint", "added", None)], None),
+        ] {
+            assert!(
+                check_files("c", &files, max, "v").is_err(),
+                "{:?}",
+                files.iter().map(|f| &f.filename).collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(entry_size(&entry_path(7)), Some(7));
+        assert_eq!(entry_size("checkpoints/7"), None);
     }
 }

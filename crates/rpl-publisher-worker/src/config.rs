@@ -9,9 +9,13 @@
 //! `GITHUB_TOKEN` (the mirror's push token) are Worker secrets (`wrangler secret put`).
 
 use rpl_publisher::{
-    AuthorityEndpoint, ConfigError, LogConfig, Options, PublisherConfig, SecretToken,
+    AuditBounds, AuthorityEndpoint, ConfigError, LogConfig, Options, PublisherConfig, SecretToken,
 };
 use serde::Deserialize;
+
+/// The only GitHub API base a deployed (non-`dev`) build accepts: the mirror is a public
+/// GitHub repository (SPEC D61).
+pub const GITHUB_API: &str = "https://api.github.com";
 
 /// The Worker's configuration for one deployment (one log, one mirror).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -35,10 +39,9 @@ pub struct Config {
     /// binding): lowercase ASCII letters, digits, `-`, `_` and `/`, at most 64 characters; empty
     /// for none.
     pub state_prefix: String,
-    /// The daily forced full rescan: the first trigger at or after this hour (UTC, 0 to 23) on
-    /// each UTC day ignores the saved scan state and the trusted mirror commit, and scans and
-    /// lists everything from scratch (see `crate::run`).
-    pub full_rescan_hour_utc: u8,
+    /// The rolling audit of the saved scan state (`crate::run`): one bounded step per
+    /// successful trigger.
+    pub audit: AuditConfig,
     /// Page the operator after this many consecutive failed runs (not counting safety stops,
     /// which latch and page at once). With `P_seal` = 10 min and `P_mmd` = 60 min, 3 leaves about
     /// half of `P_mmd` to act.
@@ -50,12 +53,40 @@ pub struct Config {
     pub test_only_fake_github: bool,
 }
 
+/// The rolling audit's bounds per step, and its alert.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AuditConfig {
+    /// The most entries read per step: a positive multiple of 256 (`AuditBounds::max_entries`).
+    pub max_entries: u64,
+    /// The most seal records verified per step, at least 1 (`AuditBounds::max_seal_records`).
+    pub max_seal_records: u32,
+    /// The tile fetches after which a step stops, at least 1, checked at each bundle boundary
+    /// (`AuditBounds::max_tile_fetches`).
+    pub max_tile_fetches: u32,
+    /// Page the operator (an `ALERT` line) on every trigger once a cycle has run this many
+    /// hours without completing, at least 1.
+    pub alert_after_hours: u32,
+}
+
+impl AuditConfig {
+    /// The core's bounds.
+    #[must_use]
+    pub fn bounds(&self) -> AuditBounds {
+        AuditBounds {
+            max_entries: self.max_entries,
+            max_seal_records: self.max_seal_records,
+            max_tile_fetches: self.max_tile_fetches,
+        }
+    }
+}
+
 /// The checkpoint mirror's repository and branch.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct MirrorConfig {
-    /// The REST API base, without a trailing `/`: `https://api.github.com`, or another
-    /// `https://` base (GitHub Enterprise Server's `https://<host>/api/v3`).
+    /// The REST API base, without a trailing `/`: `https://api.github.com`, the only one a
+    /// build for any environment but `dev` accepts ([`Config::check_deploy_env`]).
     pub api_base: String,
     /// The repository's owner (a user or an organisation).
     pub owner: String,
@@ -219,8 +250,37 @@ impl Config {
         }
     }
 
-    /// Checks the fields that aren't the publisher's: the mirror, the state prefix, the rescan
-    /// hour and the alert threshold. [`Config::publisher`] checks the rest against the genesis.
+    /// `build.rs`'s check for a deployed environment (any `DEPLOY_ENV` but `dev`): the mirror's
+    /// API base must be exactly [`GITHUB_API`] (no other host gets the push token) and the log's
+    /// URL `https://` (no loopback `http`, which `LogConfig` allows for local development).
+    ///
+    /// # Errors
+    ///
+    /// A message naming the field.
+    pub fn check_deploy_env(&self, deploy_env: &str) -> Result<(), String> {
+        if deploy_env == "dev" {
+            return Ok(());
+        }
+        if self.mirror.api_base != GITHUB_API {
+            return Err(format!(
+                "mirror.api_base must be {GITHUB_API} outside DEPLOY_ENV=dev, not {:?}",
+                self.mirror.api_base
+            ));
+        }
+        if !self.log_url.starts_with("https://") {
+            return Err(format!(
+                "log_url must be https:// outside DEPLOY_ENV=dev, not {:?}",
+                self.log_url
+            ));
+        }
+        if self.test_only_fake_github {
+            return Err("test_only_fake_github is allowed only with DEPLOY_ENV=dev".into());
+        }
+        Ok(())
+    }
+
+    /// Checks the fields that aren't the publisher's: the mirror, the state prefix, the audit
+    /// and the alert threshold. [`Config::publisher`] checks the rest against the genesis.
     ///
     /// # Errors
     ///
@@ -249,8 +309,9 @@ impl Config {
                 "state_prefix: at most 64 lowercase ASCII letters, digits, '-', '_' and '/'".into(),
             );
         }
-        if self.full_rescan_hour_utc > 23 {
-            return Err("full_rescan_hour_utc: 0 to 23".into());
+        self.audit.bounds().check()?;
+        if self.audit.alert_after_hours == 0 {
+            return Err("audit.alert_after_hours must be positive".into());
         }
         if self.alert_after_failures == 0 {
             return Err("alert_after_failures must be positive".into());
@@ -314,6 +375,29 @@ mod tests {
         assert_eq!(c.mirror.api_base, "https://api.github.com");
     }
 
+    /// M2: outside `dev`, only GitHub's API and an `https` log.
+    #[test]
+    fn a_deployed_build_takes_only_githubs_api_and_an_https_log() {
+        let mut c = dev();
+        c.check_deploy_env("dev").unwrap();
+        // The committed dev config logs to a loopback http URL: refused for production.
+        assert!(c.check_deploy_env("production").is_err());
+        c.log_url = "https://log.example".into();
+        c.check_deploy_env("production").unwrap();
+        for base in [
+            "https://ghe.example/api/v3",
+            "https://api.github.com.example",
+            "http://127.0.0.1:8814",
+        ] {
+            c.mirror.api_base = base.into();
+            assert!(c.check_deploy_env("production").is_err(), "{base}");
+            c.check_deploy_env("dev").unwrap();
+        }
+        c.mirror.api_base = GITHUB_API.into();
+        c.test_only_fake_github = true;
+        assert!(c.check_deploy_env("staging").is_err());
+    }
+
     #[test]
     fn api_bases_are_strict() {
         for good in [
@@ -365,9 +449,32 @@ mod tests {
 
     #[test]
     fn fields_are_checked() {
-        let mut c = dev();
-        c.full_rescan_hour_utc = 24;
-        assert!(c.validate().is_err());
+        for bad in [
+            AuditConfig {
+                max_entries: 0,
+                ..dev().audit
+            },
+            AuditConfig {
+                max_entries: 1000,
+                ..dev().audit
+            },
+            AuditConfig {
+                max_seal_records: 0,
+                ..dev().audit
+            },
+            AuditConfig {
+                max_tile_fetches: 0,
+                ..dev().audit
+            },
+            AuditConfig {
+                alert_after_hours: 0,
+                ..dev().audit
+            },
+        ] {
+            let mut c = dev();
+            c.audit = bad;
+            assert!(c.validate().is_err(), "{:?}", c.audit);
+        }
         let mut c = dev();
         c.alert_after_failures = 0;
         assert!(c.validate().is_err());

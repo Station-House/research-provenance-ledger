@@ -1,5 +1,6 @@
-//! One Cron Trigger: the safety latch, the daily forced full rescan, one
-//! `rpl_publisher::seal_once_with_state`, and what the run leaves in the state bucket.
+//! One Cron Trigger: the safety latch, the mirror's history proven from its verified commit, one
+//! `rpl_publisher::seal_once_with_state`, one step of the rolling audit, and what the run leaves
+//! in the state bucket.
 //!
 //! Host-agnostic like the core: the bucket ([`Bucket`]), the log lines ([`Logger`]) and the I/O
 //! are traits, so the unit tests run it natively.
@@ -9,57 +10,77 @@
 //! A dedicated R2 bucket (the `publisher_state` binding; never the log's public tile bucket),
 //! every key under the configured `state_prefix`:
 //!
-//! | Key | Holds | Written |
-//! |---|---|---|
-//! | `scan-state` | the seal scan's saved state (`rpl-seal-scan-state/v1`) | by the core ([`BucketScanState`]) |
-//! | `stopped` | **the safety latch**: when set, why | on a safety stop |
-//! | `mirror-tip` | the mirror's trusted commit (`crate::github`) | after a run that changed it |
-//! | `consecutive-failures` | failed runs in a row (decimal) | on each failure, and reset on success |
-//! | `last-full-scan` | the UTC day (days since the epoch) of the last completed forced rescan | after it |
+//! | Key | Holds | Authenticated | Written |
+//! |---|---|---|---|
+//! | `scan-state` | the seal scan's saved state (`rpl-seal-scan-state/v1`) | yes | by the core ([`BucketScanState`]) |
+//! | `audit-scan-state` | the rolling audit's progress (`rpl-publisher-audit-state/v1`) | yes | after each audit step |
+//! | `mirror-tip` | the mirror's verified commit and its head's size | yes | after a run that moved it |
+//! | `stopped` | **the safety latch**: when set, why | no | on a safety stop |
+//! | `consecutive-failures` | failed runs in a row (decimal) | no | on each failure, and reset on success |
 //!
-//! The bucket is trusted like the configuration (the core's `ScanStateStore` contract): whoever
-//! can rewrite `scan-state` can make a resumed scan count what a full scan wouldn't. The daily
-//! forced rescan is the audit for that, in place of a MAC over the state.
+//! **Authentication.** Every object the Worker trusts from the bucket carries an HMAC-SHA256
+//! tag under the Worker secret `STATE_HMAC_KEY`, domain-separated by its full key, verified in
+//! constant time before use (`rpl_publisher::worker_state`). An object whose tag doesn't verify is
+//! **evidence of tampering**: a safety stop, never a reason to discard it. This closes forgery by
+//! whoever can write the bucket without the key (a leaked R2 token, a misconfigured binding); it
+//! doesn't close replay or deletion (an older object the Worker wrote is still true of a prefix of
+//! the log: a replay costs work, never a wrong verdict), nor a Cloudflare account compromise,
+//! which holds the key with every other secret (SPEC §21). The latch needs no tag: deleting it is
+//! the operator's action, and forging it only stops the Worker; nor does the failure count, which
+//! only pages.
+//!
+//! A state that **can't be read** (an R2 error) is never a reason to start over: the run stops
+//! there, counted as a failure, and the next trigger reads again. Only an absent object means
+//! "nothing saved".
 //!
 //! # The safety latch
 //!
-//! A run that stops with a **safety** error (`rpl_publisher::ErrorClass::Safety`: a fork, a
-//! rollback, a scan alarm, a seal record that doesn't count, a head copy no publish wrote, a log
-//! that doesn't extend the saved scan's head) or whose forced rescan disagrees with the saved
-//! state writes `stopped` with the error, and logs at error level. Every later trigger reads
-//! `stopped` first and, while it exists, does nothing but log at error level: no request to the
-//! log, an authority or GitHub. Only an operator clears it, by deleting the object once the
-//! cause is understood. If `stopped` can't be read, the run doesn't start either.
+//! A run that stops with a **safety** error writes `stopped` with the error and logs at error
+//! level: a `rpl_publisher::ErrorClass::Safety` error from the core (a fork, a rollback, a scan
+//! alarm, a seal record that doesn't count, a head copy no publish wrote, a log that doesn't
+//! extend the saved scan's head), a mirror history the publisher couldn't have written
+//! (`crate::github`: a deletion, a modified entry, another path, a merge, too long a chain, a
+//! copy that isn't the largest entry), a non-empty mirror with no verified commit, a state object
+//! that fails its tag, or a rolling audit that disagrees with the saved state or meets a fork or
+//! an alarm. Every later trigger reads `stopped` first and, while it exists, does nothing but log
+//! at error level: no request to the log, an authority or GitHub. Only an operator clears it (the
+//! runbook is in the README). If `stopped` can't be read, the run doesn't start either.
 //!
-//! Any other failure (transient, refused, mirror, configuration) is logged at warning level and
-//! counted in `consecutive-failures`; the next trigger retries. At `alert_after_failures` in a
-//! row the line is at error level.
+//! Any other failure (transient, refused, mirror, configuration, a state object that can't be
+//! read or written) is logged at warning level and counted in `consecutive-failures`; the next
+//! trigger retries. At `alert_after_failures` in a row the line is at error level.
 //!
 //! **The operator alert:** page on **any error-level line** from this Worker. They are exactly:
 //! a safety stop (`SAFETY STOP`), a run refused by the latch (`STOPPED`), `alert_after_failures`
-//! or more consecutive failures (`ALERT`; with `P_seal` = 10 min and `P_mmd` = 60 min, 3 failures
-//! leave about half of `P_mmd` to act), and an unreadable state bucket (`ALERT`).
+//! or more consecutive failures (`ALERT: N consecutive failed runs`; with `P_seal` = 10 min and
+//! `P_mmd` = 60 min, 3 failures leave about half of `P_mmd` to act), an unreadable state bucket
+//! (`ALERT: the state bucket`), an audit state that can't be read or doesn't decode (`ALERT: the
+//! rolling audit`), and an audit cycle older than `audit.alert_after_hours` (`ALERT: the rolling
+//! audit`).
 //!
 //! **Overlapping triggers** (a run longer than `P_seal`) are safe: the mirror's compare-and-swap
-//! lets one publish win (the other fails with `HeadMoved`, counted as a failure), and either
-//! run saves only a scan state for a checkpoint the mirror holds.
+//! lets one publish win (the other fails with `HeadMoved` or `TipMoved`, counted as a failure),
+//! either run saves only a scan state for a checkpoint the mirror holds, and a verified commit
+//! saved by the slower run is an ancestor the next run walks from.
 //!
-//! # The daily forced full rescan
+//! # The rolling audit
 //!
-//! The first trigger whose **scheduled time** is at or after `full_rescan_hour_utc` on a UTC day
-//! for which `last-full-scan` doesn't name that day runs with the saved scan state ignored (a scan
-//! from leaf 0; the state it reaches is saved as usual) and with no trusted mirror commit (the
-//! mirror lists `checkpoints/` and checks the largest-entry rule). If the run succeeds, the counted
-//! seals of the state that was saved before it are compared with the fresh scan's, below the
-//! smaller of the two heads ([`audit`]): they must be identical (a resumed scan has exactly a full
-//! scan's verdicts), else it is a safety stop. Only then is the day recorded; a failed rescan is
-//! retried by the next trigger.
+//! After every successful run, one step of `rpl_publisher::audit_step` (a scan from leaf 0 in
+//! bounded steps, `audit` in the config) audits the saved scan state: the cycle's target is the
+//! saved state's head when the cycle starts; every step proves the log extends the target and
+//! the audit's progress, and at the target the counted seals below it must equal the saved
+//! state's. Its progress is kept in `audit-scan-state`, never in `scan-state`, and authenticated
+//! like it, so whoever can write the bucket without the key can't make the audit agree with a
+//! forged state. It replaces a daily single-shot rescan, which one invocation can't finish on a
+//! large log.
 
 use core::{cell::RefCell, fmt::Write as _};
 
 use rpl_publisher::{
-    Clock, Entropy, ErrorClass, Http, PublishError, PublisherConfig, ScanStateEvent,
-    ScanStateStore, SealOutcome, SealSummary, seal_once_with_state,
+    AuditOutcome, AuditState, AuditStep, Clock, Entropy, ErrorClass, Http, PublishError,
+    PublisherConfig, ScanStateEvent, ScanStateStore, SealOutcome, SealSummary, audit_step,
+    seal_once_with_state,
+    worker_state::{self, MirrorTip, StateKey, open_object, seal_object},
 };
 use rpl_tlog::SealScanState;
 
@@ -69,17 +90,19 @@ use crate::{
 };
 
 /// The saved scan state's key.
-pub const SCAN_STATE: &str = "scan-state";
+pub const SCAN_STATE: &str = worker_state::SCAN_STATE;
+/// The rolling audit's progress's key.
+pub const AUDIT_STATE: &str = worker_state::AUDIT_STATE;
+/// The mirror's verified commit's key.
+pub const MIRROR_TIP: &str = worker_state::MIRROR_TIP;
 /// The safety latch's key.
 pub const STOPPED: &str = "stopped";
-/// The mirror's trusted commit's key.
-pub const MIRROR_TIP: &str = "mirror-tip";
 /// The consecutive failures' key.
 pub const FAILURES: &str = "consecutive-failures";
-/// The last forced rescan's day's key.
-pub const LAST_FULL_SCAN: &str = "last-full-scan";
 
-const DAY_MS: u64 = 86_400_000;
+/// The most characters of the latch's text a `STOPPED` line quotes.
+const MAX_LATCH_QUOTE: usize = 512;
+
 const HOUR_MS: u64 = 3_600_000;
 
 /// The Worker's state bucket.
@@ -117,47 +140,64 @@ pub trait Logger {
     fn log(&self, level: Level, message: &str);
 }
 
-/// The core's [`ScanStateStore`] over the bucket's `scan-state`. In a forced rescan, `load` finds
-/// nothing (a scan from leaf 0); saves are kept for [`audit`] either way.
+/// Why an authenticated state object couldn't be used.
+enum StateError {
+    /// The bucket couldn't be read: retry, never start over.
+    Unreadable(String),
+    /// The tag doesn't verify, or the authenticated payload doesn't decode: a safety stop.
+    Tampered(String),
+}
+
+/// The core's [`ScanStateStore`] over the bucket's `scan-state`: loads the payload the trigger
+/// read and authenticated before the run (so a read error or a bad tag never reaches the core
+/// as "nothing saved"), and saves with a fresh tag.
 pub struct BucketScanState<'a, B, L> {
     bucket: &'a B,
     key: String,
     log: &'a L,
-    forced: bool,
-    saved: RefCell<Option<Vec<u8>>>,
+    state_key: &'a StateKey,
+    loaded: Option<Vec<u8>>,
+    current: RefCell<Option<Vec<u8>>>,
 }
 
 impl<'a, B: Bucket, L: Logger> BucketScanState<'a, B, L> {
-    /// The state at `key` in `bucket`; with `forced`, never loaded.
-    pub fn new(bucket: &'a B, key: String, log: &'a L, forced: bool) -> Self {
+    /// The state at `key` in `bucket`, whose authenticated payload `loaded` was read before the
+    /// run.
+    pub fn new(
+        bucket: &'a B,
+        key: String,
+        log: &'a L,
+        state_key: &'a StateKey,
+        loaded: Option<Vec<u8>>,
+    ) -> Self {
         Self {
             bucket,
             key,
             log,
-            forced,
-            saved: RefCell::new(None),
+            state_key,
+            current: RefCell::new(loaded.clone()),
+            loaded,
         }
     }
 
-    /// The last state saved in this run, if any.
-    pub fn saved(&self) -> Option<Vec<u8>> {
-        self.saved.borrow().clone()
+    /// The state the bucket holds now: the last saved in this run, else the one loaded.
+    pub fn current(&self) -> Option<Vec<u8>> {
+        self.current.borrow().clone()
     }
 }
 
 impl<B: Bucket, L: Logger> ScanStateStore for BucketScanState<'_, B, L> {
     type Error = String;
 
-    async fn load(&self) -> Result<Option<Vec<u8>>, String> {
-        if self.forced {
-            return Ok(None);
-        }
-        self.bucket.get(&self.key).await
+    fn load(&self) -> impl Future<Output = Result<Option<Vec<u8>>, String>> {
+        core::future::ready(Ok(self.loaded.clone()))
     }
 
     async fn save(&self, state: &[u8]) -> Result<(), String> {
-        self.bucket.put(&self.key, state).await?;
-        *self.saved.borrow_mut() = Some(state.to_vec());
+        self.bucket
+            .put(&self.key, &seal_object(self.state_key, &self.key, state))
+            .await?;
+        *self.current.borrow_mut() = Some(state.to_vec());
         Ok(())
     }
 
@@ -166,82 +206,8 @@ impl<B: Bucket, L: Logger> ScanStateStore for BucketScanState<'_, B, L> {
             ScanStateEvent::SaveFailed { .. } => Level::Warn,
             _ => Level::Info,
         };
-        let line = match (event, self.forced) {
-            (ScanStateEvent::Discarded { .. }, true) => {
-                "scan state: not used (the daily forced full rescan); full scan".to_owned()
-            }
-            _ => event.to_string(),
-        };
-        self.log.log(level, &line);
+        self.log.log(level, &event.to_string());
     }
-}
-
-/// Whether the trigger scheduled at `scheduled_ms` is the day's forced full rescan: at or after
-/// `hour_utc` on a UTC day that `last_full_day` (the last completed rescan's day) isn't.
-#[must_use]
-pub fn forced_full_rescan(scheduled_ms: u64, hour_utc: u8, last_full_day: Option<u64>) -> bool {
-    let day = scheduled_ms / DAY_MS;
-    let hour = (scheduled_ms % DAY_MS) / HOUR_MS;
-    hour >= u64::from(hour_utc) && last_full_day != Some(day)
-}
-
-/// The forced rescan's audit of the state saved before it (`old`) against the one the rescan
-/// saved (`new`). `Ok(true)`: done (identical counted seals below the smaller head, the same
-/// checkpoint at an equal head; or nothing comparable: no old state, an undecodable one, or
-/// another log's, verifier's or policy's, which no resumed scan would use). `Ok(false)`: not done
-/// (the rescan saved nothing to compare with). `Err`: they disagree.
-///
-/// # Errors
-///
-/// What disagrees.
-pub fn audit(old: Option<&[u8]>, new: Option<&[u8]>) -> Result<bool, String> {
-    let Some(old) = old.and_then(|b| SealScanState::from_bytes(b).ok()) else {
-        return Ok(true);
-    };
-    let Some(new) = new else {
-        return Ok(false);
-    };
-    let new = SealScanState::from_bytes(new)
-        .map_err(|e| format!("the forced rescan's own state doesn't decode: {e}"))?;
-    if old.binding() != new.binding()
-        || old.verifier() != new.verifier()
-        || old.policy() != new.policy()
-    {
-        return Ok(true);
-    }
-    let (o, n) = (old.head(), new.head());
-    if o.size == n.size && o != n {
-        return Err(format!(
-            "the saved scan state's head and a full scan's differ at size {}",
-            o.size
-        ));
-    }
-    let bound = o.size.min(n.size);
-    let below = |s: &SealScanState| -> Vec<(u64, u64)> {
-        s.counted_at()
-            .iter()
-            .filter(|(_, leaf)| **leaf < bound)
-            .map(|(size, leaf)| (*size, *leaf))
-            .collect()
-    };
-    let (saved, full) = (below(&old), below(&new));
-    if saved != full {
-        let first = saved
-            .iter()
-            .zip(&full)
-            .position(|(a, b)| a != b)
-            .unwrap_or(saved.len().min(full.len()));
-        return Err(format!(
-            "the saved scan state counts {} seal(s) below size {bound}, a full scan {}; they \
-             first differ at the {}th: saved {:?}, full scan {:?} (size, record index)",
-            saved.len(),
-            full.len(),
-            first + 1,
-            saved.get(first),
-            full.get(first),
-        ));
-    }
-    Ok(true)
 }
 
 /// What a trigger did.
@@ -251,11 +217,9 @@ pub enum Verdict {
     Stopped,
     /// The state bucket couldn't be read: nothing ran.
     NoState,
-    /// The run completed (sealed, caught up or idle).
-    Done {
-        /// Whether it was the day's forced full rescan (and its audit passed).
-        forced: bool,
-    },
+    /// The run completed (sealed, caught up or idle), and the audit took its step (or had
+    /// nothing to do, or failed without evidence, which the next trigger retries).
+    Done,
     /// A failure other than a safety stop: the next trigger retries.
     Failed {
         /// Failed runs in a row, this one included.
@@ -266,6 +230,16 @@ pub enum Verdict {
         /// Whether the latch was written.
         written: bool,
     },
+}
+
+/// The publisher's configuration, the mirror and the state key, for one trigger.
+pub struct Setup<G> {
+    /// The publisher's configuration (with `SEAL_TOKEN`).
+    pub publisher: PublisherConfig,
+    /// The mirror (with `GITHUB_TOKEN`).
+    pub mirror: GitHubMirror<G>,
+    /// The state objects' key (`STATE_HMAC_KEY`).
+    pub state_key: StateKey,
 }
 
 fn describe(seal: &SealSummary) -> String {
@@ -349,9 +323,50 @@ fn failure_line(e: &PublishError) -> String {
     line
 }
 
+/// An audit step's outcome: the progress to save, if any, and the log line.
+fn audit_line(outcome: AuditOutcome, scheduled_ms: u64) -> (Option<AuditState>, String) {
+    match outcome {
+        AuditOutcome::Progress {
+            state,
+            from,
+            to,
+            seal_records,
+            tile_fetches,
+            restarted,
+        } => {
+            let line = format!(
+                "audit: read entries {from}..{to} of the cycle to size {} ({seal_records} seal \
+                 record(s), {tile_fetches} fetch(es)){}",
+                state.target().size,
+                restarted.map_or_else(String::new, |r| format!("; a new cycle: {r}"))
+            );
+            (Some(state), line)
+        }
+        AuditOutcome::Completed {
+            state,
+            from,
+            seal_records,
+            tile_fetches,
+            counted,
+        } => {
+            let line = format!(
+                "audit: cycle complete at size {}: a scan from leaf 0 counts the saved state's \
+                 {counted} seal(s) (this step read {from}..{}, {seal_records} seal record(s), \
+                 {tile_fetches} fetch(es); the cycle took {} hours)",
+                state.target().size,
+                state.target().size,
+                scheduled_ms.saturating_sub(state.started_ms()) / HOUR_MS
+            );
+            (Some(state), line)
+        }
+        AuditOutcome::Waiting { reason } => (None, format!("audit: waiting: {reason}")),
+        other => (None, format!("audit: {other:?}")),
+    }
+}
+
 /// One trigger's context.
 pub struct Trigger<'a, B, H, C, E, L> {
-    /// The Worker's configuration (keys, the rescan hour, the alert threshold).
+    /// The Worker's configuration (keys, the audit, the alert threshold).
     pub config: &'a Config,
     /// The state bucket.
     pub bucket: &'a B,
@@ -368,53 +383,57 @@ pub struct Trigger<'a, B, H, C, E, L> {
 }
 
 impl<B: Bucket, H: Http, C: Clock, E: Entropy, L: Logger> Trigger<'_, B, H, C, E, L> {
-    /// Runs the trigger with `setup` (the publisher's configuration and the mirror, or why they
-    /// couldn't be built, for example a missing secret).
-    pub async fn run<G: GitHubHttp>(
-        &self,
-        setup: Result<(PublisherConfig, GitHubMirror<G>), String>,
-    ) -> Verdict {
+    /// Runs the trigger with `setup` (the publisher's configuration, the mirror and the state
+    /// key, or why they couldn't be built, for example a missing secret).
+    pub async fn run<G: GitHubHttp>(&self, setup: Result<Setup<G>, String>) -> Verdict {
         if let Some(stop) = self.check_latch().await {
             return stop;
         }
-        let (publisher, mirror) = match setup {
+        let Setup {
+            publisher,
+            mirror,
+            state_key,
+        } = match setup {
             Ok(s) => s,
             Err(e) => return self.failed(&format!("Config: {e}")).await,
         };
-        let last_full = match self
-            .bucket
-            .get(&self.config.state_key(LAST_FULL_SCAN))
-            .await
-        {
-            Ok(b) => b.and_then(|b| String::from_utf8(b).ok()?.trim().parse::<u64>().ok()),
-            // Unknown: rescan (the safe direction).
-            Err(_) => None,
+
+        // The mirror's history, from the verified commit the last run saved.
+        let saved_tip = match self.read_state(&state_key, MIRROR_TIP).await {
+            Ok(None) => None,
+            Ok(Some(bytes)) => match MirrorTip::from_bytes(&bytes) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    return self
+                        .latch(&format!(
+                            "the state object {MIRROR_TIP} is authenticated but doesn't decode \
+                             ({e})"
+                        ))
+                        .await;
+                }
+            },
+            Err(e) => return self.state_error(e).await,
         };
-        let forced = forced_full_rescan(
-            self.scheduled_ms,
-            self.config.full_rescan_hour_utc,
-            last_full,
-        );
-        let tip_key = self.config.state_key(MIRROR_TIP);
-        let state_key = self.config.state_key(SCAN_STATE);
-        let mut old_tip = None;
-        // The state the forced rescan audits (`Err`: unreadable, so no audit today).
-        let mut old_state = Ok(None);
-        if forced {
-            self.log.log(
-                Level::Info,
-                "the daily forced full rescan: the saved scan state and the trusted mirror \
-                 commit are ignored",
-            );
-            old_state = self.bucket.get(&state_key).await;
-        } else if let Ok(Some(tip)) = self.bucket.get(&tip_key).await
-            && let Ok(tip) = String::from_utf8(tip)
-        {
-            mirror.trust_tip(tip.trim());
-            old_tip = Some(tip.trim().to_owned());
+        if let Err(e) = mirror.verify_tip(saved_tip.as_ref()).await {
+            return if e.is_safety() {
+                self.latch(&format!("Safety: {e}")).await
+            } else {
+                self.failed(&format!("Mirror: {e}")).await
+            };
         }
 
-        let store = BucketScanState::new(self.bucket, state_key, self.log, forced);
+        // The saved scan state, authenticated, for the core.
+        let loaded = match self.read_state(&state_key, SCAN_STATE).await {
+            Ok(l) => l,
+            Err(e) => return self.state_error(e).await,
+        };
+        let store = BucketScanState::new(
+            self.bucket,
+            self.config.state_key(SCAN_STATE),
+            self.log,
+            &state_key,
+            loaded,
+        );
         let result = seal_once_with_state(
             &publisher,
             self.http,
@@ -425,33 +444,202 @@ impl<B: Bucket, H: Http, C: Clock, E: Entropy, L: Logger> Trigger<'_, B, H, C, E
         )
         .await;
 
-        if result
-            .as_ref()
-            .map_or_else(|e| e.class() != ErrorClass::Safety, |_| true)
-            && let Some(tip) = mirror.trusted_tip()
-            && old_tip.as_deref() != Some(tip.as_str())
-            && let Err(e) = self.bucket.put(&tip_key, tip.as_bytes()).await
+        // A safety error, or evidence the mirror found that the core classed as a mirror fault.
+        let safety = match &result {
+            Err(e) if e.class() == ErrorClass::Safety => Some(failure_line(e)),
+            _ => mirror.safety_fault().map(|f| format!("Safety: {f}")),
+        };
+        if let Some(why) = safety {
+            return self.latch(&why).await;
+        }
+        let tip_saved = self.save_tip(&state_key, &mirror, saved_tip.as_ref()).await;
+        let outcome = match result {
+            Ok(o) => o,
+            Err(e) => return self.failed(&failure_line(&e)).await,
+        };
+        self.log.log(Level::Info, &summary(&outcome));
+
+        if let Some(why) = self.audit(&publisher, &state_key, &store).await {
+            return self.latch(&why).await;
+        }
+        if let Err(e) = tip_saved {
+            return self
+                .failed(&format!(
+                    "the mirror's verified commit couldn't be saved ({e}): the next run walks \
+                     from the last one saved"
+                ))
+                .await;
+        }
+        self.succeeded().await;
+        Verdict::Done
+    }
+
+    /// The authenticated payload of `name`, `None` if absent.
+    async fn read_state(
+        &self,
+        state_key: &StateKey,
+        name: &str,
+    ) -> Result<Option<Vec<u8>>, StateError> {
+        let key = self.config.state_key(name);
+        let Some(bytes) = self
+            .bucket
+            .get(&key)
+            .await
+            .map_err(|e| StateError::Unreadable(format!("{key}: {e}")))?
+        else {
+            return Ok(None);
+        };
+        open_object(state_key, &key, &bytes)
+            .map(|p| Some(p.to_vec()))
+            .map_err(|e| {
+                StateError::Tampered(format!(
+                    "the state object {key} fails its authentication ({e}): it was written \
+                     without STATE_HMAC_KEY (tampering), or the key changed"
+                ))
+            })
+    }
+
+    /// A state object that couldn't be used: a failure to retry, or a safety stop.
+    async fn state_error(&self, e: StateError) -> Verdict {
+        match e {
+            StateError::Unreadable(e) => {
+                self.failed(&format!(
+                    "Transient: the state bucket can't be read ({e}): not running rather than \
+                     starting over"
+                ))
+                .await
+            }
+            StateError::Tampered(e) => self.latch(&format!("Safety: {e}")).await,
+        }
+    }
+
+    /// Writes `payload` at `name`, authenticated.
+    async fn put_state(
+        &self,
+        state_key: &StateKey,
+        name: &str,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        let key = self.config.state_key(name);
+        self.bucket
+            .put(&key, &seal_object(state_key, &key, payload))
+            .await
+    }
+
+    /// Saves the mirror's verified commit if it moved.
+    async fn save_tip<G: GitHubHttp>(
+        &self,
+        state_key: &StateKey,
+        mirror: &GitHubMirror<G>,
+        saved: Option<&MirrorTip>,
+    ) -> Result<(), String> {
+        match mirror.verified_tip() {
+            Some(tip) if Some(&tip) != saved => {
+                self.put_state(state_key, MIRROR_TIP, &tip.to_bytes()).await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// One step of the rolling audit of the saved scan state. Returns why to latch, if it must.
+    async fn audit<B2: Bucket, L2: Logger>(
+        &self,
+        publisher: &PublisherConfig,
+        state_key: &StateKey,
+        store: &BucketScanState<'_, B2, L2>,
+    ) -> Option<String> {
+        let Some(main) = store
+            .current()
+            .and_then(|b| SealScanState::from_bytes(&b).ok())
+        else {
+            self.log
+                .log(Level::Info, "audit: no saved scan state to audit yet");
+            return None;
+        };
+        let progress = match self.read_state(state_key, AUDIT_STATE).await {
+            Ok(None) => None,
+            Ok(Some(bytes)) => match AuditState::from_bytes(&bytes) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    self.log.log(
+                        Level::Error,
+                        &format!(
+                            "ALERT: the rolling audit's state is authenticated but doesn't decode \
+                             ({e}): starting a new cycle"
+                        ),
+                    );
+                    None
+                }
+            },
+            Err(StateError::Unreadable(e)) => {
+                self.log.log(
+                    Level::Error,
+                    &format!(
+                        "ALERT: the rolling audit's state can't be read ({e}): no audit step this \
+                         run"
+                    ),
+                );
+                return None;
+            }
+            Err(StateError::Tampered(e)) => return Some(format!("Safety: {e}")),
+        };
+        if let Some(p) = progress.as_ref().filter(|p| !p.is_complete()) {
+            let hours = self.scheduled_ms.saturating_sub(p.started_ms()) / HOUR_MS;
+            if hours >= u64::from(self.config.audit.alert_after_hours) {
+                self.log.log(
+                    Level::Error,
+                    &format!(
+                        "ALERT: the rolling audit's cycle to size {} started {hours} hours ago \
+                         and hasn't completed (at size {})",
+                        p.target().size,
+                        p.scan().head().size
+                    ),
+                );
+            }
+        }
+        let step = AuditStep {
+            main: &main,
+            progress: progress.as_ref(),
+            now_ms: self.scheduled_ms,
+            bounds: self.config.audit.bounds(),
+        };
+        let outcome = match audit_step(
+            publisher.log(),
+            publisher.options(),
+            self.http,
+            self.clock,
+            step,
+        )
+        .await
+        {
+            Ok(o) => o,
+            Err(e) if e.class() == ErrorClass::Safety => {
+                return Some(format!("the rolling audit: {}", failure_line(&e)));
+            }
+            Err(e) => {
+                self.log.log(
+                    Level::Warn,
+                    &format!(
+                        "audit: the step failed ({}); the next trigger retries",
+                        failure_line(&e)
+                    ),
+                );
+                return None;
+            }
+        };
+        let (state, line) = audit_line(outcome, self.scheduled_ms);
+        self.log.log(Level::Info, &line);
+        if let Some(state) = state
+            && let Err(e) = self
+                .put_state(state_key, AUDIT_STATE, &state.to_bytes())
+                .await
         {
             self.log.log(
                 Level::Warn,
-                &format!("the mirror's trusted commit wasn't saved ({e}): the next run lists"),
+                &format!("audit: its progress wasn't saved ({e}); the next step redoes it"),
             );
         }
-
-        match result {
-            Ok(outcome) => {
-                self.log.log(Level::Info, &summary(&outcome));
-                if forced && let Err(why) = self.finish_rescan(old_state, &store).await {
-                    return self
-                        .latch(&format!("the forced rescan's audit: {why}"))
-                        .await;
-                }
-                self.succeeded().await;
-                Verdict::Done { forced }
-            }
-            Err(e) if e.class() == ErrorClass::Safety => self.latch(&failure_line(&e)).await,
-            Err(e) => self.failed(&failure_line(&e)).await,
-        }
+        None
     }
 
     /// The latch check every trigger starts with: `Some` (and the error line) if the run must
@@ -470,72 +658,23 @@ impl<B: Bucket, H: Http, C: Clock, E: Entropy, L: Logger> Trigger<'_, B, H, C, E
                 Some(Verdict::NoState)
             }
             Ok(Some(latch)) => {
+                let text: String = String::from_utf8_lossy(&latch)
+                    .trim_end()
+                    .replace('\n', "; ")
+                    .chars()
+                    .take(MAX_LATCH_QUOTE)
+                    .collect();
                 self.log.log(
                     Level::Error,
                     &format!(
                         "STOPPED: the safety latch {key} is set; nothing runs until an \
-                         operator has resolved the cause and deleted it. It says: {}",
-                        String::from_utf8_lossy(&latch)
-                            .trim_end()
-                            .replace('\n', "; ")
+                         operator has resolved the cause and deleted it. It says: {text}"
                     ),
                 );
                 Some(Verdict::Stopped)
             }
             Ok(None) => None,
         }
-    }
-
-    /// After a successful forced rescan: the audit of the state saved before it (`old`) against
-    /// the one it saved, then the day recorded.
-    ///
-    /// # Errors
-    ///
-    /// What disagrees ([`audit`]).
-    async fn finish_rescan<B2: Bucket, L2: Logger>(
-        &self,
-        old: Result<Option<Vec<u8>>, String>,
-        store: &BucketScanState<'_, B2, L2>,
-    ) -> Result<(), String> {
-        let old = match old {
-            Ok(old) => old,
-            Err(e) => {
-                self.log.log(
-                    Level::Warn,
-                    &format!(
-                        "the daily forced full rescan couldn't read the saved state to audit \
-                         ({e}): the next trigger tries again"
-                    ),
-                );
-                return Ok(());
-            }
-        };
-        if !audit(old.as_deref(), store.saved().as_deref())? {
-            self.log.log(
-                Level::Warn,
-                "the daily forced full rescan saved no state to audit: the next trigger tries \
-                 again",
-            );
-            return Ok(());
-        }
-        let day = self.scheduled_ms / DAY_MS;
-        match self
-            .bucket
-            .put(
-                &self.config.state_key(LAST_FULL_SCAN),
-                day.to_string().as_bytes(),
-            )
-            .await
-        {
-            Ok(()) => self
-                .log
-                .log(Level::Info, "the daily forced full rescan passed its audit"),
-            Err(e) => self.log.log(
-                Level::Warn,
-                &format!("the forced rescan's day wasn't saved ({e})"),
-            ),
-        }
-        Ok(())
     }
 
     /// Writes the latch with `why` and logs the safety stop.
@@ -562,7 +701,7 @@ impl<B: Bucket, H: Http, C: Clock, E: Entropy, L: Logger> Trigger<'_, B, H, C, E
                     Level::Error,
                     &format!(
                         "SAFETY STOP: {why}. The safety latch {key} could NOT be written ({e}): \
-                         the next run will try again from scratch"
+                         the next run checks everything again and stops the same way"
                     ),
                 );
                 Verdict::Latched { written: false }
@@ -627,36 +766,5 @@ impl<B: Bucket, H: Http, C: Clock, E: Entropy, L: Logger> Trigger<'_, B, H, C, E
                 &format!("the failure count wasn't reset ({e})"),
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_forced_rescan_is_the_first_trigger_at_or_after_the_hour() {
-        let day = 20_432u64;
-        let at = |h: u64, m: u64| day * DAY_MS + h * HOUR_MS + m * 60_000;
-        // Before the hour: never.
-        assert!(!forced_full_rescan(at(2, 50), 3, None));
-        assert!(!forced_full_rescan(at(2, 50), 3, Some(day - 1)));
-        // At or after it, unless today's is done.
-        assert!(forced_full_rescan(at(3, 0), 3, Some(day - 1)));
-        assert!(forced_full_rescan(at(3, 0), 3, None));
-        assert!(forced_full_rescan(at(17, 40), 3, Some(day - 3)));
-        assert!(!forced_full_rescan(at(3, 10), 3, Some(day)));
-        assert!(!forced_full_rescan(at(23, 50), 3, Some(day)));
-        // A day in the future (a rewritten bucket) doesn't suppress it.
-        assert!(forced_full_rescan(at(3, 0), 3, Some(day + 5)));
-        // Hour 0: the first trigger of the day.
-        assert!(forced_full_rescan(at(0, 0), 0, Some(day - 1)));
-    }
-
-    #[test]
-    fn an_audit_with_nothing_to_compare_passes_and_one_with_nothing_saved_waits() {
-        assert_eq!(audit(None, None), Ok(true));
-        assert_eq!(audit(Some(b"garbage"), None), Ok(true));
-        assert_eq!(audit(Some(b"garbage"), Some(b"also garbage")), Ok(true));
     }
 }
