@@ -155,9 +155,40 @@ async fn sequencer_end_to_end() {
     let ctx = std::sync::Arc::new(Ctx::new());
     let salt = now_millis();
     check_auth_and_limits(&ctx, salt).await;
-    let receipts = submit_and_open(&ctx, salt).await;
+    let mut receipts = submit_and_open(&ctx, salt).await;
+    receipts.extend(later_batches(&ctx, salt, &receipts).await);
     let cp = check_checkpoint_and_tiles(&ctx, &receipts).await;
     check_batch_object_and_errors(&ctx, &receipts, &cp).await;
+}
+
+/// Three more entries, one at a time: each lands in a later batch than the first wave's, and
+/// `GET /receipt/<index>` finds each one's batch.
+async fn later_batches(ctx: &Ctx, salt: u64, first_wave: &Receipts) -> Receipts {
+    let last_first = first_wave
+        .values()
+        .map(|(_, w)| {
+            Receipt::from_wire(w, &ctx.policy)
+                .unwrap()
+                .batch()
+                .first_index
+        })
+        .max()
+        .unwrap();
+    let mut out = Receipts::new();
+    let mut prev = last_first;
+    for i in 0..3 {
+        let entry = format!("e2e {salt} later entry {i}").into_bytes();
+        let wire = ctx.submit(entry.clone()).await;
+        let receipt = Receipt::from_wire(&wire, &ctx.policy).unwrap();
+        assert_eq!(receipt.entry_hash(), record_hash(&entry));
+        let first = receipt.batch().first_index;
+        assert!(first > prev, "a later round, a later batch");
+        prev = first;
+        assert_eq!(ctx.receipt_by_index(receipt.leaf_index()).await, wire);
+        out.insert(entry, (receipt.leaf_index(), wire));
+    }
+    println!("3 later entries: 3 later batches, each found by GET /receipt/<index>");
+    out
 }
 
 /// Authentication and size limits.
