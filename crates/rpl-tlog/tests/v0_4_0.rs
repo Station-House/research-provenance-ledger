@@ -365,6 +365,11 @@ fn committed_before_and_latest_time_on_a_witnessed_seal() {
     assert_eq!(latest_time(&cp), cp.latest_cosign_time());
     assert_eq!(committed_before(&cp, 10_000, 0), Some(true));
     assert_eq!(committed_before(&cp, 9_999, 0), Some(false));
+    // The functions take unsized implementors too (m4): a `&dyn AttestedTimes`.
+    let dyn_cp: &dyn AttestedTimes = &cp;
+    assert_eq!(checkpoint_time(dyn_cp), Some(5_000));
+    assert_eq!(latest_time(dyn_cp), Some(9_000));
+    assert_eq!(committed_before(dyn_cp, 10_000, 0), Some(true));
     // Unattested (k = 0): no time at all.
     let unattested = keys.issued(&common::log_of(origin, &[1]).checkpoint());
     assert_eq!(checkpoint_time(&unattested), None);

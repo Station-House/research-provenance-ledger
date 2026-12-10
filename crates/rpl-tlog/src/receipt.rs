@@ -754,7 +754,7 @@ pub enum ReceiptStatus {
 #[must_use]
 pub fn receipt_status(
     receipt: &Receipt,
-    cp: &impl AttestedTimes,
+    cp: &(impl AttestedTimes + ?Sized),
     inclusion: Option<&[Hash]>,
     now: UnixMillis,
     skew_ms: u64,
@@ -789,7 +789,7 @@ pub fn local_overdue_alarm(receipt: &Receipt, now: UnixMillis, skew_ms: u64) -> 
 #[must_use]
 pub fn receipt_status_with_leaf(
     receipt: &Receipt,
-    cp: &impl AttestedTimes,
+    cp: &(impl AttestedTimes + ?Sized),
     inclusion: Option<&[Hash]>,
     leaf_at_index: Option<(&Hash, &[Hash])>,
     now: UnixMillis,

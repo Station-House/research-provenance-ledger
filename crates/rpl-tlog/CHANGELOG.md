@@ -29,14 +29,15 @@ later release.
 - **`receipt_status` judges `Overdue` on the median `T_ckpt`** (the lower middle
   `t_{⌊(m−1)/2⌋}`, D54), with `T_ckpt − 1 s > merge_deadline + skew`; 0.3 used the earliest
   cosignature time, which one backdating witness could pull back to suppress every accusation.
-  The signature is generalised from `cp: &CosignedCheckpoint` to `cp: &impl AttestedTimes`: a call
-  with a `&CosignedCheckpoint` compiles unchanged (only a use as a function pointer would need a
+  The signature is generalised from `cp: &CosignedCheckpoint` to
+  `cp: &(impl AttestedTimes + ?Sized)` (so a `&dyn AttestedTimes` works too): a call with a
+  `&CosignedCheckpoint` compiles unchanged (only a use as a function pointer would need a
   type annotation). *Migration:* none in code; results change where witnesses' times disagree.
   **Without attestations (`k = 0`), `Overdue` still falls back to the caller's own clock** past
   the deadline: that is the local stall alarm, not evidence, now documented loudly and available
   on its own as `local_overdue_alarm` (below).
-- **`time::committed_before`** is generalised the same way (`&impl AttestedTimes`), with the same
-  semantics for a `CosignedCheckpoint`.
+- **`time::committed_before`** is generalised the same way (`&(impl AttestedTimes + ?Sized)`),
+  with the same semantics for a `CosignedCheckpoint`.
 - **New dependency:** `rpl-tsa` 0.1.0 (path dependency, re-exported as `rpl_tlog::rpl_tsa`), for
   `PinnedAuthority` and the authority-list limits. It brings RustCrypto's `rsa`, `p384`,
   `x509-cert` and `der` into the tree, including the sequencer Worker's; they could be put behind

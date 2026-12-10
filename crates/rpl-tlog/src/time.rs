@@ -81,14 +81,15 @@ pub fn lower_median(times: &[UnixMillis]) -> Option<UnixMillis> {
 
 /// `T_ckpt`: the lower-middle median of `cp`'s attestation times, or `None` with none.
 #[must_use]
-pub fn checkpoint_time(cp: &impl AttestedTimes) -> Option<UnixMillis> {
+pub fn checkpoint_time(cp: &(impl AttestedTimes + ?Sized)) -> Option<UnixMillis> {
     lower_median(&cp.attestation_times_ms())
 }
 
 /// `T_late`: the latest of `cp`'s attestation times, or `None` with none.
 #[must_use]
-pub fn latest_time(cp: &impl AttestedTimes) -> Option<UnixMillis> {
-    cp.attestation_times_ms().last().copied()
+pub fn latest_time(cp: &(impl AttestedTimes + ?Sized)) -> Option<UnixMillis> {
+    // The maximum, not the last element: no reliance on an implementor's sort order.
+    cp.attestation_times_ms().into_iter().max()
 }
 
 /// Whether every honest attester's clock at attesting was strictly more than `margin_ms` before
@@ -107,7 +108,7 @@ pub fn latest_time(cp: &impl AttestedTimes) -> Option<UnixMillis> {
 /// v0.3 check.
 #[must_use]
 pub fn committed_before(
-    cp: &impl AttestedTimes,
+    cp: &(impl AttestedTimes + ?Sized),
     deadline: UnixMillis,
     margin_ms: u64,
 ) -> Option<bool> {
