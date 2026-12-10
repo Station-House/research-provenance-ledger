@@ -838,7 +838,7 @@ Neon's verdict on v0.3: once these four land, freeze and start the Quint models;
 | `P_clock_skew` covers the authorities' stated accuracy (audited; `rpl-tsa` records it without rejecting) | Header, §6 (`A-tsa`), §7.2, §7.5, §7.8, §21, §22, Appendix A | D58 |
 | The orchestrator's readings on `P_seal_max < P_mmd`, the `P_beacon_lag` bound, the same-seal `leaf_index` tie-break and `crates/rpl-tsa`'s two strict-DER tolerances confirmed | §4.1, §7.5, §7.6, §21, §22, Appendix A | D58 |
 | A window rule between consecutive seals (first draft of D57) was rejected in review: its boundary was circular, the operator-hosted mirror could move it, and it doubled finality latency | §7.2 | D57 (review fix) |
-| Confirmation wording: a seal record's validity spelled out for invalid and duplicate-authority tokens (`0 < size(S) ≤ i`, at most `|P_tsa_list|` tokens, log-order scan, self-verifying alarm); the timestamp-authority phase's `P_mmd` margin; seal records listed under `A-sig`; §7.3's coverage of a seal | §6 (`A-sig`), §7.2, §7.3, §7.5, Appendix A | D57 (confirmation fix) |
+| Confirmation wording: a seal record's validity spelled out for invalid and duplicate-authority tokens (`0 < size(S) ≤ i`, at most `\|P_tsa_list\|` tokens, log-order scan, self-verifying alarm); the timestamp-authority phase's `P_mmd` margin; seal records listed under `A-sig`; §7.3's coverage of a seal | §6 (`A-sig`), §7.2, §7.3, §7.5, Appendix A | D57 (confirmation fix) |
 
 ## Appendix H: v0.3.5 changes (from building seal records and proving O23)
 
