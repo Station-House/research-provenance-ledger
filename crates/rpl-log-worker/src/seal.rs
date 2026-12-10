@@ -621,7 +621,9 @@ mod tests {
     struct Fake {
         me: Weak<Fake>,
         policy: WitnessPolicy,
-        signer: LogSigner<TestRng>,
+        /// The genesis's log keys' signers; `active` signs (the `LOG_SIGNING_KEY` secret).
+        signers: Vec<LogSigner<TestRng>>,
+        active: Cell<usize>,
         log: RefCell<MemLog>,
         objects: RefCell<BTreeMap<String, Vec<u8>>>,
         floor: RefCell<Option<String>>,
@@ -695,10 +697,14 @@ mod tests {
 
     impl Fake {
         fn new(phase: BootstrapPhase) -> Rc<Self> {
-            let key: SigningKey = fast_key(31);
+            Self::with_keys(phase, vec![fast_key(31)])
+        }
+
+        /// A log whose genesis pins `keys`, signing with the first.
+        fn with_keys(phase: BootstrapPhase, keys: Vec<SigningKey>) -> Rc<Self> {
             let mut params = GenesisParams {
                 origin: crate::CONFIG.origin.clone(),
-                log_keys: vec![key.public_key().clone()],
+                log_keys: keys.iter().map(|k| k.public_key().clone()).collect(),
                 witnesses: vec![],
                 k: 0,
                 timestamp_authorities: tsa::authorities(),
@@ -716,12 +722,17 @@ mod tests {
             }
             let genesis = Genesis::new(params).unwrap();
             let policy = WitnessPolicy::from_genesis(&genesis).unwrap();
-            let signer = LogSigner::new(
-                &genesis,
-                key,
-                getrandom::rand_core::UnwrapErr(getrandom::SysRng),
-            )
-            .unwrap();
+            let signers = keys
+                .into_iter()
+                .map(|key| {
+                    LogSigner::new(
+                        &genesis,
+                        key,
+                        getrandom::rand_core::UnwrapErr(getrandom::SysRng),
+                    )
+                    .unwrap()
+                })
+                .collect();
             let mut log = MemLog::new(genesis.origin());
             log.append(genesis.as_bytes());
             for i in 1..12u8 {
@@ -730,7 +741,8 @@ mod tests {
             let fake = Rc::new_cyclic(|me| Self {
                 me: me.clone(),
                 policy,
-                signer,
+                signers,
+                active: Cell::new(0),
                 log: RefCell::new(log),
                 objects: RefCell::default(),
                 floor: RefCell::default(),
@@ -778,8 +790,13 @@ mod tests {
             for (path, bytes) in log.tiles_for(log.size()) {
                 objects.insert(path, bytes);
             }
-            let note = self.signer.sign_checkpoint(&log.checkpoint()).unwrap();
+            let note = self.signer().sign_checkpoint(&log.checkpoint()).unwrap();
             objects.insert("checkpoint".into(), note);
+        }
+
+        /// The active signer.
+        fn signer(&self) -> &LogSigner<TestRng> {
+            &self.signers[self.active.get()]
         }
 
         fn cp(&self, size: u64) -> Checkpoint {
@@ -810,7 +827,7 @@ mod tests {
                 floor: self,
                 appender: self,
                 detach: self,
-                signer: &self.signer,
+                signer: self.signer(),
                 policy: &self.policy,
                 max_entry_size,
                 test_only_drop_record: false,
@@ -859,7 +876,7 @@ mod tests {
             let log = self.log.borrow();
             let m = self
                 .policy
-                .open(&self.signer.sign_checkpoint(&log.checkpoint()).unwrap())
+                .open(&self.signer().sign_checkpoint(&log.checkpoint()).unwrap())
                 .unwrap();
             let mut tiles = TileSet::default();
             for (p, b) in log.tiles_for(log.size()) {
@@ -893,7 +910,7 @@ mod tests {
         let log = f.log.borrow();
         let m = f
             .policy
-            .open(&f.signer.sign_checkpoint(&log.checkpoint()).unwrap())
+            .open(&f.signer().sign_checkpoint(&log.checkpoint()).unwrap())
             .unwrap();
         let mut tiles = TileSet::default();
         for (p, b) in log.tiles_for(log.size()) {
@@ -914,6 +931,102 @@ mod tests {
         f.seal(&f.body(7, ABC)).unwrap();
         assert_eq!(f.floor(), Some(7));
         assert_eq!(f.appended.borrow().len(), 2);
+    }
+
+    /// A failover from genesis key A to genesis key B: `/seal` opens the bucket's checkpoint,
+    /// still A's, as its trusted head under the genesis (not under B only), and signs the record
+    /// with B; records of both keys count in one scan from genesis.
+    #[test]
+    fn seals_follow_a_failover() {
+        let f = Fake::with_keys(
+            BootstrapPhase::TimestampAuthority,
+            vec![fast_key(41), fast_key(42)],
+        );
+        let ids: Vec<u32> = f.signers.iter().map(LogSigner::key_id).collect();
+        let record_key = |record: &[u8]| {
+            let record = SealRecord::from_bytes(record).unwrap();
+            let note = rpl_tlog::Note::from_bytes(record.note()).unwrap();
+            let lines: Vec<u32> = note
+                .signatures()
+                .iter()
+                .map(rpl_tlog::NoteSignature::id)
+                .collect();
+            assert_eq!(lines.len(), 1);
+            lines[0]
+        };
+        let a = f.seal(&f.body(4, ABC)).unwrap();
+        assert_eq!(record_key(&a.record), ids[0]);
+        // The failover: B is the secret; the bucket's checkpoint is still A's.
+        f.active.set(1);
+        let head = f.objects.borrow()["checkpoint"].clone();
+        let b = f.seal(&f.body(7, ABC)).unwrap();
+        assert_eq!(record_key(&b.record), ids[1]);
+        assert_ne!(
+            f.objects.borrow()["checkpoint"],
+            head,
+            "B's round published"
+        );
+        // A checkpoint signed by B now; a later seal still works.
+        let c = f.seal(&f.body(9, ABC)).unwrap();
+        assert_eq!(record_key(&c.record), ids[1]);
+        f.log.borrow_mut().append(b"later");
+        f.publish();
+        let scan = f.scan();
+        assert_eq!(scan.counted().len(), 3, "A's seal and B's both count");
+        assert_eq!(scan.alarms(), []);
+        // A key outside the genesis signing the head: refused, nothing appended.
+        let outside = LogSigner::with_binding(
+            f.policy.binding().clone(),
+            fast_key(43),
+            getrandom::rand_core::UnwrapErr(getrandom::SysRng),
+        );
+        let forged = outside
+            .sign_checkpoint(&f.log.borrow().checkpoint())
+            .unwrap();
+        f.objects.borrow_mut().insert("checkpoint".into(), forged);
+        assert_eq!(f.status(&f.body(10, ABC)), 500);
+        assert_eq!(f.appended.borrow().len(), 3, "nothing appended");
+    }
+
+    /// A failover on a stuck log: the seal was lost under key A (the bucket's checkpoint is
+    /// A's), and the secret is now key B. `/seal/nudge` opens A's checkpoint under the genesis
+    /// policy and appends the nudge; the next round is B's, and a larger seal under B follows
+    /// with no alarm.
+    #[test]
+    fn a_nudge_follows_a_failover() {
+        let f = Fake::with_keys(
+            BootstrapPhase::TimestampAuthority,
+            vec![fast_key(44), fast_key(45)],
+        );
+        let ids: Vec<u32> = f.signers.iter().map(LogSigner::key_id).collect();
+        let head_key = |f: &Fake| {
+            let note = rpl_tlog::Note::from_bytes(&f.objects.borrow()["checkpoint"]).unwrap();
+            let lines: Vec<u32> = note
+                .signatures()
+                .iter()
+                .map(rpl_tlog::NoteSignature::id)
+                .collect();
+            assert_eq!(lines.len(), 1);
+            lines[0]
+        };
+        let size = f.log.borrow().size();
+        f.lose_seal(size);
+        f.active.set(1);
+        assert_eq!(head_key(&f), ids[0], "the bucket's checkpoint is still A's");
+        let out = f.nudge().unwrap();
+        assert_eq!(out.record, rpl_tlog::seal::seal_nudge_entry(size));
+        assert_eq!(out.metadata.leaf_index, size);
+        assert_eq!(head_key(&f), ids[1], "the nudge's round is B's");
+        let sealed = f.seal(&f.body(size + 1, ABC)).unwrap();
+        f.log.borrow_mut().append(b"cover");
+        let scan = f.scan();
+        let counted: Vec<u64> = scan
+            .counted()
+            .iter()
+            .map(rpl_tlog::SealAttestedCheckpoint::leaf_index)
+            .collect();
+        assert_eq!(counted, [sealed.metadata.leaf_index]);
+        assert_eq!(scan.alarms(), []);
     }
 
     #[test]
@@ -1137,7 +1250,7 @@ mod tests {
         };
         f.objects.borrow_mut().insert(
             "checkpoint".into(),
-            f.signer.sign_checkpoint(&forged).unwrap(),
+            f.signer().sign_checkpoint(&forged).unwrap(),
         );
         assert_eq!(f.status(&f.body(4, ABC)), 500);
         f.objects.borrow_mut().insert("checkpoint".into(), saved);
@@ -1260,7 +1373,7 @@ mod tests {
         let f = Fake::new(BootstrapPhase::TimestampAuthority);
         let body = f.body(4, ABC);
         let req = SealRequest::from_bytes(&body).unwrap();
-        let len = req.record_len(f.signer.public_key().algorithm());
+        let len = req.record_len(f.signer().public_key().algorithm());
         let r = block_on(f.sealer(len - 1).seal(&body)).unwrap_err();
         assert_eq!(r.status, 413);
         assert_eq!(f.floor(), None);
@@ -1296,7 +1409,7 @@ mod tests {
         let log = f.log.borrow();
         let m = f
             .policy
-            .open(&f.signer.sign_checkpoint(&log.checkpoint()).unwrap())
+            .open(&f.signer().sign_checkpoint(&log.checkpoint()).unwrap())
             .unwrap();
         let mut tiles = TileSet::default();
         for (p, b) in log.tiles_for(log.size()) {
@@ -1414,7 +1527,7 @@ mod tests {
         let f = Fake::new(BootstrapPhase::TimestampAuthority);
         // An empty log (a size-0 checkpoint), as before the genesis is sequenced.
         let empty = rpl_tlog::memlog::MemLog::new(f.policy.origin());
-        let note = f.signer.sign_checkpoint(&empty.checkpoint()).unwrap();
+        let note = f.signer().sign_checkpoint(&empty.checkpoint()).unwrap();
         f.objects.borrow_mut().insert("checkpoint".into(), note);
         for floor in [None, Some("0"), Some("5")] {
             *f.floor.borrow_mut() = floor.map(str::to_owned);

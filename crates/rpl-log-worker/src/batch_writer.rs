@@ -235,8 +235,13 @@ pub(crate) mod tests {
 
     /// The embedded genesis with `key` as its only log key.
     pub(crate) fn genesis_with(key: &SigningKey) -> Genesis {
+        genesis_with_keys(&[key])
+    }
+
+    /// The embedded genesis with `keys` as its log keys, in order.
+    pub(crate) fn genesis_with_keys(keys: &[&SigningKey]) -> Genesis {
         let mut params = crate::GENESIS.params().clone();
-        params.log_keys = vec![key.public_key().clone()];
+        params.log_keys = keys.iter().map(|k| k.public_key().clone()).collect();
         Genesis::new(params).unwrap()
     }
 
@@ -289,6 +294,16 @@ pub(crate) mod tests {
         let key = fast_key(7);
         let genesis = genesis_with(&key);
         let signer = LogSigner::new(&genesis, key, rng()).unwrap();
+        fixture_under(genesis, signer, None)
+    }
+
+    /// A fixture under `genesis` writing with `signer`; the round's checkpoint is signed by
+    /// `checkpoint_signer` if given (else by `signer`).
+    fn fixture_under(
+        genesis: Genesis,
+        signer: LogSigner<TestRng>,
+        checkpoint_signer: Option<&LogSigner<TestRng>>,
+    ) -> Fixture {
         let policy = WitnessPolicy::from_genesis(&genesis).unwrap();
         let mut log = MemLog::new(genesis.origin());
         log.append(genesis.as_bytes());
@@ -299,7 +314,10 @@ pub(crate) mod tests {
         for (path, bytes) in log.tiles_for(NEW) {
             store.objects.borrow_mut().insert(path, bytes);
         }
-        let checkpoint = signer.sign_checkpoint(&log.checkpoint_at(NEW)).unwrap();
+        let checkpoint = checkpoint_signer
+            .unwrap_or(&signer)
+            .sign_checkpoint(&log.checkpoint_at(NEW))
+            .unwrap();
         let hashes = (OLD..NEW).map(|i| log.leaf_hash(i)).collect();
         Fixture {
             genesis,
@@ -411,6 +429,50 @@ pub(crate) mod tests {
         let f = fixture();
         let ok = object(&f.signer, &good, &f.hashes);
         assert_eq!(check_existing(&ok, &good, &f.hashes, &f.policy), Ok(()));
+    }
+
+    /// After a failover from genesis key A to genesis key B: a callback redelivered for a round
+    /// sequenced under A finds A's batch and keeps it (no re-check against B only); one whose
+    /// batch A never wrote (A's checkpoint, still pending) is signed by B, and opens under the
+    /// genesis. A key outside the genesis is still refused.
+    #[test]
+    fn receipt_batches_follow_a_failover() {
+        let (ka, kb) = (fast_key(31), fast_key(32));
+        let genesis = genesis_with_keys(&[&ka, &kb]);
+        let a = LogSigner::new(&genesis, ka, rng()).unwrap();
+        let b = LogSigner::new(&genesis, kb, rng()).unwrap();
+        let f = fixture_under(genesis.clone(), b, Some(&a));
+        let by_a = object(&a, &expected(&f), &f.hashes);
+        f.store
+            .objects
+            .borrow_mut()
+            .insert(batch_key(OLD), by_a.clone());
+        assert_eq!(run(&f, round(&f)), Ok(Outcome::AlreadyPresent));
+        assert_eq!(f.store.objects.borrow()[&batch_key(OLD)], by_a);
+        assert_eq!(*f.store.puts.borrow(), 0);
+
+        let b = LogSigner::new(&genesis, fast_key(32), rng()).unwrap();
+        let f = fixture_under(genesis, b, Some(&a));
+        assert_eq!(run(&f, round(&f)), Ok(Outcome::Written));
+        let obj = BatchObject::from_bytes(&f.store.objects.borrow()[&batch_key(OLD)]).unwrap();
+        assert_eq!(
+            ReceiptBatch::open(&obj.note, &f.policy).unwrap(),
+            expected(&f)
+        );
+        let note = Note::from_bytes(&obj.note).unwrap();
+        let ids: Vec<u32> = note
+            .signatures()
+            .iter()
+            .map(rpl_tlog::NoteSignature::id)
+            .collect();
+        assert_eq!(ids, [f.signer.key_id()], "signed by the active key B");
+        let rogue = LogSigner::with_binding(
+            LogBinding::rpl(f.genesis.origin(), f.genesis.pin()).unwrap(),
+            fast_key(33),
+            rng(),
+        );
+        let bad = object(&rogue, &expected(&f), &f.hashes);
+        assert!(check_existing(&bad, &expected(&f), &f.hashes, &f.policy).is_err());
     }
 
     #[test]

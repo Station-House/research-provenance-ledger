@@ -13,8 +13,11 @@
 //! ```
 //!
 //! - `origin`: the log's origin line and key name (`rpl_tlog::genesis` lists the rules).
-//! - `log_keys`: the log's composite keys, in order; `alg` is the `rpl-sig` code (1, 2 or 3)
-//!   and `public_key` the key's bytes in standard base64 with padding.
+//! - `log_keys`: the log's composite keys, in order; `alg` is the `rpl-sig` code and
+//!   `public_key` the key's bytes in standard base64 with padding. The genesis format allows
+//!   codes 1, 2 and 3, but `rpl-ops genesis` refuses any code but 1: the sequencer Worker loads
+//!   code-1 signing keys only, so a key of another code could never sign (a standby key of
+//!   code 2 or 3 would fail at failover, in an immutable genesis).
 //! - `witnesses`: optional (default empty); `alg` is `"subtree/v1"` (an ML-DSA-44 key, FIPS 204
 //!   `pkEncode`) or `"composite/<code>"` (reserved: a genesis may list one, but verifiers reject
 //!   it in this release); `key` is standard base64.
@@ -229,12 +232,22 @@ pub fn dev_placeholder_tsas() -> Vec<TsaJson> {
 /// placeholder authorities (`k_tsa = 3`, the SPEC minimum), no witnesses.
 #[must_use]
 pub fn dev_genesis_json(origin: &str, key: &PublicKey) -> GenesisJson {
+    dev_genesis_json_with_keys(origin, &[key])
+}
+
+/// [`dev_genesis_json`] with the log keys `keys`, in order (the active key first, then a
+/// standby key, as D61's genesis pins them).
+#[must_use]
+pub fn dev_genesis_json_with_keys(origin: &str, keys: &[&PublicKey]) -> GenesisJson {
     GenesisJson {
         origin: origin.to_owned(),
-        log_keys: vec![LogKeyJson {
-            alg: key.algorithm().code(),
-            public_key: BASE64_STANDARD.encode(key.as_bytes()),
-        }],
+        log_keys: keys
+            .iter()
+            .map(|key| LogKeyJson {
+                alg: key.algorithm().code(),
+                public_key: BASE64_STANDARD.encode(key.as_bytes()),
+            })
+            .collect(),
         witnesses: vec![],
         k: 0,
         timestamp_authorities: dev_placeholder_tsas(),
