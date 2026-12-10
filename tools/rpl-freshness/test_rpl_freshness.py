@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Tests of rpl_freshness.py against a fake log, a fake GitHub contents API and a fake webhook
+(no network). Run: python3 -I tools/rpl-freshness/test_rpl_freshness.py"""
+
+import base64
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rpl_freshness as f  # noqa: E402
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+VECTOR = os.path.join(ROOT, "crates", "rpl-tlog", "tests", "vectors", "entry-receipt-v1.txt")
+
+LOG = "https://rpl.example"
+ORIGIN = "rpl.example/log"
+API = "https://api.example"
+MIRROR = f"{API}/repos/owner/mirror/contents/checkpoint?ref=main"
+WEBHOOK = "https://hooks.slack.com/services/T000/B000/not-a-real-secret-0123456789"
+MIN = 60_000
+HOUR = 60 * MIN
+T0 = 1_796_943_600_000  # 2026-12-10T23:00:00Z
+
+
+def root(i):
+    return base64.b64encode(bytes([i]) * 32).decode()
+
+
+def checkpoint(size, r=1, origin=ORIGIN):
+    return f"{origin}\n{size}\n{root(r)}\n\n— {origin} AAAA\n".encode()
+
+
+def receipt(leaf, first, count, seq, origin=ORIGIN, p_mmd=HOUR):
+    return (
+        f"rpl-entry-receipt/v1\n{leaf}\n{root(9)}\n0\n\n"
+        f"rpl-receipt-batch/v1\n{origin}\n{first}\n{count}\n{root(8)}\n{seq}\n{seq + p_mmd}\n"
+        f"\n— {origin} AAAA\n"
+    ).encode()
+
+
+class FakeHttp:
+    """Routes: url -> list of responses ((status, body) or an exception), the last repeated."""
+
+    def __init__(self, routes):
+        self.routes = {k: list(v) for k, v in routes.items()}
+        self.gets = []
+        self.posts = []
+        self.post_status = 200
+
+    def get(self, url, headers):
+        self.gets.append((url, headers))
+        seq = self.routes.get(url)
+        if not seq:
+            return 404, b"not found\n"
+        r = seq.pop(0) if len(seq) > 1 else seq[0]
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    def post_json(self, url, payload):
+        self.posts.append((url, payload))
+        if isinstance(self.post_status, Exception):
+            raise self.post_status
+        return self.post_status, b"ok" if self.post_status == 200 else b"no_service"
+
+
+def world(log_size, mirror_size, seq=T0, mirror=None, log_root=1, mirror_root=1):
+    routes = {
+        f"{LOG}/checkpoint": [(200, checkpoint(log_size, log_root))],
+        MIRROR: mirror or [(200, checkpoint(mirror_size, mirror_root))],
+    }
+    if log_size > mirror_size:
+        routes[f"{LOG}/receipt/{mirror_size}"] = [
+            (200, receipt(mirror_size, mirror_size, log_size - mirror_size, seq))
+        ]
+    return FakeHttp(routes)
+
+
+class Runner:
+    def __init__(self, test):
+        self.dir = tempfile.TemporaryDirectory()
+        test.addCleanup(self.dir.cleanup)
+        self.state = os.path.join(self.dir.name, "state.json")
+        self.sleeps = []
+        self.out = ""
+
+    def run(self, http, now, webhook=WEBHOOK, extra=()):
+        env = {"RPL_SLACK_WEBHOOK_URL": webhook} if webhook else {}
+        argv = [
+            "--env", "production", "--log-url", LOG, "--mirror-repo", "owner/mirror",
+            "--github-api", API, "--state", self.state, "--now-ms", str(now), *extra,
+        ]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            status = f.main(argv, http=http, sleep=self.sleeps.append, environ=env)
+        self.out = buf.getvalue()
+        return status
+
+    def saved(self):
+        with open(self.state, encoding="utf-8") as fh:
+            return json.load(fh)
+
+
+def texts(http):
+    return [p["text"] for _, p in http.posts]
+
+
+class Parsing(unittest.TestCase):
+    def test_the_rpl_tlog_receipt_vector(self):
+        with open(VECTOR, encoding="utf-8") as fh:
+            line = next(l for l in fh if l.startswith("wire_receipt_base64:"))
+        r = f.parse_receipt(base64.b64decode(line.split(":", 1)[1].strip()))
+        self.assertEqual(r["leaf_index"], 6)
+        self.assertEqual((r["first_index"], r["count"]), (5, 3))
+        self.assertEqual(r["origin"], "example.org/rpl-vector-log")
+        self.assertGreater(r["merge_deadline"], r["sequenced_at"])
+
+    def test_checkpoints(self):
+        self.assertEqual(f.parse_checkpoint(checkpoint(12, 3)), (ORIGIN, 12, root(3)))
+        for bad in (b"", b"o\nx\n" + root(1).encode(), b"o\n012\n" + root(1).encode(),
+                    b"o\n1\nAAAA\n", b"\xff\n1\n"):
+            with self.assertRaises(f.ProbeError):
+                f.parse_checkpoint(bad)
+
+    def test_bad_receipts(self):
+        good = receipt(5, 5, 1, T0)
+        f.parse_receipt(good)
+        for bad in (b"", good.replace(b"rpl-entry", b"rpl-other"),
+                    receipt(7, 5, 2, T0), good.replace(b"\n\n", b"\n", 1)):
+            with self.assertRaises(f.ProbeError):
+                f.parse_receipt(bad)
+
+    def test_workflow_command_data(self):
+        self.assertEqual(f.command_data("a\n::add-mask::x%"), "a%0A::add-mask::x%25")
+        self.assertEqual(f.command_data("RPL x: y, z", prop=True), "RPL x%3A y%2C z")
+
+    def test_escape(self):
+        self.assertEqual(f.escape("<!channel> & <x|y>"), "&lt;!channel&gt; &amp; &lt;x|y&gt;")
+
+
+class Rules(unittest.TestCase):
+    def test_an_idle_log_never_alarms(self):
+        r = Runner(self)
+        for i in range(0, 48):
+            http = world(13, 13)
+            self.assertEqual(r.run(http, T0 + i * 15 * MIN), f.EXIT_OK)
+            self.assertEqual(http.posts, [])
+        self.assertEqual(r.saved()["alarms"], {})
+
+    def test_unsealed_entries_alarm_only_past_their_deadline(self):
+        r = Runner(self)
+        # Entries 13..14 sequenced at T0: within P_mmd, nothing.
+        for t in (T0 + 15 * MIN, T0 + 59 * MIN, T0 + HOUR):
+            http = world(15, 13, seq=T0)
+            self.assertEqual(r.run(http, t), f.EXIT_OK)
+            self.assertEqual(http.posts, [])
+        http = world(15, 13, seq=T0)
+        self.assertEqual(r.run(http, T0 + HOUR + 1), f.EXIT_ALARM)
+        [t] = texts(http)
+        self.assertIn("*FIRING* `unsealed-past-mmd`", t)
+        self.assertIn("2 entries from index 13 unsealed", t)
+        self.assertIn("0 min past its merge deadline 2026-12-11T00:00:00Z", t)
+        # Repeats: quiet, then STILL FIRING after the repeat window.
+        http = world(15, 13, seq=T0)
+        self.assertEqual(r.run(http, T0 + HOUR + 15 * MIN), f.EXIT_ALARM)
+        self.assertEqual(http.posts, [])
+        http = world(15, 13, seq=T0)
+        r.run(http, T0 + 7 * HOUR + 1)
+        self.assertIn("*STILL FIRING* `unsealed-past-mmd`: since 2026-12-11T00:00:00Z", texts(http)[0])
+        # The mirror catches up: CLEARED.
+        http = world(16, 16)
+        self.assertEqual(r.run(http, T0 + 8 * HOUR), f.EXIT_OK)
+        self.assertIn("*CLEARED* `unsealed-past-mmd`", texts(http)[0])
+        self.assertEqual(r.saved()["alarms"], {})
+
+    def test_early_margin(self):
+        r = Runner(self)
+        http = world(15, 13, seq=T0)
+        r.run(http, T0 + 31 * MIN, extra=["--early-minutes", "30"])
+        self.assertIn("29 min before its merge deadline", texts(http)[0])
+
+    def test_a_seal_mirrored_during_the_run_is_no_alarm(self):
+        r = Runner(self)
+        http = world(15, 13, seq=T0, mirror=[(200, checkpoint(13)), (200, checkpoint(16))])
+        self.assertEqual(r.run(http, T0 + 2 * HOUR), f.EXIT_OK)
+        self.assertEqual(http.posts, [])
+        # The mirror was read first: the log is never read before it.
+        self.assertEqual(http.gets[0][0], MIRROR)
+        self.assertEqual(http.gets[1][0], f"{LOG}/checkpoint")
+
+    def test_an_unreachable_log_alarms_on_the_second_run_and_clears(self):
+        r = Runner(self)
+        down = lambda: FakeHttp({f"{LOG}/checkpoint": [(503, b"")],  # noqa: E731
+                                 MIRROR: [(200, checkpoint(13))]})
+        http = down()
+        self.assertEqual(r.run(http, T0), f.EXIT_OK)
+        self.assertEqual(http.posts, [])
+        self.assertEqual(len(r.sleeps), f.ATTEMPTS - 1)  # retried within the run
+        http = down()
+        self.assertEqual(r.run(http, T0 + 15 * MIN), f.EXIT_ALARM)
+        self.assertIn("*FIRING* `log-unreachable`: 2 runs in a row", texts(http)[0])
+        self.assertIn("HTTP 503", texts(http)[0])
+        http = world(13, 13)
+        self.assertEqual(r.run(http, T0 + 30 * MIN), f.EXIT_OK)
+        self.assertIn("*CLEARED* `log-unreachable`", texts(http)[0])
+
+    def test_an_unreachable_log_keeps_an_unsealed_alarm(self):
+        r = Runner(self)
+        r.run(world(15, 13, seq=T0), T0 + 2 * HOUR)
+        http = FakeHttp({f"{LOG}/checkpoint": [OSError("down")], MIRROR: [(200, checkpoint(13))]})
+        r.run(http, T0 + 2 * HOUR + 15 * MIN)
+        self.assertEqual(http.posts, [])
+        self.assertIn("unsealed-past-mmd", r.saved()["alarms"])
+
+    def test_a_receipt_that_cant_be_read_counts_as_the_log_failing(self):
+        r = Runner(self)
+        bad = lambda: FakeHttp({f"{LOG}/checkpoint": [(200, checkpoint(15))],  # noqa: E731
+                                MIRROR: [(200, checkpoint(13))],
+                                f"{LOG}/receipt/13": [(503, b"")]})
+        self.assertEqual(r.run(bad(), T0 + 2 * HOUR), f.EXIT_OK)
+        http = bad()
+        self.assertEqual(r.run(http, T0 + 2 * HOUR + 15 * MIN), f.EXIT_ALARM)
+        self.assertIn("`log-unreachable`", texts(http)[0])
+        self.assertIn("the receipt of entry 13 can't be read: HTTP 503", texts(http)[0])
+
+    def test_client_errors_are_not_retried(self):
+        r = Runner(self)
+        r.run(FakeHttp({f"{LOG}/checkpoint": [(403, b"")], MIRROR: [(200, checkpoint(1))]}), T0)
+        self.assertEqual(r.sleeps, [])
+
+    def test_a_transient_error_is_retried(self):
+        r = Runner(self)
+        http = world(13, 13)
+        http.routes[f"{LOG}/checkpoint"] = [(502, b""), (200, checkpoint(13))]
+        self.assertEqual(r.run(http, T0), f.EXIT_OK)
+        self.assertEqual(r.sleeps, [f.BACKOFF_SECONDS[0]])
+        self.assertEqual(r.saved()["failures"]["log"], 0)
+
+    def test_an_unreadable_mirror(self):
+        r = Runner(self)
+        for i in range(2):
+            http = FakeHttp({f"{LOG}/checkpoint": [(200, checkpoint(13))],
+                             MIRROR: [(500, b"")]})
+            status = r.run(http, T0 + i * 15 * MIN)
+        self.assertEqual(status, f.EXIT_ALARM)
+        self.assertIn("`mirror-unreadable`", texts(http)[0])
+
+    def test_rollback_and_forks(self):
+        for http, kind in (
+            (world(12, 13), "log-behind-mirror"),
+            (world(13, 13, log_root=2), "fork"),
+            (FakeHttp({f"{LOG}/checkpoint": [(200, checkpoint(13, origin="other/log"))],
+                       MIRROR: [(200, checkpoint(13))]}), "fork"),
+        ):
+            r = Runner(self)
+            self.assertEqual(r.run(http, T0), f.EXIT_ALARM)
+            self.assertIn(f"*FIRING* `{kind}`", texts(http)[0])
+
+    def test_an_empty_mirror_uses_the_genesis_receipt(self):
+        r = Runner(self)
+        routes = {f"{LOG}/checkpoint": [(200, checkpoint(1))],
+                  f"{LOG}/receipt/0": [(200, receipt(0, 0, 1, T0))]}
+        self.assertEqual(r.run(FakeHttp(routes), T0 + 10 * MIN), f.EXIT_OK)
+        http = FakeHttp(routes)
+        self.assertEqual(r.run(http, T0 + HOUR + MIN), f.EXIT_ALARM)
+        self.assertIn("1 entry from index 0 unsealed", texts(http)[0])
+
+    def test_the_github_token_is_sent_to_the_api_only(self):
+        r = Runner(self)
+        http = world(13, 13)
+        argv = ["--env", "production", "--log-url", LOG, "--mirror-repo", "owner/mirror",
+                "--github-api", API, "--state", r.state, "--now-ms", str(T0)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            f.main(argv, http=http, sleep=r.sleeps.append,
+                   environ={"RPL_SLACK_WEBHOOK_URL": WEBHOOK, "GITHUB_TOKEN": "ghs_test"})
+        for url, headers in http.gets:
+            self.assertEqual("authorization" in headers, url.startswith(API), url)
+
+
+class Webhook(unittest.TestCase):
+    def test_no_webhook_posts_nothing_and_fails_and_posts_later(self):
+        r = Runner(self)
+        http = world(15, 13, seq=T0)
+        self.assertEqual(r.run(http, T0 + 2 * HOUR, webhook=""), f.EXIT_NO_WEBHOOK)
+        self.assertEqual(http.posts, [])
+        # Even with nothing to say, a missing webhook fails the run.
+        r2 = Runner(self)
+        self.assertEqual(r2.run(world(13, 13), T0, webhook=""), f.EXIT_NO_WEBHOOK)
+        self.assertIn("::error::RPL_SLACK_WEBHOOK_URL is not set", r2.out)
+        # Once set, the pending alarm posts.
+        http = world(15, 13, seq=T0)
+        self.assertEqual(r.run(http, T0 + 2 * HOUR + 15 * MIN), f.EXIT_ALARM)
+        self.assertIn("*FIRING* `unsealed-past-mmd`", texts(http)[0])
+
+    def test_a_failed_post_is_retried_next_run_and_never_shows_the_url(self):
+        r = Runner(self)
+        http = world(15, 13, seq=T0)
+        http.post_status = OSError(f"connection to {WEBHOOK} refused")
+        self.assertEqual(r.run(http, T0 + 2 * HOUR), f.EXIT_ERROR)
+        self.assertEqual(len(http.posts), 1)
+        self.assertIn("the Slack post failed: connection to <redacted> refused", r.out)
+        self.assertNotIn("not-a-real-secret", r.out)
+        http = world(15, 13, seq=T0)
+        self.assertEqual(r.run(http, T0 + 2 * HOUR + 15 * MIN), f.EXIT_ALARM)
+        self.assertIn("*FIRING*", texts(http)[0])
+
+    def test_slack_errors(self):
+        r = Runner(self)
+        http = world(15, 13, seq=T0)
+        http.post_status = 500
+        self.assertEqual(r.run(http, T0 + 2 * HOUR), f.EXIT_ERROR)
+        self.assertIn("::error title=RPL production%3A unsealed-past-mmd::", r.out)
+        self.assertIsNone(r.saved()["alarms"]["unsealed-past-mmd"]["last_posted_ms"])
+
+    def test_the_message_is_escaped_and_bounded(self):
+        cfg = type("C", (), {"env": "<prod>", "log_url": LOG})()
+        text = f.message(cfg, [("FIRING", "fork", "<!channel> " + "x" * 5000)])
+        self.assertTrue(text.startswith("[RPL &lt;prod&gt;] freshness check"))
+        self.assertNotIn("<!channel>", text)
+        self.assertLessEqual(len(text), 3500)
+
+    def test_dry_run(self):
+        r = Runner(self)
+        http = world(15, 13, seq=T0)
+        self.assertEqual(r.run(http, T0 + 2 * HOUR, webhook="", extra=["--dry-run"]), f.EXIT_ALARM)
+        self.assertEqual(http.posts, [])
+        self.assertIn("would post:", r.out)
+        self.assertFalse(os.path.exists(r.state))
+
+    def test_a_bad_state_file_starts_over(self):
+        r = Runner(self)
+        with open(r.state, "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        self.assertEqual(r.run(world(13, 13), T0), f.EXIT_OK)
+        self.assertEqual(r.saved()["version"], f.STATE_VERSION)
+
+
+if __name__ == "__main__":
+    unittest.main()
