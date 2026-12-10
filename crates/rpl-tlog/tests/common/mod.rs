@@ -7,6 +7,8 @@
 
 #![allow(dead_code)]
 
+pub mod tsa;
+
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use ml_dsa::{B32, ExpandedSigningKey, MlDsa44};
@@ -73,7 +75,7 @@ pub fn tsas() -> Vec<TimestampAuthority> {
     (0..3u8)
         .map(|i| TimestampAuthority {
             name: format!("tsa-{i}.example"),
-            cert_hash: [0x70 + i; 32],
+            pins: vec![[0x70 + i; 32]],
         })
         .collect()
 }
@@ -219,4 +221,21 @@ impl TestKeys {
             .open(&self.note(k, cp, cosigners, time_ms))
             .unwrap()
     }
+}
+
+/// Compares `got` with the vector file `tests/vectors/<name>`, or rewrites it when
+/// `RPL_REGEN_VECTORS=1`.
+pub fn check_vector(name: &str, got: &str) {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/vectors")
+        .join(name);
+    if std::env::var("RPL_REGEN_VECTORS").as_deref() == Ok("1") {
+        std::fs::write(&path, got).unwrap();
+        return;
+    }
+    let want = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        got, want,
+        "{name} differs; regenerate with RPL_REGEN_VECTORS=1 if intended"
+    );
 }

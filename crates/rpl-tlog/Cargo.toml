@@ -16,6 +16,8 @@ serde = ["dep:serde"]
 base64.workspace = true
 # The composite post-quantum signature (ML-DSA-87 + SLH-DSA) the log signs with (D51).
 rpl-sig = { path = "../rpl-sig", version = "0.1.0" }
+# RFC 3161 timestamp-token verification for the timestamp-authority phase (D48, D57).
+rpl-tsa = { path = "../rpl-tsa", version = "0.1.0" }
 serde = { workspace = true, optional = true }
 sha2.workspace = true
 signature.workspace = true
@@ -33,6 +35,10 @@ ed25519-dalek = "3.0.0"
 # ML-DSA-44 `subtree/v1` witness keys from fixed seeds (the version Azul's `tlog_cosignature` uses).
 ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc"] }
 rand = "0.10"
+# Signing TEST-ONLY RFC 3161 tokens with the fixture keys in tests/fixtures/tsa (tests/common/tsa.rs).
+der = { version = "0.8.3", default-features = false, features = ["alloc", "oid"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8"] }
+x509-cert = { version = "0.3.1", default-features = false }
 
 [lints]
 workspace = true

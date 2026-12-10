@@ -1486,14 +1486,17 @@ dependencies = [
 
 [[package]]
 name = "rpl-tlog"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
+ "der",
  "ed25519-dalek",
  "getrandom 0.4.4",
  "ml-dsa",
+ "p384",
  "rand 0.10.5",
  "rpl-sig",
+ "rpl-tsa",
  "serde",
  "sha2",
  "signature",
@@ -1503,6 +1506,7 @@ dependencies = [
  "tlog_core",
  "tlog_cosignature",
  "tlog_tiles",
+ "x509-cert",
 ]
 
 [[package]]

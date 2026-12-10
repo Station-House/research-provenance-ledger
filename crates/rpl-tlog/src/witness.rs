@@ -188,11 +188,15 @@ impl WitnessPolicy {
     /// - at least one log key, no duplicate key bytes, no shared signed-note key ID;
     /// - witness names valid (no control characters), distinct and not the origin, keys of the
     ///   right length; `k ≤ n`, and `2k > n` when `n > 0`;
-    /// - timestamp-authority names valid and distinct; `k_tsa = 0` with none, `3 ≤ k_tsa ≤ m`
-    ///   otherwise;
+    /// - timestamp-authority names valid and distinct, each with one to four pins, at most 64
+    ///   authorities; `k_tsa = 0` with none, `3 ≤ k_tsa ≤ m` otherwise;
     /// - the phase: `TimestampAuthority` needs authorities and no witnesses (`k = 0`),
     ///   `Witnessed` needs `k ≥ 1`, and `Unattested` needs `k = 0` and no authorities;
-    /// - witness keys and authority certificate hashes are pairwise distinct, across names.
+    /// - witness keys are pairwise distinct across names, and no authority certificate pin
+    ///   appears twice anywhere in the list.
+    ///
+    /// The signature is unchanged since v0.3; an engine passing `&[]` for the authorities
+    /// compiles as before.
     ///
     /// # Errors
     ///
@@ -269,7 +273,8 @@ impl WitnessPolicy {
         })
     }
 
-    /// The timestamp authorities (RFC 3161 token verification comes in a later release).
+    /// The timestamp authorities, each with one to four certificate pins; tokens are verified
+    /// against them by [`WitnessPolicy::attest_tsa`].
     #[must_use]
     pub fn timestamp_authorities(&self) -> &[TimestampAuthority] {
         &self.timestamp_authorities
@@ -505,7 +510,8 @@ impl CosignedCheckpoint {
         &self.ignored_signers
     }
 
-    /// The latest cosignature timestamp, or `None` with no cosignatures.
+    /// The latest cosignature timestamp (`T_late`, [`crate::time::latest_time`]), or `None` with
+    /// no cosignatures.
     ///
     /// With fewer than `k` compromised witnesses, at least one cosigner is honest, so this is no
     /// earlier than an honest witness's clock at cosigning: what [`crate::time`] relies on. Only
@@ -517,10 +523,9 @@ impl CosignedCheckpoint {
 
     /// The earliest cosignature timestamp, or `None` with no cosignatures.
     ///
-    /// With fewer than `k` compromised witnesses, at least one cosigner is honest, and its
-    /// timestamp is no earlier than this; so this (less the timestamp's rounding) is a lower bound
-    /// on when the checkpoint was cosigned that colluding witnesses can't push later. Accusations
-    /// rely on it ([`crate::receipt_status`]).
+    /// Since v0.4.0 accusations no longer use it: [`crate::receipt_status`] judges on the median
+    /// `T_ckpt` ([`crate::time::checkpoint_time`], D54), because one backdating witness could pull
+    /// the earliest time back and suppress every accusation.
     #[must_use]
     pub fn earliest_cosign_time(&self) -> Option<UnixMillis> {
         self.cosign_times.values().copied().min()
