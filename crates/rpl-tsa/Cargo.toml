@@ -1,0 +1,30 @@
+[package]
+name = "rpl-tsa"
+description = "Sans-I/O verifier for RFC 3161 timestamp tokens over transparency-log checkpoints, with pinned authority certificates and a post-quantum-era algorithm floor (RSA-3072+ or P-384)"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "README.md"
+
+[dependencies]
+base64.workspace = true
+cms = { version = "=0.3.0-rc.2", default-features = false }
+der = { version = "0.8.3", default-features = false, features = ["alloc", "derive", "oid"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
+rsa = { version = "0.10.0", default-features = false, features = ["encoding", "pkcs1v15"] }
+sha1 = { version = "0.11.0", default-features = false }
+sha2.workspace = true
+spki = { version = "0.8.1", default-features = false, features = ["alloc"] }
+thiserror.workspace = true
+x509-cert = { version = "0.3.1", default-features = false }
+
+[dev-dependencies]
+# TEST-ONLY signing of crafted tokens with the fixture keys (tests/common/mod.rs).
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8"] }
+rand = { version = "0.10", default-features = false, features = ["std_rng"] }
+
+[lints]
+workspace = true
