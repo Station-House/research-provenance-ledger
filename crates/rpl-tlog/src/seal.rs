@@ -23,9 +23,11 @@
 //!    consistency proof from `S` to a trusted checkpoint `M` that covers the record);
 //! 4. it carries at most `|P_tsa_list|` tokens, their SHA-256 hashes are pairwise distinct and
 //!    each equals the hash its signed note lists;
-//! 5. at least `P_k_tsa` distinct authorities verify under their pins, taking the **first valid
-//!    token per authority, by name** ([`rpl_tsa::attestations`], in the record's order); invalid
-//!    tokens, and further tokens of an authority already counted, are ignored.
+//! 5. at least `P_k_tsa` distinct authorities verify under their pins (of the policy's pin kind,
+//!    [`WitnessPolicy::tsa_pin_kind`]: issuing CAs for a format-3 genesis, signing certificates
+//!    for format 2), taking the **first valid token per authority, by name**
+//!    ([`rpl_tsa::attestations_with_pin_kind`], in the record's order); invalid tokens, and
+//!    further tokens of an authority already counted, are ignored.
 //!
 //! **Which records count.** Scanning valid seal records in log order, the first for a size is the
 //! one that counts, and each must name a size strictly larger than every earlier valid record's
@@ -410,8 +412,8 @@ pub enum SealError {
     #[error("the saved seal scan state is for another {0}")]
     ScanStateMismatch(&'static str),
     /// A saved scan state was reached under a policy with another digest
-    /// ([`WitnessPolicy::policy_digest`]: other log keys, timestamp authorities, pins, `k_tsa`
-    /// or phase): it is not resumed (the caller scans from leaf 0).
+    /// ([`WitnessPolicy::policy_digest`]: other log keys, timestamp authorities, pins or pin
+    /// kind, `k_tsa` or phase): it is not resumed (the caller scans from leaf 0).
     #[error("the saved seal scan state was reached under another policy")]
     ScanStatePolicyMismatch,
     /// [`SealScanner::state`] under a binding whose field (named) is longer than
@@ -855,8 +857,15 @@ impl SealRequest {
         let authorities = policy.timestamp_authorities();
         let mut out: Vec<TimeAttestation> = Vec::with_capacity(self.tokens.len());
         for (index, token) in self.tokens.iter().enumerate() {
-            let att = rpl_tsa::verify_token(token, &imprint, authorities, None)
-                .map_err(|error| SealError::InvalidToken { index, error })?;
+            let att = rpl_tsa::verify_token_with_pin_kind(
+                token,
+                &imprint,
+                authorities,
+                policy.tsa_pin_kind(),
+                None,
+                &[],
+            )
+            .map_err(|error| SealError::InvalidToken { index, error })?;
             if out.iter().any(|a| a.authority_name == att.authority_name) {
                 return Err(SealError::RepeatedAuthority {
                     index,
@@ -1066,10 +1075,11 @@ impl SealRecord {
     /// Rule 5: at least `P_k_tsa` authorities, the first valid token per authority. Not
     /// structural: tokens can stop verifying with no fault by the operator.
     fn attest(&self, policy: &WitnessPolicy) -> Result<Counted, SealError> {
-        let (attestations, ignored) = rpl_tsa::attestations(
+        let (attestations, ignored) = rpl_tsa::attestations_with_pin_kind(
             &self.tokens,
             &imprint(&self.checkpoint),
             policy.timestamp_authorities(),
+            policy.tsa_pin_kind(),
         );
         let need = usize::from(policy.k_tsa());
         if attestations.len() < need {

@@ -15,14 +15,21 @@
 //! timestamp-authority phase) are out of scope for this module and this release: a verifier is
 //! configured from the genesis alone.
 //!
-//! # Encoding (format 2)
+//! # Encoding (format 3, and format 2)
 //!
-//! All integers are big-endian. `str8` is a `u8` length followed by that many bytes; `bytes16` is
+//! Formats 2 and 3 have the same layout and differ only in the format byte and in what a
+//! timestamp authority's certificate hashes are of: in **format 3** (`0x03`,
+//! [`GENESIS_FORMAT_CA_PINS`], what [`Genesis::new`] encodes) each is the SHA-256 of a
+//! certificate of a CA that issues the authority's signing certificates (`rpl-tsa`'s
+//! [`rpl_tsa::PinKind::IssuingCa`]); in **format 2** (`0x02`, [`GENESIS_FORMAT`], D56) each is the
+//! SHA-256 of a signing certificate ([`rpl_tsa::PinKind::SigningCertificate`]). Format 2 still
+//! decodes, with its own meaning ([`Genesis::tsa_pin_kind`]), so an existing format-2 genesis
+//! keeps its pin and its verdicts. All integers are big-endian. `str8` is a `u8` length followed by that many bytes; `bytes16` is
 //! a `u16` length followed by that many bytes. The fields come in this order, with nothing
 //! before, between or after them:
 //!
 //! ```text
-//! u8       format                    = 0x02
+//! u8       format                    = 0x03 (0x02 for format 2)
 //! str8     origin                    1..=128 bytes
 //! u16      log key count             >= 1
 //!   per log key:
@@ -40,7 +47,8 @@
 //!   per authority:
 //!     str8     name
 //!     u8       pin count             1..=4
-//!     u8[32]   certificate hash      × pin count: SHA-256 of each signing certificate (DER)
+//!     u8[32]   certificate hash      × pin count: SHA-256 (DER) of each issuing CA's
+//!                                    certificate (format 3) or signing certificate (format 2)
 //! u16      k_tsa
 //! u8       bootstrap phase           1 = timestamp authority, 2 = witnessed
 //! ```
@@ -68,9 +76,12 @@
 //!   witnesses, `k ≤ n`, and `2k > n` when `n > 0` (so `k = 0` exactly when `n = 0`; SPEC §7.4).
 //! - Timestamp-authority names are 1 to 255 bytes of UTF-8 with no control characters, pairwise
 //!   distinct. Each authority has **one to four** pins ([`MAX_TSA_PINS`], D56), and no certificate
-//!   hash appears twice anywhere in the list, within one authority or across two. A token counts
-//!   for an authority if its signing certificate matches any of its pins, and the authority counts
-//!   once, by name. At most [`MAX_TSAS`] authorities (the most `rpl-tsa` verifies against). With
+//!   hash appears twice anywhere in the list, within one authority or across two, in either
+//!   format. A token counts for an authority if any of its pins is the token's issuing CA
+//!   (format 3: the CA, carried in the token, directly issued the signing certificate, as
+//!   `rpl-tsa` checks) or its signing certificate (format 2), and the authority counts once, by
+//!   name; a token whose valid issuers are pinned by two authorities counts for neither. At most
+//!   [`MAX_TSAS`] authorities (the most `rpl-tsa` verifies against). With
 //!   `m` authorities, `k_tsa = 0` when `m = 0`, and `3 ≤ k_tsa ≤ m` otherwise (`P_k_tsa ≥ 3` is a
 //!   SPEC hard bound, §7.5).
 //! - Each authority must be run by a different organisation (SPEC §7.2, D55). Code can't check
@@ -85,14 +96,22 @@
 use std::collections::BTreeSet;
 
 use rpl_sig::{Algorithm, PublicKey};
+use rpl_tsa::PinKind;
 use signed_note::KeyName;
 use thiserror::Error;
 use tlog_core::{Hash, record_hash, verify_inclusion_proof};
 
 use crate::{api::MAX_ENTRY_LEN, checkpoint::Checkpoint, composite};
 
-/// The genesis encoding's format byte (format 2; format 1 is retired and rejected).
+/// The format byte of **format 2** (D56): timestamp authorities pinned by signing certificate.
+/// Still decoded, with that meaning; [`Genesis::new`] encodes [`GENESIS_FORMAT_CA_PINS`]
+/// instead. (Its value is unchanged since 0.4.0, so code comparing a format byte with it keeps
+/// its meaning; format 1 is retired and rejected.)
 pub const GENESIS_FORMAT: u8 = 2;
+
+/// The format byte of **format 3**: timestamp authorities pinned by issuing CA, the format
+/// [`Genesis::new`] encodes.
+pub const GENESIS_FORMAT_CA_PINS: u8 = 3;
 
 /// The most certificate pins a timestamp authority can have (D56): `rpl-tsa`'s own limit.
 pub const MAX_TSA_PINS: usize = rpl_tsa::limits::MAX_PINS_PER_AUTHORITY;
@@ -177,14 +196,16 @@ pub struct GenesisWitness {
 }
 
 /// A timestamp authority as the genesis lists it (SPEC §7.2, §7.8, `P_tsa_list`): a name and one
-/// to four certificate pins (D56). It implements [`rpl_tsa::PinnedAuthority`], so `rpl-tsa`
+/// to four certificate pins (D56), of the kind the genesis's format says
+/// ([`Genesis::tsa_pin_kind`]). It implements [`rpl_tsa::PinnedAuthority`], so `rpl-tsa`
 /// verifies tokens against it directly, and a seal record's tokens are counted against the
 /// genesis's list ([`crate::seal`], D57).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimestampAuthority {
     /// The authority's name; the authority counts once by name.
     pub name: String,
-    /// SHA-256 of each of the authority's signing certificates (DER), one to [`MAX_TSA_PINS`].
+    /// SHA-256 (DER) of each of the authority's issuing CA certificates (format 3) or signing
+    /// certificates (format 2), one to [`MAX_TSA_PINS`].
     pub pins: Vec<[u8; 32]>,
 }
 
@@ -267,7 +288,7 @@ pub enum GenesisError {
     /// Bytes follow the encoding.
     #[error("trailing bytes after the genesis")]
     TrailingBytes,
-    /// The format byte isn't [`GENESIS_FORMAT`].
+    /// The format byte is neither [`GENESIS_FORMAT_CA_PINS`] nor [`GENESIS_FORMAT`].
     #[error("unsupported genesis format {0}")]
     UnsupportedFormat(u8),
     /// A field doesn't decode (an unknown code, a wrong length, invalid UTF-8, …).
@@ -282,6 +303,7 @@ pub enum GenesisError {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Genesis {
     params: GenesisParams,
+    tsa_pin_kind: PinKind,
     bytes: Vec<u8>,
     pin: Hash,
 }
@@ -436,8 +458,19 @@ fn put_count(out: &mut Vec<u8>, n: usize) -> Result<(), GenesisError> {
     Ok(())
 }
 
-fn encode(p: &GenesisParams) -> Result<Vec<u8>, GenesisError> {
-    let mut out = vec![GENESIS_FORMAT];
+/// The format byte for a pin kind.
+fn format_byte(kind: PinKind) -> Result<u8, GenesisError> {
+    match kind {
+        PinKind::IssuingCa => Ok(GENESIS_FORMAT_CA_PINS),
+        PinKind::SigningCertificate => Ok(GENESIS_FORMAT),
+        _ => Err(GenesisError::InvalidPolicy(
+            "no genesis format for this timestamp-authority pin kind",
+        )),
+    }
+}
+
+fn encode(p: &GenesisParams, kind: PinKind) -> Result<Vec<u8>, GenesisError> {
+    let mut out = vec![format_byte(kind)?];
     put_str8(&mut out, &p.origin)?;
     put_count(&mut out, p.log_keys.len())?;
     for key in &p.log_keys {
@@ -526,32 +559,44 @@ impl<'a> Reader<'a> {
 }
 
 impl Genesis {
-    /// Validates `params` and encodes them.
+    /// Validates `params` and encodes them in **format 3**: the timestamp authorities' pins are
+    /// their issuing CAs ([`PinKind::IssuingCa`]).
     ///
     /// # Errors
     ///
     /// [`GenesisError::InvalidPolicy`] if any rule in the [module documentation](self) fails.
     pub fn new(params: GenesisParams) -> Result<Self, GenesisError> {
-        validate(&params)?;
-        let bytes = encode(&params)?;
-        let pin = record_hash(&bytes);
-        Ok(Self { params, bytes, pin })
+        Self::with_kind(params, PinKind::IssuingCa)
     }
 
-    /// Decodes and validates a genesis entry.
+    fn with_kind(params: GenesisParams, tsa_pin_kind: PinKind) -> Result<Self, GenesisError> {
+        validate(&params)?;
+        let bytes = encode(&params, tsa_pin_kind)?;
+        let pin = record_hash(&bytes);
+        Ok(Self {
+            params,
+            tsa_pin_kind,
+            bytes,
+            pin,
+        })
+    }
+
+    /// Decodes and validates a genesis entry, in format 3 or format 2.
     ///
     /// # Errors
     ///
     /// [`GenesisError::UnsupportedFormat`], [`GenesisError::Truncated`],
-    /// [`GenesisError::TrailingBytes`] or [`GenesisError::Malformed`] if the bytes aren't a format-2
-    /// encoding (format 1 is retired: [`GenesisError::UnsupportedFormat`]), or
+    /// [`GenesisError::TrailingBytes`] or [`GenesisError::Malformed`] if the bytes aren't a format-3
+    /// or format-2 encoding (format 1 is retired: [`GenesisError::UnsupportedFormat`]), or
     /// [`GenesisError::InvalidPolicy`] if the genesis they encode is invalid.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, GenesisError> {
         let mut r = Reader { rest: bytes };
         let format = r.u8()?;
-        if format != GENESIS_FORMAT {
-            return Err(GenesisError::UnsupportedFormat(format));
-        }
+        let tsa_pin_kind = match format {
+            GENESIS_FORMAT_CA_PINS => PinKind::IssuingCa,
+            GENESIS_FORMAT => PinKind::SigningCertificate,
+            other => return Err(GenesisError::UnsupportedFormat(other)),
+        };
         if bytes.len() > MAX_ENTRY_LEN {
             return Err(GenesisError::InvalidPolicy(
                 "the genesis doesn't fit in one log entry",
@@ -610,15 +655,18 @@ impl Genesis {
         if !r.rest.is_empty() {
             return Err(GenesisError::TrailingBytes);
         }
-        let genesis = Self::new(GenesisParams {
-            origin,
-            log_keys,
-            witnesses,
-            k,
-            timestamp_authorities,
-            k_tsa,
-            bootstrap,
-        })?;
+        let genesis = Self::with_kind(
+            GenesisParams {
+                origin,
+                log_keys,
+                witnesses,
+                k,
+                timestamp_authorities,
+                k_tsa,
+                bootstrap,
+            },
+            tsa_pin_kind,
+        )?;
         // The encoding is canonical: decoding and re-encoding gives back the same bytes.
         if genesis.bytes != bytes {
             return Err(GenesisError::Malformed("non-canonical encoding"));
@@ -636,6 +684,21 @@ impl Genesis {
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// The format byte: [`GENESIS_FORMAT_CA_PINS`] (3) or [`GENESIS_FORMAT`] (2).
+    #[must_use]
+    pub fn format(&self) -> u8 {
+        self.bytes[0]
+    }
+
+    /// What the timestamp authorities' pins are hashes of: issuing CAs
+    /// ([`PinKind::IssuingCa`], format 3) or signing certificates
+    /// ([`PinKind::SigningCertificate`], format 2). [`crate::WitnessPolicy::from_genesis`] and so
+    /// seal-record verification use it.
+    #[must_use]
+    pub fn tsa_pin_kind(&self) -> PinKind {
+        self.tsa_pin_kind
     }
 
     /// The genesis pin: entry 0's `tlog-tiles` leaf hash, `SHA-256(0x00 ‖ to_bytes())`.

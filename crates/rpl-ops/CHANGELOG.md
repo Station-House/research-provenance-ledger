@@ -2,6 +2,21 @@
 
 Earlier versions are recorded in the repository's history.
 
+## 0.2.0 (2026-12-10)
+
+**Breaking** (hence 0.2.0): the genesis description's timestamp-authority field.
+
+### Changed
+
+- `genesis` and `dev-setup` write **genesis format 3** (`rpl-tlog` 0.5.1): each timestamp
+  authority is pinned by the CAs that issue its signing certificates. The JSON field is now
+  `ca_pins` (one to four SHA-256 hashes of issuing CA certificates, 64 hex digits each); the old
+  `pins` (signing certificates, format 2) is refused as an unknown field, so an old description
+  can't be read as CA pins by mistake. `genesis` prints the format.
+- **TEST-ONLY** `dev-setup --test-only-tsa-dir <dir>` pins the issuing CAs `<dir>/ca/*.cer` of
+  the fixture authorities (`crates/rpl-tlog/tests/fixtures/tsa/ca`), grouped and named as
+  before (`test-only-tsa-a` … `test-only-tsa-d`, `d` with two pins).
+
 ## 0.1.2 (2026-12-10)
 
 ### Added

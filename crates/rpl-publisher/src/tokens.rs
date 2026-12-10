@@ -3,11 +3,11 @@
 
 use futures_util::future::join_all;
 use rpl_tlog::{
-    Checkpoint, SealRequest, TimestampAuthority,
+    Checkpoint, SealRequest, TimestampAuthority, TsaPinKind,
     rpl_sig::Algorithm,
     rpl_tsa::{
         TimeAttestation, TimeStampRequest, TsaError, checkpoint_imprint, limits::MAX_RESPONSE_LEN,
-        token_from_response, verify_token,
+        token_from_response, verify_token_with_pin_kind,
     },
 };
 use thiserror::Error;
@@ -95,14 +95,14 @@ pub enum TokenError {
 }
 
 /// Asks one authority for a token over `checkpoint` and verifies it under that authority's
-/// pins, with the nonce sent.
+/// pins (of the genesis's kind, `pinned.1`), with the nonce sent.
 async fn fetch_one<H: Http, C: Clock, E: Entropy>(
     http: &H,
     clock: &C,
     entropy: &E,
     timeout_ms: u64,
     endpoint: &AuthorityEndpoint,
-    pinned: &TimestampAuthority,
+    pinned: (&TimestampAuthority, TsaPinKind),
     checkpoint: &Checkpoint,
 ) -> Result<FetchedToken, AuthorityFailure> {
     let mut nonce = [0u8; 16];
@@ -139,11 +139,13 @@ async fn fetch_one<H: Http, C: Clock, E: Entropy>(
     }
     let token = token_from_response(&response.body).map_err(AuthorityFailure::Invalid)?;
     let imprint = checkpoint_imprint(&checkpoint.origin, checkpoint.size, &checkpoint.root.0);
-    let attestation = verify_token(
+    let attestation = verify_token_with_pin_kind(
         &token,
         &imprint,
-        core::slice::from_ref(pinned),
+        core::slice::from_ref(pinned.0),
+        pinned.1,
         Some(&nonce),
+        &[],
     )
     .map_err(AuthorityFailure::Invalid)?;
     Ok(FetchedToken {
@@ -159,9 +161,10 @@ async fn fetch_one<H: Http, C: Clock, E: Entropy>(
 /// Each request is an RFC 3161 `TimeStampReq` over the checkpoint's canonical text
 /// ([`rpl_tlog::rpl_tsa::checkpoint_imprint`]) with a fresh random 16-byte nonce and `certReq`
 /// set, posted as `application/timestamp-query`. A response counts only if it is `200`, its
-/// token verifies under **that authority's own genesis pins** (so a token signed by another
-/// authority's certificate never counts for this one) and it carries the nonce sent. At most one
-/// token per authority is kept, and every failure is recorded with its reason.
+/// token verifies under **that authority's own genesis pins** (of the genesis's kind: issuing CAs
+/// for format 3, signing certificates for format 2; so a token another authority signed, or whose
+/// CA another authority's pin names, never counts for this one) and it carries the nonce sent.
+/// At most one token per authority is kept, and every failure is recorded with its reason.
 ///
 /// Then the size budget ([`fit_budget`]).
 ///
@@ -177,6 +180,7 @@ pub async fn fetch_tokens<H: Http, C: Clock, E: Entropy>(
     entropy: &E,
 ) -> Result<TokenSet, TokenError> {
     let genesis = config.log().genesis();
+    let kind = genesis.tsa_pin_kind();
     let timeout = config.options().tsa_timeout_ms;
     let requests = config.authorities().iter().filter_map(|endpoint| {
         let pinned = genesis
@@ -186,7 +190,16 @@ pub async fn fetch_tokens<H: Http, C: Clock, E: Entropy>(
         Some(async move {
             (
                 endpoint.name.clone(),
-                fetch_one(http, clock, entropy, timeout, endpoint, pinned, checkpoint).await,
+                fetch_one(
+                    http,
+                    clock,
+                    entropy,
+                    timeout,
+                    endpoint,
+                    (pinned, kind),
+                    checkpoint,
+                )
+                .await,
             )
         })
     });

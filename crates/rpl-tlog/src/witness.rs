@@ -27,6 +27,7 @@ use std::{
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use rpl_sig::Algorithm;
+use rpl_tsa::PinKind;
 use signed_note::{KeyName, Note, NoteError, NoteVerifier, SignatureType, compute_key_id};
 use thiserror::Error;
 use tlog_checkpoint::CheckpointText;
@@ -97,6 +98,7 @@ type VerifierKey = (KeyName, u32);
 pub struct WitnessPolicy {
     binding: LogBinding,
     timestamp_authorities: Vec<TimestampAuthority>,
+    tsa_pin_kind: PinKind,
     k_tsa: u16,
     origin: String,
     genesis_pin: Hash,
@@ -133,6 +135,17 @@ impl fmt::Debug for WitnessPolicy {
     }
 }
 
+/// The pin kind's code in [`WitnessPolicy::policy_digest`]: 1 signing certificate, 2 issuing
+/// CA, and 0 for a kind this release doesn't know (`PinKind` is non-exhaustive; no policy can
+/// hold one, since `rpl-tsa` defines every kind it verifies under).
+fn pin_kind_code(kind: PinKind) -> u8 {
+    match kind {
+        PinKind::SigningCertificate => 1,
+        PinKind::IssuingCa => 2,
+        _ => 0,
+    }
+}
+
 /// A `subtree/v1` verifier for a raw ML-DSA-44 public key, through Azul's own verifier-key parser.
 fn subtree_verifier(name: &KeyName, key: &[u8]) -> Result<SubtreeV1NoteVerifier, WitnessError> {
     let ty = [SignatureType::MlDsa44 as u8];
@@ -157,16 +170,19 @@ fn subtree_timestamp_millis(sig: &[u8]) -> Option<UnixMillis> {
 
 impl WitnessPolicy {
     /// The policy a log's RPL genesis pins: its composite log keys, its witnesses and `k`, all
-    /// bound to its origin and genesis pin under RPL's [`LogBinding::rpl`].
+    /// bound to its origin and genesis pin under RPL's [`LogBinding::rpl`], and its timestamp
+    /// authorities with the pin kind of its format ([`Genesis::tsa_pin_kind`]: issuing CAs for
+    /// format 3, signing certificates for format 2).
     ///
-    /// A thin wrapper over [`WitnessPolicy::from_parts`].
+    /// A thin wrapper over [`WitnessPolicy::from_parts`] and
+    /// [`WitnessPolicy::with_tsa_pin_kind`].
     ///
     /// # Errors
     ///
     /// As [`WitnessPolicy::from_parts`].
     pub fn from_genesis(genesis: &Genesis) -> Result<Self, WitnessError> {
         let p = genesis.params();
-        Self::from_parts(
+        Ok(Self::from_parts(
             LogBinding::rpl(genesis.origin(), genesis.pin())?,
             &p.log_keys,
             &p.witnesses,
@@ -174,7 +190,8 @@ impl WitnessPolicy {
             &p.timestamp_authorities,
             p.k_tsa,
             p.bootstrap,
-        )
+        )?
+        .with_tsa_pin_kind(genesis.tsa_pin_kind()))
     }
 
     /// A policy for any log run on this crate, whatever its leaf 0: the caller supplies the
@@ -196,8 +213,10 @@ impl WitnessPolicy {
     /// - witness keys are pairwise distinct across names, and no authority certificate pin
     ///   appears twice anywhere in the list.
     ///
-    /// The signature is unchanged since v0.3; an engine passing `&[]` for the authorities
-    /// compiles as before.
+    /// The timestamp authorities' pins are **signing certificates**
+    /// ([`PinKind::SigningCertificate`], as before v0.5.1); for issuing-CA pins (a format-3
+    /// genesis's kind) follow with [`WitnessPolicy::with_tsa_pin_kind`]. The signature is
+    /// unchanged since v0.3; an engine passing `&[]` for the authorities compiles as before.
     ///
     /// # Errors
     ///
@@ -271,6 +290,7 @@ impl WitnessPolicy {
             genesis_pin: binding.genesis_pin(),
             binding,
             timestamp_authorities: timestamp_authorities.to_vec(),
+            tsa_pin_kind: PinKind::SigningCertificate,
             k_tsa,
             origin,
             bootstrap,
@@ -294,6 +314,24 @@ impl WitnessPolicy {
     #[must_use]
     pub fn k_tsa(&self) -> u16 {
         self.k_tsa
+    }
+
+    /// What the timestamp authorities' pins are hashes of: issuing CAs
+    /// ([`PinKind::IssuingCa`]) or signing certificates ([`PinKind::SigningCertificate`]).
+    /// Seal records' tokens are verified under it.
+    #[must_use]
+    pub fn tsa_pin_kind(&self) -> PinKind {
+        self.tsa_pin_kind
+    }
+
+    /// This policy with its timestamp authorities' pins read as `kind`. The pin rules (one to
+    /// four per authority, none repeated within or across authorities) are the same for every
+    /// kind. [`WitnessPolicy::from_genesis`] sets the genesis's kind;
+    /// [`WitnessPolicy::from_parts`] starts with [`PinKind::SigningCertificate`].
+    #[must_use]
+    pub fn with_tsa_pin_kind(mut self, kind: PinKind) -> Self {
+        self.tsa_pin_kind = kind;
+        self
     }
 
     /// The binding every log signature is verified under.
@@ -341,7 +379,7 @@ impl WitnessPolicy {
     /// of `x` followed by `x`:
     ///
     /// ```text
-    /// "rpl-witness-policy-digest/v1\n"
+    /// "rpl-witness-policy-digest/v2\n"
     /// field(context prefix) field(key-ID domain) field(origin) genesis pin (32 bytes)
     /// u8 bootstrap phase (0 unattested, 1 timestamp authority, 2 witnessed)
     /// u64 log keys, then per log key in signed-note key-ID order:
@@ -351,7 +389,11 @@ impl WitnessPolicy {
     /// u64 timestamp authorities, then per authority in the policy's order:
     ///     field(name), u64 pins, each pin (32 bytes) in order
     /// u16 k_tsa
+    /// u8 timestamp-authority pin kind (1 signing certificate, 2 issuing CA)
     /// ```
+    ///
+    /// (v2, since v0.5.1, adds the pin kind, so a scan saved under one kind never resumes under
+    /// the other; v1 had no pin kind.)
     ///
     /// A witness is hashed by its name and signed-note key ID, not its key bytes, which the
     /// policy doesn't keep. A policy in the timestamp-authority phase, the only one a seal scan
@@ -364,7 +406,7 @@ impl WitnessPolicy {
             h.update(x);
         }
         let mut h = Sha256::new();
-        h.update(b"rpl-witness-policy-digest/v1\n");
+        h.update(b"rpl-witness-policy-digest/v2\n");
         field(&mut h, self.binding.ctx_prefix());
         field(&mut h, self.binding.key_id_domain());
         field(&mut h, self.binding.origin().as_bytes());
@@ -394,6 +436,7 @@ impl WitnessPolicy {
             }
         }
         h.update(self.k_tsa.to_be_bytes());
+        h.update([pin_kind_code(self.tsa_pin_kind)]);
         Hash(h.finalize().into())
     }
 

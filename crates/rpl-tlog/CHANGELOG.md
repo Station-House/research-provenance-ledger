@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.5.1 (2026-12-10)
+
+**Additive.** Timestamp authorities pinned by **issuing CA** (the D56 amendment, following the
+CTO's ruling to follow accepted practice). A leaf pin made authorities drop out: Microsoft
+serves several per-HSM signing certificates at once and replaces them, and leaves expire within
+one to two years, while no post-genesis `ParamChange` exists yet. An issuing CA lasts a decade or
+more.
+
+### Added
+
+- **Genesis format 3** (`GENESIS_FORMAT_CA_PINS = 3`): the layout of format 2 with format byte
+  `0x03`, each timestamp-authority pin the SHA-256 of an issuing CA certificate (one to four per
+  authority, none repeated within or across authorities, as in format 2). `Genesis::new` encodes
+  format 3. `Genesis::from_bytes` decodes format 3 and, unchanged, format 2, whose pins keep
+  their meaning (signing certificates). `Genesis::format()` and `Genesis::tsa_pin_kind()`
+  (`TsaPinKind`, a re-export of `rpl_tsa::PinKind`) say which. `GENESIS_FORMAT` keeps its
+  value 2 (format 2's byte), so code comparing format bytes with it is unaffected. A new vector,
+  `tests/vectors/genesis-v3.txt`; `genesis-v2.txt` and every other vector are unchanged.
+- `WitnessPolicy::tsa_pin_kind()` and `WitnessPolicy::with_tsa_pin_kind(kind)`.
+  `WitnessPolicy::from_genesis` takes the genesis's kind; `WitnessPolicy::from_parts` keeps its
+  signature and its behaviour (signing-certificate pins), and an engine passing `&[]` for the
+  authorities is unaffected.
+- Seal records (`SealRequest::check_for_append`, `SealRecord::verify`, the scanner) verify
+  tokens under the policy's pin kind (`rpl_tsa::verify_token_with_pin_kind`,
+  `rpl_tsa::attestations_with_pin_kind`). Under issuing-CA pins the CA must be in the token,
+  directly issue its signing certificate, and validate it as `rpl-tsa` 0.1.2 documents; a token
+  whose valid issuers are pinned by two authorities counts for neither.
+
+### Changed
+
+- `WitnessPolicy::policy_digest()` hashes `"rpl-witness-policy-digest/v2\n"` and, last, the pin
+  kind (1 signing certificate, 2 issuing CA), so a scan saved under one kind never resumes under
+  the other. Saved scan states from 0.5.0 aren't resumed anyway: the verifier versions differ
+  (`rpl-tsa` 0.1.2 also refuses a CA as a token's signer).
+- Requires `rpl-tsa` 0.1.2.
+- TEST-ONLY: the fixture authorities each have an issuing CA (`tests/fixtures/tsa/ca/`) and a
+  signing certificate it issued; `common::tsa::authorities` pins the CAs and `common::tsa::token`
+  carries both certificates. The earlier signing certificates moved to
+  `tests/fixtures/tsa/legacy/` (`legacy_authorities`, `legacy_token`, `legacy_genesis` for
+  format 2), byte-identical, so the seal-record vector is unchanged.
+
 ## 0.5.0 (2026-12-10)
 
 Resumable seal scans. A seal scan reads every entry of the log from leaf 0 (SPEC §7.2, D59), so

@@ -434,20 +434,23 @@ RPL_GENESIS_FILE=.dev/genesis.bin npx wrangler -e dev dev       # local only (Mi
   exists so the workspace builds and lints without a local setup. `rpl-ops dev-setup` writes a
   fresh key and matching genesis to `.dev/` and `.dev.vars`, all gitignored. The dev genesis is in
   the timestamp-authority phase with three **placeholder** authorities (`dev-placeholder-1` to
-  `-3`, one pin each, zero but for the last byte, since a genesis needs distinct pins), so
+  `-3`, one CA pin each, zero but for the last byte, since a genesis needs distinct pins), so
   `/seal` refuses every token; with `--test-only-tsa-dir` it pins the **TEST-ONLY** fixture
-  authorities of `rpl-tlog`'s tests instead, whose private keys are committed, and
+  authorities of `rpl-tlog`'s tests instead, by their issuing CAs (`ca/*.cer` in that
+  directory), whose signing keys are committed, and
   `cargo run -p rpl-tlog --example test_only_seal_request -- <checkpoint file> a,b,c` mints a
   TEST-ONLY seal request over a checkpoint fetched from `GET /checkpoint` (post it with
   `Authorization: Bearer $SEAL_TOKEN`). Never use either for a real log. `.dev.vars` holds
   `LOG_SIGNING_KEY`, `SUBMIT_TOKEN` and `SEAL_TOKEN`. Genesis
-  format 2 (`rpl-tlog` 0.4.0); regenerate `genesis.dev.bin` with
+  format 3 (`rpl-tlog` 0.5.1: timestamp authorities pinned by issuing CA); regenerate
+  `genesis.dev.bin` with
   `cargo run -p rpl-ops -- genesis --params crates/rpl-log-worker/genesis.dev.json --out
   crates/rpl-log-worker/genesis.dev.bin --force`.
 - **Transitive dependencies.** `rpl-tlog` depends on `rpl-tsa`, so the Worker's build includes
   the `RustCrypto` crates `rsa`, `p384`, `x509-cert` and `der`. `POST /seal` uses them in the
   timestamp-authority phase: the Sequencer verifies every token of a seal request
-  (`rpl_tlog::SealRequest::check_for_append`, through `rpl_tsa::verify_token`). Only a build
+  (`rpl_tlog::SealRequest::check_for_append`, through `rpl_tsa::verify_token_with_pin_kind`
+  under the genesis's pin kind: issuing CAs for format 3). Only a build
   for a witnessed-phase-only log could do without them (behind an `rpl-tlog` feature, if the
   bundle size ever matters).
 - **Stable Rust, `panic = abort`.** Azul builds with `--panic-unwind` and legacy exception

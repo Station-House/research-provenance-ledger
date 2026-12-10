@@ -1301,6 +1301,7 @@ fn policy_with(w: &World, authorities: &[TimestampAuthority], k_tsa: u16) -> Wit
         BootstrapPhase::TimestampAuthority,
     )
     .unwrap()
+    .with_tsa_pin_kind(rpl_tlog::TsaPinKind::IssuingCa)
 }
 
 /// The fixture authorities with `tsa-d`'s second pin (`d2`) distrusted.
@@ -1508,6 +1509,11 @@ fn the_policy_digest_binds_every_verdict_parameter() {
         ("another log key", other_key),
         ("a second log key", two_keys),
         ("another log", World::with("other.example/log", 71).policy),
+        (
+            "the pin kind",
+            policy_with(&w, &tsa::authorities(), 3)
+                .with_tsa_pin_kind(rpl_tlog::TsaPinKind::SigningCertificate),
+        ),
     ];
     for (what, p) in &digests {
         assert_ne!(p.policy_digest().0, d, "{what}");
