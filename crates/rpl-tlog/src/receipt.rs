@@ -720,7 +720,7 @@ pub enum ReceiptStatus {
 /// includes the receipted entry; if not, whether it is overdue (SPEC §7.1, §7.2, O9a, D54).
 ///
 /// `cp` is any attested seal ([`AttestedTimes`]): a witnessed [`crate::CosignedCheckpoint`], or,
-/// in the timestamp-authority phase, a seal verified through its seal record
+/// in the timestamp-authority phase, a seal counted by the log-order scan of seal records
 /// ([`crate::SealAttestedCheckpoint`], D57). [`ReceiptStatus::Overdue`] accuses the operator, so it
 /// is judged on the seal's **median** attestation time `T_ckpt`
 /// ([`crate::time::checkpoint_time`], the lower middle `t_{⌊(m−1)/2⌋}`), only when `cp` doesn't

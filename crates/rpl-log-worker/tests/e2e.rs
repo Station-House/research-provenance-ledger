@@ -643,17 +643,11 @@ async fn verify_seal(
     let seal = record
         .verify(index, &ctx.policy, &mirrored, &inclusion, &consistency)
         .expect("the seal record verifies");
+    // Valid and final, with three authorities; its times count only once the scan counts it
+    // (later_seal_and_scan).
     assert_eq!(seal.attestations().len(), 3);
-    let t_ckpt = checkpoint_time(&seal).unwrap();
-    assert_eq!(
-        latest_time(&seal),
-        Some(t_ckpt),
-        "three tokens minted in one second"
-    );
-    assert!(t_ckpt.abs_diff(now_millis()) < 120_000);
     println!(
-        "seal record {index} verifies against a checkpoint of size {}: T_ckpt {t_ckpt} ms, 3 \
-         authorities",
+        "seal record {index} is valid and final against a checkpoint of size {}: 3 authorities",
         head.size
     );
     entry
@@ -724,5 +718,17 @@ async fn later_seal_and_scan(
         .collect();
     assert_eq!(counted, [(sealed.size, index), (later.size, later_index)]);
     assert_eq!(scan.alarms(), []);
-    println!("the log's scan: seals (size, index) {counted:?} count, no alarms");
+    // Times come from the counted seals only.
+    let first = &scan.counted()[0];
+    let t_ckpt = checkpoint_time(first).unwrap();
+    assert_eq!(
+        latest_time(first),
+        Some(t_ckpt),
+        "three tokens minted in one second"
+    );
+    assert!(t_ckpt.abs_diff(now_millis()) < 120_000);
+    println!(
+        "the log's scan: seals (size, index) {counted:?} count, no alarms; the first's T_ckpt is \
+         {t_ckpt} ms"
+    );
 }

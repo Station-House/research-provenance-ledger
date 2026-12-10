@@ -29,22 +29,34 @@
 //!
 //! **Which records count.** Scanning valid seal records in log order, the first for a size is the
 //! one that counts, and each must name a size strictly larger than every earlier valid record's
-//! ([`SealScanner`]). Three kinds of record carrying a valid kind-3 signature are ignored and
-//! raise a [`SealAlarm`]: one with `size(S) = 0` or `size(S) > i`; one whose root is inconsistent
-//! with the log (judged on the log's own root at `size(S)`, proven against `M`); and one whose
-//! size is not above the largest size of an earlier valid record (whatever its tokens, since the
-//! sequencer never appends two kind-3 records with non-increasing sizes). Only the log key signs
-//! kind 3, so each is self-verifying evidence of operator misbehaviour. Any other invalid record
-//! (no valid kind-3 signature, malformed, or tokens that don't make it valid) is ignored without
-//! an alarm and doesn't move the floor. Seal records exist only in the timestamp-authority phase:
+//! ([`SealScanner`]). **`S` is a seal exactly when its record counts**, so relying parties scan
+//! the log's seal records in log order against a trusted checkpoint `M` (a verifier and a mirror
+//! already hold the tiles: [`SealScanner::scan_tiles`]) and take a seal's times only from the
+//! scan's [`SealAttestedCheckpoint`]. [`SealRecord::verify`] checks one record's validity and
+//! finality but returns a [`VerifiedSealRecord`], which has no [`crate::time::AttestedTimes`]:
+//! two valid records for one `S` carry different tokens, and parties that each took "a" valid
+//! record could reach different O3 or O9a verdicts. Agreement needs the counted one.
+//!
+//! **Alarms.** A record whose kind-3 signature verifies is the operator's, so every structural
+//! defect in it raises a [`SealAlarm`] and the record is ignored: a malformed record or note, a
+//! note naming another origin, `size(S) = 0` or `size(S) > i`, a root inconsistent with the log
+//! (judged on the log's own root at `size(S)`, proven against `M`), more tokens than
+//! `|P_tsa_list|`, duplicate tokens, a carried token that isn't the one its note lists, and a
+//! size not above the largest size of an earlier valid record (the sequencer never appends two
+//! kind-3 records with non-increasing sizes). A record without a valid kind-3 signature is
+//! ignored without an alarm (it proves nothing). A **structurally sound record whose tokens
+//! don't reach `P_k_tsa` valid authorities is ignored without an alarm** and doesn't move the
+//! floor: tokens can stop verifying with no fault by the operator (a stricter `rpl-tsa`, a
+//! compromised pin removed later). Seal records exist only in the timestamp-authority phase:
 //! every check here refuses a policy in another phase.
 //!
 //! **Finality.** A seal is final once a mirrored checkpoint `M` covers its record (`i <
 //! size(M)`). [`SealRecord::verify`] takes a trusted `M` (opened under the log's policy and checked
 //! against the mirror), the record's inclusion proof in `M` and the consistency proof from `S` to
-//! `M`: no full tree is needed.
+//! `M`: no full tree is needed to check one record. Deciding that it counts needs the earlier
+//! seal records, which the scan reads.
 //!
-//! **Times.** A verified seal, [`SealAttestedCheckpoint`], implements
+//! **Times.** A counted seal, [`SealAttestedCheckpoint`] (made only by the scan), implements
 //! [`crate::time::AttestedTimes`]: its attestation times are the `genTime`s of the counted
 //! tokens, one per authority, so [`crate::checkpoint_time`] (`T_ckpt`, the lower median, D54),
 //! [`crate::latest_time`] (`T_late`) and [`crate::receipt_status`] work on it unchanged. Tokens
@@ -864,14 +876,21 @@ impl SealRecord {
         Ok(())
     }
 
-    /// Rules 4 and 5: the token list, then the first valid token per authority.
-    fn count_tokens(&self, policy: &WitnessPolicy) -> Result<Counted, SealError> {
+    /// Rule 4: at most `|P_tsa_list|` tokens, pairwise distinct, each matching its signed hash.
+    /// Structural: the sequencer never appends a record that fails it.
+    fn check_token_structure(&self, policy: &WitnessPolicy) -> Result<(), SealError> {
         check_token_list(policy, &self.token_hashes)?;
         for (index, (token, h)) in self.tokens.iter().zip(&self.token_hashes).enumerate() {
             if token_hash(token) != *h {
                 return Err(SealError::TokenHashMismatch { index });
             }
         }
+        Ok(())
+    }
+
+    /// Rule 5: at least `P_k_tsa` authorities, the first valid token per authority. Not
+    /// structural: tokens can stop verifying with no fault by the operator.
+    fn attest(&self, policy: &WitnessPolicy) -> Result<Counted, SealError> {
         let (attestations, ignored) = rpl_tsa::attestations(
             &self.tokens,
             &imprint(&self.checkpoint),
@@ -890,13 +909,13 @@ impl SealRecord {
         })
     }
 
-    fn attested(
+    fn verified(
         &self,
         policy: &WitnessPolicy,
         leaf_index: LeafIndex,
         counted: Counted,
-    ) -> SealAttestedCheckpoint {
-        SealAttestedCheckpoint {
+    ) -> VerifiedSealRecord {
+        VerifiedSealRecord {
             checkpoint: self.checkpoint.clone(),
             binding: policy.binding().clone(),
             leaf_index,
@@ -912,10 +931,12 @@ impl SealRecord {
     /// its inclusion proof in `mirrored` and `consistency` the consistency proof from `S` to
     /// `mirrored` (O27).
     ///
-    /// Whether the record also **counts** (no earlier valid record names the same or a larger
-    /// size) needs every earlier seal record, in log order: [`SealScanner`] decides it. A
-    /// later valid record for a size that already has one is itself operator misbehaviour,
-    /// raised as a [`SealAlarm`] by the scan.
+    /// The result is a [`VerifiedSealRecord`], which deliberately does **not** implement
+    /// [`AttestedTimes`]: `S` is a seal only when its record **counts** (the first valid record
+    /// for its size, larger than every earlier valid record's), and only a log-order scan of
+    /// every earlier seal record ([`SealScanner`]) can tell. Two valid records for one `S` carry
+    /// different tokens, so relying parties that each took "a" valid record could reach
+    /// different `T_ckpt`-based verdicts (O3, O9a); agreement needs the counted one.
     ///
     /// # Errors
     ///
@@ -932,7 +953,7 @@ impl SealRecord {
         mirrored: &CosignedCheckpoint,
         inclusion: &[Hash],
         consistency: &[Hash],
-    ) -> Result<SealAttestedCheckpoint, SealError> {
+    ) -> Result<VerifiedSealRecord, SealError> {
         let head = trusted_head(policy, mirrored)?;
         check_origin(policy, &self.checkpoint)?;
         check_covered(head, leaf_index, &self.leaf_hash(), inclusion)?;
@@ -940,9 +961,33 @@ impl SealRecord {
             return Err(SealError::MissingLogSignature);
         }
         self.check_in_log(leaf_index, head, consistency)?;
-        let counted = self.count_tokens(policy)?;
-        Ok(self.attested(policy, leaf_index, counted))
+        self.check_token_structure(policy)?;
+        let counted = self.attest(policy)?;
+        Ok(self.verified(policy, leaf_index, counted))
     }
+}
+
+/// Whether a malformed seal record still carries a signed note with a valid kind-3 signature by
+/// the log key, found where the format puts it: after the magic, the token count, the lengths,
+/// the empty line and the tokens, to the end. The count, lengths and separator must parse (the
+/// note can't be found otherwise); nothing else is required of the note but that it parses as a
+/// signed note and one of its signature lines verifies over its text.
+fn signed_note_in(entry: &[u8], policy: &WitnessPolicy) -> bool {
+    let Some(body) = entry.strip_prefix(SEAL_RECORD_MAGIC) else {
+        return false;
+    };
+    let mut lines = Lines { rest: body };
+    let Ok(n) = lines.count("token count") else {
+        return false;
+    };
+    let Ok(lens) = lines.lengths(n) else {
+        return false;
+    };
+    let Ok((_, note)) = lines.tokens(&lens) else {
+        return false;
+    };
+    Note::from_bytes(note)
+        .is_ok_and(|note| policy.verify_log_note(&note, SignatureKind::SealRecord))
 }
 
 /// The trusted checkpoint `M`, after checking the phase and that `M` is this log's.
@@ -984,17 +1029,21 @@ struct Counted {
     ignored: Vec<(usize, TsaError)>,
 }
 
-/// A valid, final seal record's checkpoint `S` with its counted attestations: the
-/// timestamp-authority phase's attested seal (SPEC §7.2, D57).
+/// A seal record that is **valid** and **final** at its leaf index ([`SealRecord::verify`]):
+/// `S`'s checkpoint and the attestations its tokens make (the first valid token per authority).
 ///
-/// Made only by [`SealRecord::verify`] and [`SealScanner`]. It implements
-/// [`crate::time::AttestedTimes`] with the counted tokens' `genTime`s, one per authority, so
-/// [`crate::checkpoint_time`], [`crate::latest_time`], [`crate::time::committed_before`] and
-/// [`crate::receipt_status`] work on it as on a witnessed checkpoint. Its
-/// [`AttestedTimes::attested_checkpoint`] is `S`: entries past `size(S)` are covered by the
-/// mirrored checkpoint but not sealed by `S`.
+/// It does **not** implement [`AttestedTimes`], so it can't be passed to
+/// [`crate::checkpoint_time`] or [`crate::receipt_status`]: whether it **counts** for `S` needs
+/// the log-order scan ([`SealScanner`], whose [`SealAttestedCheckpoint`]s do). There is no way to
+/// turn one into the other outside the scan.
+///
+/// ```compile_fail
+/// fn t_ckpt(v: &rpl_tlog::seal::VerifiedSealRecord) -> Option<u64> {
+///     rpl_tlog::checkpoint_time(v) // VerifiedSealRecord isn't AttestedTimes
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SealAttestedCheckpoint {
+pub struct VerifiedSealRecord {
     checkpoint: Checkpoint,
     binding: LogBinding,
     leaf_index: LeafIndex,
@@ -1003,7 +1052,7 @@ pub struct SealAttestedCheckpoint {
     ignored_tokens: Vec<(usize, TsaError)>,
 }
 
-impl SealAttestedCheckpoint {
+impl VerifiedSealRecord {
     /// The sealed checkpoint `S`.
     #[must_use]
     pub fn checkpoint(&self) -> &Checkpoint {
@@ -1028,8 +1077,8 @@ impl SealAttestedCheckpoint {
         Hash(self.record_hash)
     }
 
-    /// The counted attestations: the first valid token per authority, in the order their
-    /// authorities first verified.
+    /// The attestations: the first valid token per authority, in the order their authorities
+    /// first verified.
     #[must_use]
     pub fn attestations(&self) -> &[TimeAttestation] {
         &self.attestations
@@ -1042,7 +1091,7 @@ impl SealAttestedCheckpoint {
         &self.ignored_tokens
     }
 
-    /// The counted `genTime`s by authority name.
+    /// The attested `genTime`s by authority name.
     #[must_use]
     pub fn times_by_authority(&self) -> BTreeMap<&str, UnixMillis> {
         self.attestations
@@ -1052,28 +1101,128 @@ impl SealAttestedCheckpoint {
     }
 }
 
+/// A seal that **counts**: the record the log-order scan counted for `S` (the first valid record
+/// for its size, larger than every earlier valid record's), with its attestations. The
+/// timestamp-authority phase's attested seal (SPEC §7.2, D57).
+///
+/// Made only by [`SealScanner`]. It implements [`crate::time::AttestedTimes`] with the counted
+/// tokens' `genTime`s, one per authority, so [`crate::checkpoint_time`], [`crate::latest_time`],
+/// [`crate::time::committed_before`] and [`crate::receipt_status`] work on it as on a witnessed
+/// checkpoint. Its [`AttestedTimes::attested_checkpoint`] is `S`: entries past `size(S)` are
+/// covered by the mirrored checkpoint but not sealed by `S`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealAttestedCheckpoint(VerifiedSealRecord);
+
+impl SealAttestedCheckpoint {
+    /// The counted record.
+    #[must_use]
+    pub fn record(&self) -> &VerifiedSealRecord {
+        &self.0
+    }
+
+    /// The sealed checkpoint `S`.
+    #[must_use]
+    pub fn checkpoint(&self) -> &Checkpoint {
+        &self.0.checkpoint
+    }
+
+    /// The counted seal record's leaf index.
+    #[must_use]
+    pub fn leaf_index(&self) -> LeafIndex {
+        self.0.leaf_index
+    }
+
+    /// The counted attestations (see [`VerifiedSealRecord::attestations`]).
+    #[must_use]
+    pub fn attestations(&self) -> &[TimeAttestation] {
+        &self.0.attestations
+    }
+
+    /// The counted `genTime`s by authority name.
+    #[must_use]
+    pub fn times_by_authority(&self) -> BTreeMap<&str, UnixMillis> {
+        self.0.times_by_authority()
+    }
+}
+
 impl AttestedTimes for SealAttestedCheckpoint {
     fn attestation_times_ms(&self) -> Vec<UnixMillis> {
-        let mut t: Vec<UnixMillis> = self.attestations.iter().map(|a| a.gen_time_ms).collect();
+        let mut t: Vec<UnixMillis> = self.0.attestations.iter().map(|a| a.gen_time_ms).collect();
         t.sort_unstable();
         t
     }
 
     fn attested_checkpoint(&self) -> &Checkpoint {
-        &self.checkpoint
+        &self.0.checkpoint
     }
 
     fn attested_binding(&self) -> &LogBinding {
-        &self.binding
+        &self.0.binding
     }
 }
 
-/// Self-verifying evidence of operator misbehaviour: a record that carries a valid kind-3
-/// signature by the log key, which the sequencer never appends. Each is ignored by the scan.
-/// With the record's bytes, its inclusion proof and the trusted checkpoint, anyone can check it.
+/// Evidence of operator misbehaviour: a seal record in the log with a valid kind-3 signature by
+/// the log key, which the sequencer would never have appended. Each is ignored by the scan. With
+/// the record's bytes, its inclusion proof and the trusted checkpoint, anyone can check it.
+///
+/// Most alarms are about what the kind-3 signature itself covers (the note text: `S`, the token
+/// count and hashes) and need nothing else. [`SealAlarm::TokenHashMismatch`] and
+/// [`SealAlarm::Malformed`] (outside the signed text) are about bytes the signature doesn't
+/// cover; they are attributable to the operator because the entry is in its log and the
+/// sequencer appends seal records only through `/seal` (it refuses `add-entry` bodies starting
+/// with [`SEAL_RECORD_PREFIX`]).
+///
+/// A record that is structurally fine but whose tokens don't reach `P_k_tsa` valid authorities
+/// is **not** an alarm ([`SealVerdict::Ignored`] with [`SealError::InsufficientAuthorities`]):
+/// tokens can stop verifying with no fault by the operator, for example under a stricter
+/// `rpl-tsa` or after a compromised pin is removed.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SealAlarm {
+    /// The record doesn't conform to `rpl-seal-record/v1` or `rpl-seal/v1`, yet its note's
+    /// kind-3 signature verifies.
+    Malformed {
+        /// The record's leaf index.
+        leaf_index: LeafIndex,
+        /// What is malformed.
+        reason: SealError,
+    },
+    /// The signed note names another origin than the log's.
+    OriginMismatch {
+        /// The record's leaf index.
+        leaf_index: LeafIndex,
+        /// The sealed checkpoint.
+        checkpoint: Checkpoint,
+    },
+    /// More tokens than authorities in `P_tsa_list`.
+    TooManyTokens {
+        /// The record's leaf index.
+        leaf_index: LeafIndex,
+        /// The sealed checkpoint.
+        checkpoint: Checkpoint,
+        /// The token count.
+        count: usize,
+        /// `|P_tsa_list|`.
+        max: usize,
+    },
+    /// Two tokens with the same hash.
+    DuplicateToken {
+        /// The record's leaf index.
+        leaf_index: LeafIndex,
+        /// The sealed checkpoint.
+        checkpoint: Checkpoint,
+        /// The later token's index.
+        index: usize,
+    },
+    /// A carried token isn't the one the signed note lists.
+    TokenHashMismatch {
+        /// The record's leaf index.
+        leaf_index: LeafIndex,
+        /// The sealed checkpoint.
+        checkpoint: Checkpoint,
+        /// The token's index.
+        index: usize,
+    },
     /// `size(S) = 0` or `size(S) > i`: a seal of a tree the record isn't in.
     SizeOutOfRange {
         /// The record's leaf index.
@@ -1117,8 +1266,10 @@ pub enum SealVerdict {
     /// A valid record that counts: the first valid one for its size, larger than every earlier
     /// valid record's.
     Counted(Box<SealAttestedCheckpoint>),
-    /// Not a valid seal record (malformed, not signed with kind 3 by the log key, or its tokens
-    /// don't make it valid). Ignored; it doesn't move the floor and proves nothing.
+    /// Not counted, and no evidence: no valid kind-3 signature by the log key (or none that can
+    /// be found), or, with [`SealError::InsufficientAuthorities`], a structurally sound record
+    /// whose tokens don't reach `P_k_tsa` valid authorities (no fault by the operator is implied;
+    /// see [`SealAlarm`]). It doesn't move the floor.
     Ignored(SealError),
     /// Signed with kind 3 by the log key, but not counted: evidence of operator misbehaviour.
     Alarm(SealAlarm),
@@ -1235,18 +1386,29 @@ impl<'p> SealScanner<'p> {
     ) -> Result<SealVerdict, E> {
         let record = match SealRecord::from_bytes(entry) {
             Ok(r) => r,
-            Err(e) => return Ok(SealVerdict::Ignored(e)),
+            Err(e) => {
+                return Ok(if signed_note_in(entry, self.policy) {
+                    self.alarm(SealAlarm::Malformed {
+                        leaf_index,
+                        reason: e,
+                    })
+                } else {
+                    SealVerdict::Ignored(e)
+                });
+            }
         };
-        if let Err(e) = check_origin(self.policy, &record.checkpoint) {
-            return Ok(SealVerdict::Ignored(e));
-        }
         if !record.signature_verifies(self.policy) {
             return Ok(SealVerdict::Ignored(SealError::MissingLogSignature));
         }
-        // From here on the log key signed it: every refusal below is evidence.
+        // From here on the log key signed it: every structural refusal below is evidence.
         let checkpoint = record.checkpoint.clone();
         let size = checkpoint.size;
-        let alarm = if size == 0 || size > leaf_index {
+        let structural = if check_origin(self.policy, &checkpoint).is_err() {
+            Some(SealAlarm::OriginMismatch {
+                leaf_index,
+                checkpoint: checkpoint.clone(),
+            })
+        } else if size == 0 || size > leaf_index {
             Some(SealAlarm::SizeOutOfRange {
                 leaf_index,
                 checkpoint: checkpoint.clone(),
@@ -1256,8 +1418,30 @@ impl<'p> SealScanner<'p> {
                 leaf_index,
                 checkpoint: checkpoint.clone(),
             })
-        } else if size <= self.floor {
-            Some(match self.counted_at.get(&size) {
+        } else {
+            match record.check_token_structure(self.policy) {
+                Ok(()) => None,
+                Err(SealError::TooManyTokens { count, max }) => Some(SealAlarm::TooManyTokens {
+                    leaf_index,
+                    checkpoint: checkpoint.clone(),
+                    count,
+                    max,
+                }),
+                Err(SealError::DuplicateToken { index }) => Some(SealAlarm::DuplicateToken {
+                    leaf_index,
+                    checkpoint: checkpoint.clone(),
+                    index,
+                }),
+                Err(SealError::TokenHashMismatch { index }) => Some(SealAlarm::TokenHashMismatch {
+                    leaf_index,
+                    checkpoint: checkpoint.clone(),
+                    index,
+                }),
+                Err(reason) => Some(SealAlarm::Malformed { leaf_index, reason }),
+            }
+        };
+        let alarm = structural.or_else(|| {
+            (size <= self.floor).then(|| match self.counted_at.get(&size) {
                 Some(&counted_at) => SealAlarm::DuplicateSize {
                     leaf_index,
                     checkpoint: checkpoint.clone(),
@@ -1269,16 +1453,16 @@ impl<'p> SealScanner<'p> {
                     floor: self.floor,
                 },
             })
-        } else {
-            None
-        };
+        });
         if let Some(a) = alarm {
-            self.alarms.push(a.clone());
-            return Ok(SealVerdict::Alarm(a));
+            return Ok(self.alarm(a));
         }
-        Ok(match record.count_tokens(self.policy) {
+        // Structurally sound and in order: whether it counts now depends only on its tokens,
+        // which can fail with no fault by the operator (no alarm).
+        Ok(match record.attest(self.policy) {
             Ok(counted) => {
-                let seal = record.attested(self.policy, leaf_index, counted);
+                let seal =
+                    SealAttestedCheckpoint(record.verified(self.policy, leaf_index, counted));
                 self.floor = size;
                 self.counted_at.insert(size, leaf_index);
                 self.counted.push(seal.clone());
@@ -1286,6 +1470,11 @@ impl<'p> SealScanner<'p> {
             }
             Err(e) => SealVerdict::Ignored(e),
         })
+    }
+
+    fn alarm(&mut self, a: SealAlarm) -> SealVerdict {
+        self.alarms.push(a.clone());
+        SealVerdict::Alarm(a)
     }
 
     /// The counted seals so far, in log order (so in strictly increasing size).
@@ -1311,14 +1500,14 @@ impl<'p> SealScanner<'p> {
     pub fn seal_for(&self, size: u64) -> Option<&SealAttestedCheckpoint> {
         self.counted_at
             .get(&size)
-            .and_then(|i| self.counted.iter().find(|s| s.leaf_index == *i))
+            .and_then(|i| self.counted.iter().find(|s| s.leaf_index() == *i))
     }
 
     /// The first counted seal that includes leaf `index` (`index < size(S)`): the seal whose
     /// times are an entry's `T_ckpt` and `T_late` (SPEC §7.2, D53).
     #[must_use]
     pub fn first_seal_including(&self, index: LeafIndex) -> Option<&SealAttestedCheckpoint> {
-        self.counted.iter().find(|s| index < s.checkpoint.size)
+        self.counted.iter().find(|s| index < s.checkpoint().size)
     }
 
     /// Scans every entry of the trusted checkpoint `mirrored` from `tiles`: the entries are read

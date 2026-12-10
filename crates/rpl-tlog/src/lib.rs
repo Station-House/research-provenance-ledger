@@ -95,7 +95,8 @@ pub use receipt::{
 pub use rpl_sig;
 pub use rpl_tsa;
 pub use seal::{
-    SealAlarm, SealAttestedCheckpoint, SealError, SealRecord, SealRequest, SealScanner, SealVerdict,
+    SealAlarm, SealAttestedCheckpoint, SealError, SealRecord, SealRequest, SealScanner,
+    SealVerdict, VerifiedSealRecord,
 };
 pub use signed_note::{KeyName, Note, NoteError, NoteSignature, NoteSigner, NoteVerifier};
 pub use tiles::TileError;

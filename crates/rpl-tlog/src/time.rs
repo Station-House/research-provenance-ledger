@@ -1,7 +1,7 @@
 //! What an attested seal proves about time (SPEC §7.2, O3, O23, D47, D54).
 //!
 //! A seal's **attestations** are its witnesses' cosignature timestamps ([`CosignedCheckpoint`])
-//! or, in the timestamp-authority phase, the `genTime`s of the RFC 3161 tokens counted in its
+//! or, in the timestamp-authority phase, the `genTime`s of the RFC 3161 tokens of its counted
 //! seal record, one per authority ([`crate::seal::SealAttestedCheckpoint`], D57). Both are whole
 //! seconds, held as Unix milliseconds. Every function here takes any implementor of the sealed
 //! trait [`AttestedTimes`].
@@ -32,7 +32,8 @@ mod sealed {
 }
 
 /// A verified checkpoint with time attestations: a witnessed [`CosignedCheckpoint`], or a seal
-/// verified through its seal record ([`crate::seal::SealAttestedCheckpoint`], D57). Sealed: only
+/// counted by the log-order scan of seal records ([`crate::seal::SealAttestedCheckpoint`], D57;
+/// a merely valid record, [`crate::seal::VerifiedSealRecord`], has no times). Sealed: only
 /// this crate's verified types
 /// implement it, so no caller can pass arbitrary times to [`checkpoint_time`],
 /// [`committed_before`] or [`crate::receipt_status`].

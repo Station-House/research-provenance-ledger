@@ -24,15 +24,23 @@ already `#[non_exhaustive]`, so its new variant isn't a breaking change).
     root consistent with the log, at most `|P_tsa_list|` distinct tokens matching their signed
     hashes, at least `P_k_tsa` authorities taking the first valid token per authority) and
     finality (a trusted checkpoint `M` covering the record, with the record's inclusion proof
-    and the consistency proof from `S` to `M`; no full tree);
-  - `SealAttestedCheckpoint`, which implements `AttestedTimes` with the counted tokens'
-    `genTime`s (one per authority), so `checkpoint_time`, `latest_time`, `committed_before` and
-    `receipt_status` work on it unchanged;
+    and the consistency proof from `S` to `M`; no full tree). It returns a
+    `VerifiedSealRecord`, which deliberately does **not** implement `AttestedTimes`: `S` is a
+    seal only when its record counts, which only the log-order scan can decide;
   - `SealScanner` (with `scan_tiles`): the log-order scan deciding which records count (the
-    first valid record per size, sizes strictly increasing) and raising `SealAlarm`s, the
-    self-verifying evidence of operator misbehaviour: a kind-3 record with `size(S)` 0 or past
-    its own index, one whose root isn't the log's (judged only on a root proven to be the log's),
-    and a later record for the same or a smaller size; `SealVerdict`, `ScanError`;
+    first valid record per size, sizes strictly increasing). Its counted seals,
+    `SealAttestedCheckpoint` (made only by the scan), implement `AttestedTimes` with the counted
+    tokens' `genTime`s (one per authority), so `checkpoint_time`, `latest_time`,
+    `committed_before` and `receipt_status` work on them unchanged. Relying parties scan seal
+    records in log order and take times only from the scan;
+  - `SealAlarm`, raised for every structural defect in a record whose kind-3 signature
+    verifies: malformed (record framing or note), another origin, `size(S)` 0 or past its own
+    index, a root that isn't the log's (judged only on a root proven to be the log's), more
+    tokens than `|P_tsa_list|`, duplicate tokens, a carried token that isn't the one its note
+    lists, and a size not above an earlier valid record's. A structurally sound record whose
+    tokens don't reach `P_k_tsa` is ignored without an alarm (`SealVerdict::Ignored` with
+    `SealError::InsufficientAuthorities`): tokens can stop verifying with no fault by the
+    operator. `SealVerdict`, `ScanError`;
   - `is_reserved_entry` and `SEAL_RECORD_PREFIX` (`"rpl-seal-record/"`): what the sequencer's
     `add-entry` refuses, so only `/seal` appends seal records.
 - `SignatureKind::SealRecord` (kind 3); `WitnessPolicy` verifies kind-3 notes.
@@ -48,8 +56,9 @@ already `#[non_exhaustive]`, so its new variant isn't a breaking change).
 
 None needed. To use seal records: a verifier in the timestamp-authority phase scans the log's
 seal records with `SealScanner` (or verifies one with `SealRecord::verify` and a covering
-checkpoint), and passes the resulting `SealAttestedCheckpoint` wherever a witnessed
-`CosignedCheckpoint` went before (`checkpoint_time`, `receipt_status`, …). A sequencer refuses
+checkpoint, which shows validity and finality only), and passes the scan's counted
+`SealAttestedCheckpoint` wherever a witnessed `CosignedCheckpoint` went before
+(`checkpoint_time`, `receipt_status`, …). A sequencer refuses
 `add-entry` bodies for which `seal::is_reserved_entry` holds.
 
 ### Not in this release
