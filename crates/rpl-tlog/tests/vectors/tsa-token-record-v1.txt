@@ -1,0 +1,12 @@
+# rpl-tlog rpl-tsa-token/v1 token record test vector. See crates/rpl-tlog/src/tsa.rs.
+# The token is a placeholder DER value (not a real timestamp token): the vector pins the
+# record layout, not token verification.
+
+origin: example.org/rpl-vector-log
+size: 42
+root_base64: WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo=
+authority: tsa.example
+token_hex: 3003020101
+record_hex: 72706c2d7473612d746f6b656e2f76310a6578616d706c652e6f72672f72706c2d766563746f722d6c6f670a34320a576c7061576c7061576c7061576c7061576c7061576c7061576c7061576c7061576c7061576c7061576c6f3d0a7473612e6578616d706c650a0a3003020101
+record_base64: cnBsLXRzYS10b2tlbi92MQpleGFtcGxlLm9yZy9ycGwtdmVjdG9yLWxvZwo0MgpXbHBhV2xwYVdscGFXbHBhV2xwYVdscGFXbHBhV2xwYVdscGFXbHBhV2xvPQp0c2EuZXhhbXBsZQoKMAMCAQE=
+leaf_hash: 6a38b92812e7f9efa9347cd01b47ce459d4aabedaf11c4f437e7bf632bfe5fa0
