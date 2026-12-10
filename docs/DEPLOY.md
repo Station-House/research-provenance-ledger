@@ -89,9 +89,8 @@ creates it.
    `wlog`, `wpub` and `walert` run the pinned wrangler as if started in that Worker's directory,
    so it reads that Worker's `wrangler.jsonc` and runs its build there; `wr` runs it from
    wherever you are (run it from the repository root, which has no `wrangler.jsonc`). All four
-   refuse to run until `CLOUDFLARE_ACCOUNT_ID` is set (step 0.3). `walert`'s directory is the
-   alert Worker's crate from the `rust/alerting` pull request; if it lands elsewhere, use that
-   path. The `staging` and `production` builds refuse to run while `RPL_CONFIG_FILE`,
+   refuse to run until `CLOUDFLARE_ACCOUNT_ID` is set (step 0.3). `walert`'s directory,
+   `crates/rpl-alert-worker`, comes with the `rust/alerting` pull request. The `staging` and `production` builds refuse to run while `RPL_CONFIG_FILE`,
    `RPL_PUBLISHER_CONFIG_FILE` or `RPL_GENESIS_FILE` is set (local development's overrides), so
    the `unset` above is also enforced.
 
@@ -199,16 +198,23 @@ creates it.
    in this repository, `.github/workflows/rpl-freshness.yml` (same pull request), that pages
    when the production log is unreachable or leaves entries unsealed past `P_mmd`, so an outage
    of the Workers or of the cron still pages. Both post through the CTO's Slack **incoming
-   webhook** **[Slack: creates]**; its URL is a secret: keep it out of files, history and chat,
-   and paste it at each prompt below. **[GH: changes]** the repository secret the workflow reads
-   (needs `rust/alerting` merged, or about to be: without the secret the workflow fails visibly
-   and posts nothing):
+   webhook** **[Slack: creates]**; its URL (it starts with `https://hooks.slack.com/services/`;
+   the alert Worker posts nothing to any other) is a secret: keep it out of files, history and
+   chat, and paste it at each prompt below. **[GH: changes]** the repository secret the workflow
+   reads, and the repository variable that turns its schedule on (needs `rust/alerting` merged,
+   or about to be: without the secret the workflow fails visibly and posts nothing):
 
    ```sh
    gh secret set RPL_SLACK_WEBHOOK_URL --repo Station-House/research-provenance-ledger
    #   paste the webhook URL at the prompt
-   gh secret list --repo Station-House/research-provenance-ledger   # RPL_SLACK_WEBHOOK_URL
+   gh variable set RPL_FRESHNESS_SCHEDULE --body on --repo Station-House/research-provenance-ledger
+   gh secret list --repo Station-House/research-provenance-ledger     # RPL_SLACK_WEBHOOK_URL
+   gh variable list --repo Station-House/research-provenance-ledger   # RPL_FRESHNESS_SCHEDULE on
    ```
+
+   `docs/ALERTING.md` (from `rust/alerting`) is the alerting design: what pages, the
+   de-duplication, the freshness rule and its own deploy order. Where it and this runbook
+   differ, stop and reconcile them before going on.
 
 ## Staging
 
@@ -269,9 +275,10 @@ repository). They are throwaway keys: never the production keys, never in git.
 > has it.
 
 The log and the publisher name `rpl-alert-staging` as their Tail Worker (`tail_consumers` in
-their `wrangler.jsonc`), so it is deployed first: a producer is never deployed naming a Tail
-Worker that doesn't exist yet. **[CF: creates]** the Worker (no route), then at once
-**[CF: changes]** its secret:
+their `wrangler.jsonc`), so it is deployed first: a producer can't be deployed naming a Tail
+Worker that doesn't exist yet. **[CF: creates]** the Worker (no route, no `workers.dev` URL) and
+its one Durable Object class (`AlertState`, the de-duplication state, created by its migration
+`v1`; nothing to create beforehand: no KV, no bucket), then at once **[CF: changes]** its secret:
 
 ```sh
 walert deploy -e staging
@@ -279,8 +286,8 @@ walert secret put SLACK_WEBHOOK_URL -e staging     # paste the webhook URL at th
 walert secret list -e staging                       # SLACK_WEBHOOK_URL
 ```
 
-The alert Worker's README (`rust/alerting`) says what it posts and how it de-duplicates; S11
-checks that a staged alert reaches the channel.
+`crates/rpl-alert-worker/README.md` says what it posts and how it de-duplicates; S11 checks
+that staged alerts reach the channel.
 
 ### S5. Deploy the log
 
@@ -467,10 +474,28 @@ A run with nothing new to seal is idle: it asks no authority and writes nothing 
 doesn't move). Check in the Worker's logs that no line is at error level (`SAFETY STOP`,
 `STOPPED`, `ALERT`), and that the channel got no alert.
 
-### S11. An alert, end to end
+### S11. Alerts, end to end
 
-**[CF: changes]** Stage a real `ALERT` on staging: take the publisher's seal token away, so its
-runs fail.
+First the alert Worker's own test (`crates/rpl-alert-worker/README.md`, "Testing an alert end
+to end in staging"). **[CF: changes]** set the staging publisher's latch:
+
+```sh
+printf 'operator alert test: %s\n' "$(date -u +%FT%TZ)" \
+  | wr r2 object put rpl-publisher-state-staging/rpl-publisher/stopped --pipe --remote
+```
+
+Within 10 minutes the next run logs `STOPPED` and the channel gets a `FIRING` message for
+`rpl-publisher-staging` quoting it. **[CF: changes]** remove the test latch (it was set by hand,
+for this test only, so the README's "Clearing the latch" investigation isn't needed):
+
+```sh
+wr r2 object delete rpl-publisher-state-staging/rpl-publisher/stopped --remote
+```
+
+The next clean run posts `CLEARED`. Staging seals nothing for those one or two runs.
+
+Then a real `ALERT` line. **[CF: changes]** take the publisher's seal token away, so its runs
+fail:
 
 ```sh
 wpub secret delete SEAL_TOKEN -e staging
@@ -492,8 +517,9 @@ code.
 
 ### S12. Optional: rehearse the stop and the failover on staging
 
-- The latch: write it, watch the next run log `STOPPED` (the channel gets it too), then clear it
-  with the README's runbook (`crates/rpl-publisher-worker/README.md`, "Clearing the latch").
+- The latch, cleared the production way: write it, watch the next run log `STOPPED` (the
+  channel gets it, as in S11), then clear it with the README's runbook
+  (`crates/rpl-publisher-worker/README.md`, "Clearing the latch").
 - The failover (SPEC D61): `wlog secret put LOG_SIGNING_KEY -e staging < <the staging standby
   key file>`, append an entry, check that the next seal is mirrored and
   `check-mirror` passes; then put the active key back.
@@ -660,7 +686,7 @@ genesis and the production clone; exit `0`.
   `wrangler.jsonc` name it in `tail_consumers`. S11 proved the same code on staging; nothing is
   staged on production.
 - **The freshness check** (`.github/workflows/rpl-freshness.yml`, scheduled, production by
-  default) needs the repository secret of step 0.8. Run it once by hand (the repository's
+  default) needs the repository secret and variable of step 0.8. Run it once by hand (the repository's
   Actions tab, "Run workflow", or `gh workflow run rpl-freshness.yml --repo
   Station-House/research-provenance-ledger`) **[GH: changes]**: it passes and posts nothing on a
   healthy log (an idle log is healthy).
