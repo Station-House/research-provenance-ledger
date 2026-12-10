@@ -1,67 +1,119 @@
-//! Signed inclusion receipts and the maximum merge delay (SPEC §7.1, O9a).
+//! Signed inclusion receipts, signed once per sequencing batch, and the maximum merge delay
+//! (SPEC §7.1, O9a).
 //!
-//! A receipt is the sequencer's signed promise (`rpl-receipt/v1`, encoded as a C2SP signed note
-//! signed by a log key) that an entry has leaf index `leaf_index` and will be in a mirrored
-//! checkpoint by `merge_deadline`. An entry receipted but not included by then is an attributable
-//! fault: the signed receipt note is the evidence.
+//! The sequencer accepts entries in batches. For each batch it signs one **receipt batch**
+//! (`rpl-receipt-batch/v1`, a C2SP signed note with a kind-2 composite log signature under the
+//! log's [`crate::LogBinding`], the same `ctx` as its checkpoints, [`crate::composite`]) over the
+//! batch's Merkle root, and each entry's [`Receipt`] is that signed
+//! batch plus the entry's index, its leaf hash and an inclusion proof into the batch root. This
+//! keeps the slow SLH-DSA signing off each entry's path. The receipt is the sequencer's signed
+//! promise that the entry has its leaf index and will be in a mirrored checkpoint by
+//! `merge_deadline`; an entry receipted but not included by then is an attributable fault, and
+//! the signed batch note with the inclusion proof is the evidence.
+//!
+//! # The batch note
+//!
+//! The note's text, signed with kind 2:
+//!
+//! ```text
+//! rpl-receipt-batch/v1
+//! <origin>
+//! <first_index>
+//! <count>
+//! <base64 batch_root>
+//! <sequenced_at ms>
+//! <merge_deadline ms>
+//! ```
+//!
+//! Each line ends with a newline (so the text ends with one). Numbers are unsigned decimal
+//! without leading zeros (`0` itself is allowed), at most `u64::MAX`; `base64` is the standard
+//! alphabet with padding, of exactly 32 bytes. `count ≥ 1`, and `first_index + count` doesn't
+//! overflow a `u64`.
+//!
+//! # The batch root
+//!
+//! `batch_root` is the RFC 6962 Merkle tree hash (RFC 9162 §2.1.1) over the leaf hashes of the
+//! batch's entries `first_index .. first_index + count`, in order: an independent tree of `count`
+//! leaves, not a subtree of the log. A leaf hash is the entry's `tlog-tiles` leaf hash,
+//! `SHA-256(0x00 ‖ entry)`, used as the tree's leaf as it is (not hashed again); interior nodes
+//! are `SHA-256(0x01 ‖ left ‖ right)`. Entry `i`'s inclusion proof is the RFC 9162 §2.1.3 audit
+//! path for leaf `i − first_index` in that tree. [`BatchTree`] builds both.
 
 use base64::{Engine, prelude::BASE64_STANDARD};
-use signed_note::{Note, NoteError, NoteSigner};
+use rpl_sig::rand_core::CryptoRng;
+use signed_note::{Note, NoteError};
 use thiserror::Error;
-use tlog_core::{Hash, LeafIndex, verify_inclusion_proof};
+use tlog_core::{
+    Hash, HashReader, LeafIndex, Proof, TlogError, inclusion_proof, stored_hashes_for_record_hash,
+    tree_hash, verify_inclusion_proof,
+};
 
 use crate::{
     UnixMillis,
+    composite::{CompositeError, LogBinding, LogSigner, MAX_BODY_LEN, SignatureKind},
+    genesis::MAX_PROOF_LEN,
     witness::{CosignedCheckpoint, WitnessPolicy},
 };
 
-const RECEIPT_VERSION: &str = "rpl-receipt/v1";
+/// The first line of a receipt-batch note.
+pub const RECEIPT_BATCH_VERSION: &str = "rpl-receipt-batch/v1";
 
-/// Why signing or opening a [`Receipt`] failed.
+/// Why building, signing or opening a receipt failed.
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum ReceiptError {
-    /// The signed note failed to parse or sign.
+    /// The signed note failed to parse or build.
     #[error("signed note: {0}")]
     Note(#[from] NoteError),
-    /// The receipt text does not conform to `rpl-receipt/v1`.
-    #[error("malformed receipt text")]
-    MalformedReceipt,
-    /// The receipt names another log.
+    /// Signing failed.
+    #[error("signing: {0}")]
+    Sign(#[from] CompositeError),
+    /// The batch text doesn't conform to `rpl-receipt-batch/v1`, or the batch is empty.
+    #[error("malformed receipt batch")]
+    MalformedBatch,
+    /// The batch names another log.
     #[error("origin mismatch: expected {expected}, got {got}")]
     OriginMismatch {
         /// The origin the policy is for.
         expected: String,
-        /// The origin the receipt states.
+        /// The origin the batch states.
         got: String,
     },
-    /// No valid signature from any of the policy's log keys is present.
+    /// No valid kind-2 signature from any of the log's keys is present.
     #[error("missing the log's signature")]
     MissingLogSignature,
+    /// The entry's index isn't in the batch's range.
+    #[error("index {index} is outside the batch")]
+    NotInBatch {
+        /// The entry's index.
+        index: LeafIndex,
+    },
+    /// The inclusion proof doesn't lead from the entry's leaf hash to the batch root.
+    #[error("invalid inclusion proof into the batch root")]
+    InvalidProof,
 }
 
-/// A signed inclusion receipt (`rpl-receipt/v1`).
-///
-/// Receivers obtain a `Receipt` through [`Receipt::open`], which verifies the log's signature
-/// against a [`WitnessPolicy`] before returning it. Sequencers build the fields and call
-/// [`Receipt::sign`] to produce the C2SP signed note bytes.
+/// A receipt batch: the sequencer's signed statement over one batch of entries.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Receipt {
+pub struct ReceiptBatch {
     /// The log's origin line.
     pub origin: String,
-    /// The entry's leaf index.
-    pub leaf_index: LeafIndex,
-    /// The entry's leaf hash (RFC 6962 `record_hash` of its bytes).
+    /// The batch's first leaf index.
+    pub first_index: LeafIndex,
+    /// The number of entries in the batch (at least 1).
+    pub count: u64,
+    /// The RFC 6962 Merkle tree hash of the batch's leaf hashes.
     #[cfg_attr(feature = "serde", serde(with = "crate::hash_serde"))]
-    pub entry_hash: Hash,
-    /// When the sequencer accepted it.
+    pub batch_root: Hash,
+    /// When the sequencer accepted the batch.
     pub sequenced_at: UnixMillis,
-    /// When it must be in a mirrored checkpoint: at most `sequenced_at + P_mmd`.
+    /// When its entries must be in a mirrored checkpoint: at most `sequenced_at + P_mmd`.
     pub merge_deadline: UnixMillis,
 }
 
 // `tlog_core::Hash` is a byte array with derived `PartialEq`, so equality is total.
-impl Eq for Receipt {}
+impl Eq for ReceiptBatch {}
 
 fn parse_decimal_u64(s: &str) -> Option<u64> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
@@ -73,109 +125,354 @@ fn parse_decimal_u64(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
-impl Receipt {
-    /// The `rpl-receipt/v1` note text signed by the log:
-    ///
-    /// ```text
-    /// rpl-receipt/v1
-    /// <origin>
-    /// <leaf_index>
-    /// <base64 entry_hash>
-    /// <sequenced_at ms>
-    /// <merge_deadline ms>
-    /// ```
+fn valid_origin(origin: &str) -> bool {
+    !origin.is_empty() && !origin.contains('\n') && !origin.contains('\r')
+}
+
+impl ReceiptBatch {
+    /// The batch note's text (see the [module documentation](self)).
     #[must_use]
     pub fn to_text(&self) -> String {
         format!(
-            "{RECEIPT_VERSION}\n{}\n{}\n{}\n{}\n{}\n",
+            "{RECEIPT_BATCH_VERSION}\n{}\n{}\n{}\n{}\n{}\n{}\n",
             self.origin,
-            self.leaf_index,
-            BASE64_STANDARD.encode(self.entry_hash.0),
+            self.first_index,
+            self.count,
+            BASE64_STANDARD.encode(self.batch_root.0),
             self.sequenced_at,
             self.merge_deadline,
         )
     }
 
-    /// Encodes and signs this receipt as a C2SP signed note using `signer`.
+    /// Parses a batch note's text, strictly.
     ///
     /// # Errors
     ///
-    /// [`ReceiptError::MalformedReceipt`] if `origin` is empty or contains a newline, or
-    /// [`ReceiptError::Note`] if note construction or signing fails.
-    pub fn sign(&self, signer: &dyn NoteSigner) -> Result<Vec<u8>, ReceiptError> {
-        if self.origin.is_empty() || self.origin.contains('\n') || self.origin.contains('\r') {
-            return Err(ReceiptError::MalformedReceipt);
+    /// [`ReceiptError::MalformedBatch`].
+    pub fn from_text(text: &[u8]) -> Result<Self, ReceiptError> {
+        let bad = || ReceiptError::MalformedBatch;
+        // Longer than a composite signature can cover: never a valid batch.
+        if text.len() > MAX_BODY_LEN {
+            return Err(bad());
         }
-        let text = self.to_text();
-        let mut note = Note::new(text.as_bytes(), &[])?;
-        note.add_sigs(&[signer])?;
-        Ok(note.to_bytes())
+        let text = std::str::from_utf8(text).map_err(|_| bad())?;
+        let body = text.strip_suffix('\n').ok_or_else(bad)?;
+        // Seven lines, read lazily: nothing is allocated for a text with more.
+        let mut lines = body.split('\n');
+        let mut next = || lines.next().ok_or_else(bad);
+        let [version, origin, first, count, root, seq, deadline] = [
+            next()?,
+            next()?,
+            next()?,
+            next()?,
+            next()?,
+            next()?,
+            next()?,
+        ];
+        if lines.next().is_some() || version != RECEIPT_BATCH_VERSION || !valid_origin(origin) {
+            return Err(bad());
+        }
+        // 32 bytes are 44 base64 characters with padding.
+        if root.len() != 44 {
+            return Err(bad());
+        }
+        let root = BASE64_STANDARD.decode(root).map_err(|_| bad())?;
+        let batch = Self {
+            origin: origin.to_owned(),
+            first_index: parse_decimal_u64(first).ok_or_else(bad)?,
+            count: parse_decimal_u64(count).ok_or_else(bad)?,
+            batch_root: Hash(root.try_into().map_err(|_| bad())?),
+            sequenced_at: parse_decimal_u64(seq).ok_or_else(bad)?,
+            merge_deadline: parse_decimal_u64(deadline).ok_or_else(bad)?,
+        };
+        batch.check_shape()?;
+        Ok(batch)
     }
 
-    /// Parses a `rpl-receipt/v1` signed note and verifies it against `policy`'s log keys.
+    fn check_shape(&self) -> Result<(), ReceiptError> {
+        if !valid_origin(&self.origin)
+            || self.count == 0
+            || self.first_index.checked_add(self.count).is_none()
+        {
+            return Err(ReceiptError::MalformedBatch);
+        }
+        Ok(())
+    }
+
+    /// Signs this batch with the log's `signer` (kind 2) and returns the signed note.
     ///
     /// # Errors
     ///
-    /// [`ReceiptError::Note`] if the signed note framing is invalid,
-    /// [`ReceiptError::MalformedReceipt`] if the text is not valid `rpl-receipt/v1`,
-    /// [`ReceiptError::OriginMismatch`] if the receipt names another log, or
-    /// [`ReceiptError::MissingLogSignature`] if no configured log key validly signed the note.
-    pub fn open(bytes: &[u8], policy: &WitnessPolicy) -> Result<Self, ReceiptError> {
-        let note = Note::from_bytes(bytes)?;
-        let text = std::str::from_utf8(note.text()).map_err(|_| ReceiptError::MalformedReceipt)?;
-        let body = text
-            .strip_suffix('\n')
-            .ok_or(ReceiptError::MalformedReceipt)?;
-        let mut lines = body.split('\n');
-        let version = lines.next().ok_or(ReceiptError::MalformedReceipt)?;
-        let origin = lines.next().ok_or(ReceiptError::MalformedReceipt)?;
-        let leaf_str = lines.next().ok_or(ReceiptError::MalformedReceipt)?;
-        let hash_str = lines.next().ok_or(ReceiptError::MalformedReceipt)?;
-        let seq_str = lines.next().ok_or(ReceiptError::MalformedReceipt)?;
-        let deadline_str = lines.next().ok_or(ReceiptError::MalformedReceipt)?;
-        if lines.next().is_some() || version != RECEIPT_VERSION || origin.is_empty() {
-            return Err(ReceiptError::MalformedReceipt);
-        }
-        let leaf_index = parse_decimal_u64(leaf_str).ok_or(ReceiptError::MalformedReceipt)?;
-        let hash_bytes = BASE64_STANDARD
-            .decode(hash_str)
-            .map_err(|_| ReceiptError::MalformedReceipt)?;
-        let entry_hash = Hash(
-            hash_bytes
-                .try_into()
-                .map_err(|_| ReceiptError::MalformedReceipt)?,
-        );
-        let sequenced_at = parse_decimal_u64(seq_str).ok_or(ReceiptError::MalformedReceipt)?;
-        let merge_deadline =
-            parse_decimal_u64(deadline_str).ok_or(ReceiptError::MalformedReceipt)?;
-
-        if origin != policy.origin() {
+    /// [`ReceiptError::MalformedBatch`] if the origin is empty or multi-line, `count` is 0, or
+    /// `first_index + count` overflows; [`ReceiptError::OriginMismatch`] if `signer` is another
+    /// log's; or a signing or note error.
+    pub fn sign<R: CryptoRng>(&self, signer: &LogSigner<R>) -> Result<Vec<u8>, ReceiptError> {
+        self.check_shape()?;
+        if signer.name().as_str() != self.origin {
             return Err(ReceiptError::OriginMismatch {
-                expected: policy.origin().to_owned(),
-                got: origin.to_owned(),
+                expected: signer.name().as_str().to_owned(),
+                got: self.origin.clone(),
             });
         }
-        if !policy.verify_log_note(&note) {
+        let text = self.to_text();
+        let line = signer.sign_line(SignatureKind::ReceiptBatch, text.as_bytes())?;
+        Ok(Note::new(text.as_bytes(), &[line])?.to_bytes())
+    }
+
+    /// Parses a signed batch note and verifies it against `policy`'s log keys (kind 2).
+    ///
+    /// # Errors
+    ///
+    /// [`ReceiptError::Note`], [`ReceiptError::MalformedBatch`], [`ReceiptError::OriginMismatch`]
+    /// or [`ReceiptError::MissingLogSignature`].
+    pub fn open(note_bytes: &[u8], policy: &WitnessPolicy) -> Result<Self, ReceiptError> {
+        let note = Note::from_bytes(note_bytes)?;
+        let batch = Self::from_text(note.text())?;
+        if batch.origin != policy.origin() {
+            return Err(ReceiptError::OriginMismatch {
+                expected: policy.origin().to_owned(),
+                got: batch.origin,
+            });
+        }
+        if !policy.verify_log_note(&note, SignatureKind::ReceiptBatch) {
             return Err(ReceiptError::MissingLogSignature);
         }
-        Ok(Self {
+        Ok(batch)
+    }
+
+    /// Checks the sequencer's terms at issuance time: `merge_deadline ≤ sequenced_at + p_mmd_ms`
+    /// and `|sequenced_at − now| ≤ skew_ms`.
+    #[must_use]
+    pub fn check_terms(&self, p_mmd_ms: u64, now: UnixMillis, skew_ms: u64) -> bool {
+        u128::from(self.merge_deadline) <= u128::from(self.sequenced_at) + u128::from(p_mmd_ms)
+            && self.sequenced_at.abs_diff(now) <= skew_ms
+    }
+}
+
+/// The sequencer's side of a batch: the Merkle tree over its leaf hashes, giving the batch root
+/// and each entry's inclusion proof (built with `tlog_core`'s RFC 6962 tree).
+#[derive(Clone, Debug)]
+pub struct BatchTree {
+    stored: Vec<Hash>,
+    count: u64,
+}
+
+impl HashReader for BatchTree {
+    fn read_hashes(&self, indexes: &[u64]) -> Result<Vec<Hash>, TlogError> {
+        indexes
+            .iter()
+            .map(|&i| {
+                usize::try_from(i)
+                    .ok()
+                    .and_then(|i| self.stored.get(i).copied())
+                    .ok_or(TlogError::BadMath)
+            })
+            .collect()
+    }
+}
+
+impl BatchTree {
+    /// The tree over `leaf_hashes`, in order.
+    ///
+    /// # Errors
+    ///
+    /// [`ReceiptError::MalformedBatch`] if `leaf_hashes` is empty.
+    pub fn new(leaf_hashes: &[Hash]) -> Result<Self, ReceiptError> {
+        if leaf_hashes.is_empty() {
+            return Err(ReceiptError::MalformedBatch);
+        }
+        let mut tree = Self {
+            stored: Vec::with_capacity(2 * leaf_hashes.len()),
+            count: 0,
+        };
+        for &h in leaf_hashes {
+            let new = stored_hashes_for_record_hash(tree.count, h, &tree)
+                .map_err(|_| ReceiptError::MalformedBatch)?;
+            tree.stored.extend(new);
+            tree.count += 1;
+        }
+        Ok(tree)
+    }
+
+    /// The number of leaves (at least 1).
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        self.count
+    }
+
+    /// Always `false`: a batch has at least one entry.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// The batch root.
+    ///
+    /// # Panics
+    ///
+    /// Only on an internal error of `tlog_core`'s hash storage.
+    #[must_use]
+    pub fn root(&self) -> Hash {
+        tree_hash(self.count, self).expect("tree hash of an in-memory batch")
+    }
+
+    /// The inclusion proof of the leaf at `offset` (`index − first_index`).
+    ///
+    /// # Errors
+    ///
+    /// [`ReceiptError::NotInBatch`] if `offset` is out of range.
+    pub fn proof(&self, offset: u64) -> Result<Proof, ReceiptError> {
+        if offset >= self.count {
+            return Err(ReceiptError::NotInBatch { index: offset });
+        }
+        inclusion_proof(self.count, offset, self).map_err(|_| ReceiptError::InvalidProof)
+    }
+
+    /// The batch these leaves form, for entries starting at `first_index`.
+    #[must_use]
+    pub fn batch(
+        &self,
+        origin: &str,
+        first_index: LeafIndex,
+        sequenced_at: UnixMillis,
+        merge_deadline: UnixMillis,
+    ) -> ReceiptBatch {
+        ReceiptBatch {
             origin: origin.to_owned(),
-            leaf_index,
-            entry_hash,
+            first_index,
+            count: self.count,
+            batch_root: self.root(),
             sequenced_at,
             merge_deadline,
+        }
+    }
+}
+
+/// One entry's verified receipt: the opened batch, the entry's index and leaf hash, and its
+/// inclusion proof into the batch root.
+///
+/// Only [`Receipt::open`] makes one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Receipt {
+    batch: ReceiptBatch,
+    binding: LogBinding,
+    genesis_pin: Hash,
+    leaf_index: LeafIndex,
+    entry_hash: Hash,
+    proof: Proof,
+    batch_note: Vec<u8>,
+}
+
+// `tlog_core::Hash` is a byte array with derived `PartialEq`, so equality is total.
+impl Eq for Receipt {}
+
+impl Receipt {
+    /// Opens entry `index`'s receipt: verifies the batch note against `policy` (kind 2), that
+    /// `index` is in the batch, and that `proof` leads from `entry_hash` at offset `index −
+    /// first_index` to the batch root.
+    ///
+    /// # Errors
+    ///
+    /// As [`ReceiptBatch::open`], or [`ReceiptError::NotInBatch`] or
+    /// [`ReceiptError::InvalidProof`].
+    pub fn open(
+        batch_note: &[u8],
+        index: LeafIndex,
+        entry_hash: Hash,
+        proof: &[Hash],
+        policy: &WitnessPolicy,
+    ) -> Result<Self, ReceiptError> {
+        let batch = ReceiptBatch::open(batch_note, policy)?;
+        let offset = index
+            .checked_sub(batch.first_index)
+            .filter(|&o| o < batch.count)
+            .ok_or(ReceiptError::NotInBatch { index })?;
+        if proof.len() > MAX_PROOF_LEN {
+            return Err(ReceiptError::InvalidProof);
+        }
+        let proof = proof.to_vec();
+        verify_inclusion_proof(&proof, batch.count, batch.batch_root, offset, entry_hash)
+            .map_err(|_| ReceiptError::InvalidProof)?;
+        Ok(Self {
+            batch,
+            binding: policy.binding().clone(),
+            genesis_pin: *policy.genesis_pin(),
+            leaf_index: index,
+            entry_hash,
+            proof,
+            batch_note: batch_note.to_vec(),
         })
     }
 
-    /// Checks the sequencer's receipt terms at issuance time: `merge_deadline ≤ sequenced_at +
-    /// p_mmd_ms` and `|sequenced_at − now| ≤ skew_ms`.
+    /// The opened batch.
+    #[must_use]
+    pub fn batch(&self) -> &ReceiptBatch {
+        &self.batch
+    }
+
+    /// The log's origin line.
+    #[must_use]
+    pub fn origin(&self) -> &str {
+        &self.batch.origin
+    }
+
+    /// The pin of the genesis the receipt was opened under.
+    #[must_use]
+    pub fn genesis_pin(&self) -> &Hash {
+        &self.genesis_pin
+    }
+
+    /// The binding the receipt was opened under (prefix, key-ID domain, origin, pin).
+    #[must_use]
+    pub fn binding(&self) -> &LogBinding {
+        &self.binding
+    }
+
+    /// The entry's leaf index.
+    #[must_use]
+    pub fn leaf_index(&self) -> LeafIndex {
+        self.leaf_index
+    }
+
+    /// The entry's leaf hash (`record_hash` of its bytes).
+    #[must_use]
+    pub fn entry_hash(&self) -> Hash {
+        self.entry_hash
+    }
+
+    /// The inclusion proof into the batch root.
+    #[must_use]
+    pub fn proof(&self) -> &[Hash] {
+        &self.proof
+    }
+
+    /// The signed batch note, as received: with the index, entry hash and proof, the evidence of
+    /// a missed deadline.
+    #[must_use]
+    pub fn batch_note(&self) -> &[u8] {
+        &self.batch_note
+    }
+
+    /// When the sequencer accepted the entry's batch.
+    #[must_use]
+    pub fn sequenced_at(&self) -> UnixMillis {
+        self.batch.sequenced_at
+    }
+
+    /// When the entry must be in a mirrored checkpoint.
+    #[must_use]
+    pub fn merge_deadline(&self) -> UnixMillis {
+        self.batch.merge_deadline
+    }
+
+    /// Checks the batch's terms at issuance time ([`ReceiptBatch::check_terms`]):
+    /// `merge_deadline ≤ sequenced_at + p_mmd_ms` and `|sequenced_at − now| ≤ skew_ms`.
     ///
     /// Submitters should reject a receipt that fails this check before relying on it: otherwise a
     /// misbehaving sequencer could set `merge_deadline` arbitrarily far in the future.
     #[must_use]
     pub fn check_terms(&self, p_mmd_ms: u64, now: UnixMillis, skew_ms: u64) -> bool {
-        u128::from(self.merge_deadline) <= u128::from(self.sequenced_at) + u128::from(p_mmd_ms)
-            && self.sequenced_at.abs_diff(now) <= skew_ms
+        self.batch.check_terms(p_mmd_ms, now, skew_ms)
     }
 }
 
@@ -194,40 +491,60 @@ pub enum ReceiptStatus {
 /// Whether `cp`, with `inclusion` (an inclusion proof of the receipt's leaf in `cp`), includes
 /// the receipted entry; if not, whether its deadline has passed.
 ///
-/// For a witnessed `cp`, [`ReceiptStatus::Overdue`] is returned only when `cp` does not include
-/// the entry **and** witness time has passed the deadline (`cp.latest_cosign_time() >
-/// receipt.merge_deadline`), preventing false alarms against older checkpoints. For an unwitnessed
-/// `cp` (v1, no cosignatures), `Overdue` is judged by `now > receipt.merge_deadline`; in that case
-/// the caller must ensure `cp` is the latest mirrored checkpoint. A checkpoint from another log
-/// always yields [`ReceiptStatus::Pending`].
+/// [`ReceiptStatus::Overdue`] accuses the operator, so it is judged on a time that colluding
+/// witnesses can't push later: for a witnessed `cp`, only when `cp` doesn't include the entry
+/// **and**
+///
+/// ```text
+/// cp.earliest_cosign_time() − 1 s > merge_deadline + skew_ms
+/// ```
+///
+/// With fewer than `k` colluding witnesses at least one cosigner is honest, and its timestamp is
+/// no earlier than the earliest; the `− 1 s` covers timestamp rounding (floored seconds, or
+/// round-to-nearest authorities), so the left side is a lower bound on when an honest attester
+/// saw `cp` without the entry. A colluder can only pull the earliest time back (a missed
+/// accusation, a liveness cost), never push it forward (a false one). `skew_ms` is the clock skew
+/// allowed between the sequencer and the attesters (`P_clock_skew`; pass the skew used with
+/// [`Receipt::check_terms`]). For an unwitnessed `cp` (no cosignatures), `Overdue` is judged by
+/// the caller's own clock, `now > merge_deadline + skew_ms`; then the caller must ensure `cp` is
+/// the latest mirrored checkpoint.
+///
+/// This replaces v0.2's `latest_cosign_time() > merge_deadline`, which a single compromised
+/// witness could trip with a far-future timestamp. A checkpoint of another log (any other
+/// [`LogBinding`]: prefix, key-ID domain, origin or pin) always yields [`ReceiptStatus::Pending`].
+/// An inclusion proof longer than 64 hashes is rejected as invalid, so it never shows inclusion
+/// and can't suppress [`ReceiptStatus::Overdue`].
 #[must_use]
 pub fn receipt_status(
     receipt: &Receipt,
     cp: &CosignedCheckpoint,
     inclusion: Option<&[Hash]>,
     now: UnixMillis,
+    skew_ms: u64,
 ) -> ReceiptStatus {
     let head = cp.checkpoint();
-    if receipt.origin != head.origin {
+    if receipt.binding != *cp.binding() || receipt.origin() != head.origin {
         return ReceiptStatus::Pending;
     }
     let included = receipt.leaf_index < head.size
         && inclusion.is_some_and(|proof| {
-            verify_inclusion_proof(
-                &proof.to_vec(),
-                head.size,
-                head.root,
-                receipt.leaf_index,
-                receipt.entry_hash,
-            )
-            .is_ok()
+            proof.len() <= MAX_PROOF_LEN
+                && verify_inclusion_proof(
+                    &proof.to_vec(),
+                    head.size,
+                    head.root,
+                    receipt.leaf_index,
+                    receipt.entry_hash,
+                )
+                .is_ok()
         });
     if included {
         return ReceiptStatus::Included;
     }
-    let past_deadline = match cp.latest_cosign_time() {
-        Some(t) => t > receipt.merge_deadline,
-        None => now > receipt.merge_deadline,
+    let bound = u128::from(receipt.merge_deadline()) + u128::from(skew_ms);
+    let past_deadline = match cp.earliest_cosign_time() {
+        Some(t) => u128::from(t.saturating_sub(1000)) > bound,
+        None => u128::from(now) > bound,
     };
     if past_deadline {
         ReceiptStatus::Overdue

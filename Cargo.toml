@@ -3,9 +3,10 @@ resolver = "3"
 members = ["crates/rpl-sig", "crates/rpl-tlog"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
-rust-version = "1.85"
+# 1.88: `rpl-tlog` uses let chains (stable since 1.88); `rpl-sig` sets its own 1.87.
+rust-version = "1.88"
 license = "Apache-2.0"
 repository = "https://github.com/Station-House/research-provenance-ledger"
 authors = ["The Research Provenance Ledger Authors"]
@@ -16,6 +17,7 @@ authors = ["The Research Provenance Ledger Authors"]
 base64 = "0.22"
 serde = { version = "1.0", features = ["derive"] }
 sha2 = "0.11"
+signature = { version = "3.0.0", default-features = false }
 tlog_core = { git = "https://github.com/cloudflare/azul", rev = "21edb38f86711e82ae70872eda15037e7f4a2c2d" }
 tlog_checkpoint = { git = "https://github.com/cloudflare/azul", rev = "21edb38f86711e82ae70872eda15037e7f4a2c2d" }
 tlog_cosignature = { git = "https://github.com/cloudflare/azul", rev = "21edb38f86711e82ae70872eda15037e7f4a2c2d" }

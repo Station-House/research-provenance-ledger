@@ -1,113 +1,32 @@
-//! Tests for v0.2.0 fixes (B1–B7, M1–M7, Minors 1–7) and mutation coverage.
+//! Tests for the v0.2.0 fixes (B1–B7, M1–M7, Minors 1–7) and mutation coverage, ported to v0.3.0:
+//! composite log keys bound to a genesis, and `subtree/v1` (ML-DSA-44) witnesses.
+
+mod common;
 
 use base64::{Engine, prelude::BASE64_STANDARD};
-use ed25519_dalek::{Signer as Ed25519Signer, SigningKey};
+use ml_dsa::{ExpandedSigningKey, MlDsa44, Signer as _};
 use rpl_tlog::{
-    Alarm, Checkpoint, ClientState, CompareError, CompareVerdict, ConsistencyProofs,
-    CosignedCheckpoint, EMPTY_HASH, Gate, Hash, KeyName, ProofCache, Receipt, ReceiptError,
-    ReceiptStatus, ServeOutcome, TileError, WitnessError, WitnessPolicy,
+    Alarm, BatchTree, Checkpoint, ClientState, CompareError, CompareVerdict, ConsistencyProofs,
+    CosignedCheckpoint, EMPTY_HASH, Gate, Genesis, GenesisError, GenesisParams, GenesisWitness,
+    Hash, KeyName, ProofCache, Receipt, ReceiptBatch, ReceiptError, ReceiptStatus, ServeOutcome,
+    SignatureKind, TileError, WitnessAlg, WitnessError, WitnessPolicy,
     checkpoint::verify_extends,
     client::{consistent, extends},
-    memlog::MemLog,
+    composite::{CompositeError, parse_vkey},
     mirror::git_entry_path,
     receipt_status,
+    rpl_sig::Algorithm,
     tiles::TileSet,
     time::committed_before,
 };
-use signed_note::{
-    Ed25519NoteSigner, Ed25519NoteVerifier, Note, NoteSignature, SignatureType, compute_key_id,
-    new_encoded_ed25519_verifier_key,
+use signed_note::{Note, NoteSignature, NoteVerifier};
+use tlog_checkpoint::{CheckpointSigner, CheckpointText};
+use tlog_cosignature::{
+    SubtreeV1NoteVerifier,
+    subtree_v1::{build_cosigned_message, checkpoint_cosignature},
 };
-use tlog_checkpoint::{CheckpointSigner, CheckpointText, Ed25519CheckpointSigner};
-use tlog_cosignature::CosignatureV1CheckpointSigner;
 
-const ORIGIN: &str = "example.org/rpl-test-log";
-const OTHER_ORIGIN: &str = "other.example/log";
-
-fn key(seed: u8) -> SigningKey {
-    SigningKey::from_bytes(&[seed; 32])
-}
-
-fn encode_cosig_vkey(name: &KeyName, sk: &SigningKey) -> String {
-    let pk = sk.verifying_key().to_bytes();
-    let id = compute_key_id(name, &[SignatureType::CosignatureV1 as u8], pk.as_slice());
-    let mut raw = vec![SignatureType::CosignatureV1 as u8];
-    raw.extend_from_slice(&pk);
-    format!("{name}+{id:08x}+{}", BASE64_STANDARD.encode(raw))
-}
-
-fn log_of(origin: &str, entries: &[u8]) -> MemLog {
-    let mut log = MemLog::new(origin);
-    for e in entries {
-        log.append(&[*e]);
-    }
-    log
-}
-
-struct TestKeys {
-    origin: String,
-    log: Ed25519CheckpointSigner,
-    log_note_signer: Ed25519NoteSigner,
-    log_vkey: String,
-    witnesses: Vec<CosignatureV1CheckpointSigner>,
-    witness_sks: Vec<SigningKey>,
-    witness_vkeys: Vec<String>,
-}
-
-impl TestKeys {
-    fn new(origin: &str, n: usize, seed_base: u8) -> Self {
-        let log_name = KeyName::new(origin.into()).unwrap();
-        let log_sk = key(seed_base);
-        let log_vkey = new_encoded_ed25519_verifier_key(&log_name, &log_sk.verifying_key());
-        let log = Ed25519CheckpointSigner::new(log_name.clone(), log_sk.clone());
-        let log_note_signer = Ed25519NoteSigner::new(log_name, log_sk);
-        let mut witnesses = Vec::with_capacity(n);
-        let mut witness_sks = Vec::with_capacity(n);
-        let mut witness_vkeys = Vec::with_capacity(n);
-        for i in 0..n {
-            let name = KeyName::new(format!("w{i}.example")).unwrap();
-            let sk = key(seed_base + 10 + u8::try_from(i).unwrap());
-            witness_vkeys.push(encode_cosig_vkey(&name, &sk));
-            witnesses.push(CosignatureV1CheckpointSigner::new(name, sk.clone()));
-            witness_sks.push(sk);
-        }
-        Self {
-            origin: origin.to_owned(),
-            log,
-            log_note_signer,
-            log_vkey,
-            witnesses,
-            witness_sks,
-            witness_vkeys,
-        }
-    }
-
-    fn policy(&self, k: usize) -> WitnessPolicy {
-        let w: Vec<&str> = self.witness_vkeys.iter().map(String::as_str).collect();
-        WitnessPolicy::from_vkeys(&self.origin, &[&self.log_vkey], &w, k).unwrap()
-    }
-
-    fn policy_v1(&self) -> WitnessPolicy {
-        WitnessPolicy::from_vkeys(&self.origin, &[&self.log_vkey], &[], 0).unwrap()
-    }
-
-    fn issued(&self, cp: &Checkpoint) -> CosignedCheckpoint {
-        let text = CheckpointText::new(&cp.origin, cp.size, cp.root, &[]).unwrap();
-        let sig = self.log.sign(0, &text).unwrap();
-        let bytes = Note::new(&text.to_bytes(), &[sig]).unwrap().to_bytes();
-        self.policy_v1().open(&bytes).unwrap()
-    }
-
-    fn cosigned(&self, cp: &Checkpoint, cosigners: &[usize], time_ms: u64) -> CosignedCheckpoint {
-        let text = CheckpointText::new(&cp.origin, cp.size, cp.root, &[]).unwrap();
-        let mut sigs = vec![self.log.sign(time_ms, &text).unwrap()];
-        for &i in cosigners {
-            sigs.push(self.witnesses[i].sign(time_ms, &text).unwrap());
-        }
-        let bytes = Note::new(&text.to_bytes(), &sigs).unwrap().to_bytes();
-        self.policy(cosigners.len()).open(&bytes).unwrap()
-    }
-}
+use common::{CODE3, ORIGIN, OTHER_ORIGIN, TestKeys, composite_key, log_of, rng, text_of};
 
 // =========================================================================
 // B1: committed_before 999 ms truncation, strict <, and overflow
@@ -144,28 +63,25 @@ fn b1_committed_before_strict_and_truncation_and_overflow() {
 }
 
 // =========================================================================
-// B2: crafted huge cosignature/v1 timestamp must not panic or wrap
+// B2: crafted huge subtree/v1 timestamp must not panic or wrap
 // =========================================================================
 
-fn craft_cosig_v1_sig(
+/// A `subtree/v1` checkpoint cosignature at an arbitrary `ts_secs`, which the checkpoint signer
+/// can't produce (it takes milliseconds).
+fn craft_subtree_sig(
     name: &KeyName,
-    sk: &SigningKey,
+    sk: &ExpandedSigningKey<MlDsa44>,
     text: &CheckpointText,
     ts_secs: u64,
 ) -> NoteSignature {
-    let vk = sk.verifying_key();
-    let id = compute_key_id(
-        name,
-        &[SignatureType::CosignatureV1 as u8],
-        vk.to_bytes().as_slice(),
-    );
-    let mut msg = format!("cosignature/v1\ntime {ts_secs}\n").into_bytes();
-    msg.extend(text.to_bytes());
-    let sig = sk.sign(&msg);
-    let mut payload = Vec::with_capacity(72);
-    payload.extend_from_slice(&ts_secs.to_be_bytes());
-    payload.extend_from_slice(&sig.to_bytes());
-    NoteSignature::new(name.clone(), id, payload)
+    let id = SubtreeV1NoteVerifier::new(name.clone(), sk.verifying_key()).key_id();
+    let msg = build_cosigned_message(name, ts_secs, text.origin(), 0, text.size(), text.hash());
+    let sig: ml_dsa::Signature<MlDsa44> = sk.sign(&msg);
+    NoteSignature::new(
+        name.clone(),
+        id,
+        checkpoint_cosignature(ts_secs, sig.encode().as_slice()),
+    )
 }
 
 #[test]
@@ -173,16 +89,18 @@ fn b2_crafted_overflowing_timestamp_is_skipped_not_panicking() {
     let keys = TestKeys::new(ORIGIN, 3, 1);
     let policy = keys.policy(2);
     let cp_raw = log_of(ORIGIN, &[7]).checkpoint();
-    let text = CheckpointText::new(ORIGIN, cp_raw.size, cp_raw.root, &[]).unwrap();
+    let text = text_of(&cp_raw);
 
-    // Smallest u64 seconds value that overflows `ts * 1000`.
+    // Smallest u64 seconds value that overflows `ts * 1000`: the signature itself verifies.
     let huge_ts = (u64::MAX / 1000) + 1;
     let w2_name = KeyName::new("w2.example".into()).unwrap();
-    let bad_sig = craft_cosig_v1_sig(&w2_name, &keys.witness_sks[2], &text, huge_ts);
+    let bad_sig = craft_subtree_sig(&w2_name, &keys.witness_keys[2], &text, huge_ts);
+    let w2_verifier = SubtreeV1NoteVerifier::new(w2_name, keys.witness_keys[2].verifying_key());
+    assert!(w2_verifier.verify(&text.to_bytes(), bad_sig.signature()));
 
     // With 2 honest witnesses + 1 overflowing witness: opens cleanly, skipping w2.
     let sigs = vec![
-        keys.log.sign(0, &text).unwrap(),
+        keys.log_sig(2, &text),
         bad_sig.clone(),
         keys.witnesses[0].sign(10_000, &text).unwrap(),
         keys.witnesses[1].sign(20_000, &text).unwrap(),
@@ -195,7 +113,7 @@ fn b2_crafted_overflowing_timestamp_is_skipped_not_panicking() {
 
     // With only 1 honest witness + 1 overflowing witness: rejected as insufficient.
     let sigs_short = vec![
-        keys.log.sign(0, &text).unwrap(),
+        keys.log_sig(2, &text),
         bad_sig,
         keys.witnesses[0].sign(10_000, &text).unwrap(),
     ];
@@ -478,59 +396,42 @@ fn b5_tileset_contains_get_and_tile_error() {
 // =========================================================================
 
 #[test]
-fn b6_witness_policy_send_sync_rotation_and_vkeys() {
+fn b6_witness_policy_send_sync_rotation_and_genesis() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<WitnessPolicy>();
     assert_send_sync::<CosignedCheckpoint>();
+    assert_send_sync::<Genesis>();
 
-    // Two log keys (rotation), and witness w0 with two rotated keys + w1 + w2 (n = 3, k = 2).
-    let log_name = KeyName::new(ORIGIN.into()).unwrap();
-    let log_sk1 = key(1);
-    let log_sk2 = key(2);
-    let log_vkey1 = new_encoded_ed25519_verifier_key(&log_name, &log_sk1.verifying_key());
-    let log_vkey2 = new_encoded_ed25519_verifier_key(&log_name, &log_sk2.verifying_key());
-
-    let w0_name = KeyName::new("w0.example".into()).unwrap();
-    let w1_name = KeyName::new("w1.example".into()).unwrap();
-    let w2_name = KeyName::new("w2.example".into()).unwrap();
-    let w0_sk1 = key(10);
-    let w0_sk2 = key(11);
-    let w1_sk = key(12);
-    let w2_sk = key(13);
-
-    let policy = WitnessPolicy::from_vkeys(
-        ORIGIN,
-        &[&log_vkey1, &log_vkey2],
-        &[
-            &encode_cosig_vkey(&w0_name, &w0_sk1),
-            &encode_cosig_vkey(&w0_name, &w0_sk2),
-            &encode_cosig_vkey(&w1_name, &w1_sk),
-            &encode_cosig_vkey(&w2_name, &w2_sk),
-        ],
-        2,
-    )
-    .unwrap();
+    // Two log keys (rotation), and witnesses w0, w1, w2 (n = 3, k = 2).
+    let keys = TestKeys::new(ORIGIN, 3, 1);
+    let old_key = composite_key(CODE3, 1);
+    let new_key = composite_key(CODE3, 2);
+    let mut params = keys.params(2);
+    params.log_keys = vec![old_key.public_key().clone(), new_key.public_key().clone()];
+    let genesis = Genesis::new(params).unwrap();
+    let policy = WitnessPolicy::from_genesis(&genesis).unwrap();
     assert_eq!(policy.origin(), ORIGIN);
     assert_eq!(policy.k(), 2);
-    assert_eq!(policy.n(), 3); // distinct witness names!
+    assert_eq!(policy.n(), 3);
+    assert_eq!(policy.genesis_pin(), &genesis.pin());
     assert!(format!("{policy:?}").contains(ORIGIN));
 
+    let signer1 = rpl_tlog::LogSigner::new(&genesis, old_key, rng(1)).unwrap();
+    let signer2 = rpl_tlog::LogSigner::new(&genesis, new_key, rng(2)).unwrap();
     let cp = log_of(ORIGIN, &[1]).checkpoint();
-    let text = CheckpointText::new(ORIGIN, cp.size, cp.root, &[]).unwrap();
-    let log_signer1 = Ed25519CheckpointSigner::new(log_name.clone(), log_sk1);
-    let log_signer2 = Ed25519CheckpointSigner::new(log_name, log_sk2);
-    let w0_signer_a = CosignatureV1CheckpointSigner::new(w0_name.clone(), w0_sk1);
-    let w0_signer_b = CosignatureV1CheckpointSigner::new(w0_name, w0_sk2);
-    let w1_signer = CosignatureV1CheckpointSigner::new(w1_name, w1_sk);
+    let text = text_of(&cp);
+    let log1 = signer1
+        .sign_line(SignatureKind::Checkpoint, &text.to_bytes())
+        .unwrap();
+    let log2 = signer2
+        .sign_line(SignatureKind::Checkpoint, &text.to_bytes())
+        .unwrap();
+    let w = |i: usize, t: u64| keys.witnesses[i].sign(t, &text).unwrap();
 
-    // w0 signing with BOTH rotated keys still counts only ONCE!
+    // w0 signing twice still counts only once.
     let note_w0_only = Note::new(
         &text.to_bytes(),
-        &[
-            log_signer1.sign(0, &text).unwrap(),
-            w0_signer_a.sign(10_000, &text).unwrap(),
-            w0_signer_b.sign(20_000, &text).unwrap(),
-        ],
+        &[log1.clone(), w(0, 10_000), w(0, 20_000)],
     )
     .unwrap()
     .to_bytes();
@@ -539,42 +440,32 @@ fn b6_witness_policy_send_sync_rotation_and_vkeys() {
         WitnessError::InsufficientCosignatures { have: 1, need: 2 }
     ));
 
-    // Rotated log key #2 + rotated witness key w0_signer_b + w1_signer opens cleanly!
-    let note_rotated = Note::new(
-        &text.to_bytes(),
-        &[
-            log_signer2.sign(0, &text).unwrap(),
-            w0_signer_b.sign(20_000, &text).unwrap(),
-            w1_signer.sign(15_000, &text).unwrap(),
-        ],
-    )
-    .unwrap()
-    .to_bytes();
+    // The rotated log key alone, with w0 and w1, opens cleanly.
+    let note_rotated = Note::new(&text.to_bytes(), &[log2, w(0, 20_000), w(1, 15_000)])
+        .unwrap()
+        .to_bytes();
     let opened = policy.open(&note_rotated).unwrap();
     assert_eq!(opened.latest_cosign_time(), Some(20_000));
     assert_eq!(opened.invalid_signers(), &[] as &[String]);
+    assert_eq!(opened.ignored_signers(), &[] as &[String]);
+    assert_eq!(opened.log_algorithms(), &[CODE3]);
+    assert_eq!(opened.genesis_pin(), &genesis.pin());
+    assert_eq!(
+        opened.witness_algorithms().get("w1.example"),
+        Some(&WitnessAlg::SubtreeV1MlDsa44)
+    );
 
-    // When the same witness signs with two keys at different timestamps, max timestamp is kept
-    // regardless of line order (conservative for committed_before).
+    // When a witness signs twice at different timestamps, the latest is kept regardless of line
+    // order (conservative for committed_before).
     let note_dual_ab = Note::new(
         &text.to_bytes(),
-        &[
-            log_signer1.sign(0, &text).unwrap(),
-            w0_signer_a.sign(10_000, &text).unwrap(),
-            w0_signer_b.sign(25_000, &text).unwrap(),
-            w1_signer.sign(15_000, &text).unwrap(),
-        ],
+        &[log1.clone(), w(0, 10_000), w(0, 25_000), w(1, 15_000)],
     )
     .unwrap()
     .to_bytes();
     let note_dual_ba = Note::new(
         &text.to_bytes(),
-        &[
-            log_signer1.sign(0, &text).unwrap(),
-            w0_signer_b.sign(25_000, &text).unwrap(),
-            w0_signer_a.sign(10_000, &text).unwrap(),
-            w1_signer.sign(15_000, &text).unwrap(),
-        ],
+        &[log1, w(0, 25_000), w(0, 10_000), w(1, 15_000)],
     )
     .unwrap()
     .to_bytes();
@@ -590,56 +481,55 @@ fn b6_witness_policy_send_sync_rotation_and_vkeys() {
 
 #[test]
 fn b6_witness_policy_validation() {
-    let log_name = KeyName::new(ORIGIN.into()).unwrap();
-    let log_vkey1 = new_encoded_ed25519_verifier_key(&log_name, &key(1).verifying_key());
+    let keys = TestKeys::new(ORIGIN, 2, 1);
+    let base = keys.params(2);
+    let invalid = |p: GenesisParams| {
+        assert!(
+            matches!(Genesis::new(p), Err(GenesisError::InvalidPolicy(_))),
+            "expected an invalid policy"
+        );
+    };
 
-    // Invalid policy checks (B6, Minor 6, M7 mutant #10):
-    // Empty origin and multi-line origin
+    // Empty origin and multi-line origin.
+    invalid(GenesisParams {
+        origin: String::new(),
+        ..base.clone()
+    });
+    invalid(GenesisParams {
+        origin: "a\nb".into(),
+        ..base.clone()
+    });
+    // Empty log keys.
+    invalid(GenesisParams {
+        log_keys: Vec::new(),
+        ..base.clone()
+    });
+    // Duplicate log key.
+    invalid(GenesisParams {
+        log_keys: vec![base.log_keys[0].clone(), base.log_keys[0].clone()],
+        ..base.clone()
+    });
+    // Duplicate witness.
+    invalid(GenesisParams {
+        witnesses: vec![base.witnesses[0].clone(), base.witnesses[0].clone()],
+        ..base.clone()
+    });
+    // Witness shares the log's name.
+    let mut shares = base.clone();
+    shares.witnesses[1].name = ORIGIN.into();
+    invalid(shares);
+    // k > n.
+    invalid(GenesisParams {
+        k: 3,
+        ..base.clone()
+    });
+    // A malformed verifier key.
     assert!(matches!(
-        WitnessPolicy::from_vkeys("", &[&log_vkey1], &[], 0),
-        Err(WitnessError::InvalidPolicy(_))
+        parse_vkey("not-a-vkey"),
+        Err(CompositeError::MalformedVerifierKey(_))
     ));
-    assert!(matches!(
-        WitnessPolicy::from_vkeys("a\nb", &[&log_vkey1], &[], 0),
-        Err(WitnessError::InvalidPolicy(_))
-    ));
-    // Empty log keys
-    assert!(matches!(
-        WitnessPolicy::from_vkeys(ORIGIN, &[], &[], 0),
-        Err(WitnessError::InvalidPolicy(_))
-    ));
-    // Duplicate log key
-    assert!(matches!(
-        WitnessPolicy::from_vkeys(ORIGIN, &[&log_vkey1, &log_vkey1], &[], 0),
-        Err(WitnessError::InvalidPolicy(_))
-    ));
-    // Duplicate witness key
-    let w1_encoded_vkey = encode_cosig_vkey(&KeyName::new("w1.example".into()).unwrap(), &key(12));
-    assert!(matches!(
-        WitnessPolicy::from_vkeys(
-            ORIGIN,
-            &[&log_vkey1],
-            &[&w1_encoded_vkey, &w1_encoded_vkey],
-            1
-        ),
-        Err(WitnessError::InvalidPolicy(_))
-    ));
-    // Witness shares log name
-    let bad_witness_vk = encode_cosig_vkey(&KeyName::new(ORIGIN.into()).unwrap(), &key(99));
-    assert!(matches!(
-        WitnessPolicy::from_vkeys(ORIGIN, &[&log_vkey1], &[&bad_witness_vk], 1),
-        Err(WitnessError::InvalidPolicy(_))
-    ));
-    // k > n
-    assert!(matches!(
-        WitnessPolicy::from_vkeys(ORIGIN, &[&log_vkey1], &[&w1_encoded_vkey], 2),
-        Err(WitnessError::InvalidPolicy(_))
-    ));
-    // Malformed vkey
-    assert!(matches!(
-        WitnessPolicy::from_vkeys(ORIGIN, &["not-a-vkey"], &[], 0),
-        Err(WitnessError::Note(_))
-    ));
+    // The valid base passes.
+    assert!(Genesis::new(base).is_ok());
 }
 
 // =========================================================================
@@ -661,7 +551,7 @@ fn b7_empty_tree_requires_empty_hash() {
 
     // WitnessPolicy::open rejects size 0 with non-EMPTY_HASH, accepts EMPTY_HASH.
     let bad_text = CheckpointText::new(ORIGIN, 0, bad_empty.root, &[]).unwrap();
-    let bad_sig = keys.log.sign(0, &bad_text).unwrap();
+    let bad_sig = keys.log_sig(0, &bad_text);
     let bad_note = Note::new(&bad_text.to_bytes(), &[bad_sig])
         .unwrap()
         .to_bytes();
@@ -699,16 +589,16 @@ fn m1_corrupted_witness_line_skipped_order_independent_and_grease_ignored() {
     let keys = TestKeys::new(ORIGIN, 5, 1);
     let policy = keys.policy(4);
     let cp = log_of(ORIGIN, &[1]).checkpoint();
-    let text = CheckpointText::new(ORIGIN, cp.size, cp.root, &[]).unwrap();
+    let text = text_of(&cp);
 
-    let log_sig = keys.log.sign(0, &text).unwrap();
+    let log_sig = keys.log_sig(4, &text);
     let w0_valid = keys.witnesses[0].sign(10_000, &text).unwrap();
     let w1_valid = keys.witnesses[1].sign(20_000, &text).unwrap();
     let w2_valid = keys.witnesses[2].sign(30_000, &text).unwrap();
     let w3_valid = keys.witnesses[3].sign(40_000, &text).unwrap();
     let w4_orig = keys.witnesses[4].sign(50_000, &text).unwrap();
 
-    // Corrupt w4's signature bytes.
+    // Corrupt w4's signature bytes (inside the ML-DSA-44 signature, after the 8-byte timestamp).
     let mut bad_bytes = w4_orig.signature().to_vec();
     bad_bytes[70] ^= 0xFF;
     let w4_corrupt = NoteSignature::new(w4_orig.name().clone(), w4_orig.id(), bad_bytes);
@@ -847,7 +737,7 @@ fn m2_wrong_log_and_sticky_alarm_in_compare() {
 }
 
 // =========================================================================
-// M4: Receipt wire format, sign/open, check_terms, receipt_status
+// M4: Receipt batch wire format, sign/open, check_terms, receipt_status
 // =========================================================================
 
 #[test]
@@ -855,106 +745,182 @@ fn m4_receipt_sign_open_terms_and_status() {
     let keys = TestKeys::new(ORIGIN, 3, 1);
     let other_keys = TestKeys::new(OTHER_ORIGIN, 0, 80);
     let policy = keys.policy(2);
+    let signer = &keys.bound(2).signer;
     let log = log_of(ORIGIN, &[10, 20, 30]);
 
-    let receipt = Receipt {
-        origin: ORIGIN.into(),
-        leaf_index: 1,
-        entry_hash: log.leaf_hash(1),
-        sequenced_at: 100_000,
-        merge_deadline: 160_000,
-    };
-
+    // One batch of entries 1 and 2.
+    let tree = BatchTree::new(&[log.leaf_hash(1), log.leaf_hash(2)]).unwrap();
+    let batch = tree.batch(ORIGIN, 1, 100_000, 160_000);
     let expected_text = format!(
-        "rpl-receipt/v1\n{ORIGIN}\n1\n{}\n100000\n160000\n",
-        BASE64_STANDARD.encode(receipt.entry_hash.0)
+        "rpl-receipt-batch/v1\n{ORIGIN}\n1\n2\n{}\n100000\n160000\n",
+        BASE64_STANDARD.encode(batch.batch_root.0)
     );
-    assert_eq!(receipt.to_text(), expected_text);
+    assert_eq!(batch.to_text(), expected_text);
 
-    // Sign with Ed25519NoteSigner and open against WitnessPolicy.
-    let signed_bytes = receipt.sign(&keys.log_note_signer).unwrap();
-    let opened = Receipt::open(&signed_bytes, &policy).unwrap();
-    assert_eq!(opened, receipt);
+    // Sign with the log's signer and open against the policy.
+    let signed_bytes = batch.sign(signer).unwrap();
+    assert_eq!(ReceiptBatch::open(&signed_bytes, &policy).unwrap(), batch);
+    let proof = tree.proof(0).unwrap();
+    let opened = Receipt::open(&signed_bytes, 1, log.leaf_hash(1), &proof, &policy).unwrap();
+    assert_eq!(opened.batch(), &batch);
+    assert_eq!(opened.leaf_index(), 1);
+    assert_eq!(opened.entry_hash(), log.leaf_hash(1));
+    assert_eq!(opened.batch_note(), signed_bytes.as_slice());
 
-    // Signed by wrong key -> MissingLogSignature.
-    let bad_sig_bytes = receipt.sign(&other_keys.log_note_signer).unwrap();
+    // Signed by another genesis's key: MissingLogSignature.
+    let other_genesis_note = batch.sign(&keys.bound(0).signer).unwrap();
     assert!(matches!(
-        Receipt::open(&bad_sig_bytes, &policy).unwrap_err(),
+        Receipt::open(&other_genesis_note, 1, log.leaf_hash(1), &proof, &policy).unwrap_err(),
         ReceiptError::MissingLogSignature
     ));
 
-    // Wrong origin -> OriginMismatch.
-    let foreign_receipt = Receipt {
+    // Another log's batch: OriginMismatch (and its signer refuses this log's batch).
+    let foreign_batch = ReceiptBatch {
         origin: OTHER_ORIGIN.into(),
-        ..receipt.clone()
+        ..batch.clone()
     };
-    let foreign_bytes = foreign_receipt.sign(&other_keys.log_note_signer).unwrap();
+    let foreign_bytes = foreign_batch.sign(&other_keys.bound(0).signer).unwrap();
     assert!(matches!(
-        Receipt::open(&foreign_bytes, &policy).unwrap_err(),
+        ReceiptBatch::open(&foreign_bytes, &policy).unwrap_err(),
+        ReceiptError::OriginMismatch { .. }
+    ));
+    assert!(matches!(
+        batch.sign(&other_keys.bound(0).signer).unwrap_err(),
         ReceiptError::OriginMismatch { .. }
     ));
 
-    // Malformed text -> MalformedReceipt.
-    let mut bad_note = Note::new(b"rpl-receipt/v2\nfoo\n0\nAAAA\n1\n2\n", &[]).unwrap();
-    bad_note.add_sigs(&[&keys.log_note_signer]).unwrap();
+    // Malformed text: MalformedBatch.
+    let mut bad_note = Note::new(b"rpl-receipt-batch/v2\nfoo\n0\n1\nAAAA\n1\n2\n", &[]).unwrap();
+    bad_note
+        .add_sigs(&[&signer.note_signer(SignatureKind::ReceiptBatch)])
+        .unwrap();
     assert!(matches!(
-        Receipt::open(&bad_note.to_bytes(), &policy).unwrap_err(),
-        ReceiptError::MalformedReceipt
+        ReceiptBatch::open(&bad_note.to_bytes(), &policy).unwrap_err(),
+        ReceiptError::MalformedBatch
     ));
 
     // check_terms boundary cases.
-    assert!(receipt.check_terms(60_000, 100_000, 5_000));
-    assert!(receipt.check_terms(60_000, 105_000, 5_000));
-    assert!(receipt.check_terms(60_000, 95_000, 5_000));
-    assert!(!receipt.check_terms(59_999, 100_000, 5_000)); // deadline > seq + p_mmd
-    assert!(!receipt.check_terms(60_000, 105_001, 5_000)); // |seq - now| > skew
-    assert!(!receipt.check_terms(60_000, 94_999, 5_000)); // |seq - now| > skew
+    assert!(opened.check_terms(60_000, 100_000, 5_000));
+    assert!(opened.check_terms(60_000, 105_000, 5_000));
+    assert!(opened.check_terms(60_000, 95_000, 5_000));
+    assert!(!opened.check_terms(59_999, 100_000, 5_000)); // deadline > seq + p_mmd
+    assert!(!opened.check_terms(60_000, 105_001, 5_000)); // |seq - now| > skew
+    assert!(!opened.check_terms(60_000, 94_999, 5_000)); // |seq - now| > skew
 
-    // receipt_status against witnessed checkpoints:
-    // 1. Older checkpoint (size 1, cosign time 120_000 <= deadline 160_000), even if now = 200_000 -> Pending!
+    // receipt_status against witnessed checkpoints. Overdue accuses the operator, so it reads the
+    // EARLIEST cosignature time less 1 s rounding, against merge_deadline + skew.
+    // 1. Older checkpoint (cosign time 120_000 <= deadline 160_000), even if now = 200_000 -> Pending!
     let cp_old = keys.cosigned(&log.checkpoint_at(1), &[0, 1], 120_000);
     assert_eq!(
-        receipt_status(&opened, &cp_old, None, 200_000),
+        receipt_status(&opened, &cp_old, None, 200_000, 0),
         ReceiptStatus::Pending
     );
 
-    // 2. Witnessed checkpoint at exact deadline (160_000) not including leaf -> still Pending.
-    let cp_at_deadline = keys.cosigned(&log.checkpoint_at(1), &[0, 1], 160_000);
+    // 2. At 161_000: 161_000 - 1_000 = 160_000 is not past the deadline -> still Pending.
+    let cp_at_deadline = keys.cosigned(&log.checkpoint_at(1), &[0, 1], 161_000);
     assert_eq!(
-        receipt_status(&opened, &cp_at_deadline, None, 200_000),
+        receipt_status(&opened, &cp_at_deadline, None, 200_000, 0),
         ReceiptStatus::Pending
     );
 
-    // 3. Witnessed checkpoint past deadline (161_000 > 160_000) not including leaf -> Overdue!
-    let cp_past = keys.cosigned(&log.checkpoint_at(1), &[0, 1], 161_000);
-    assert_eq!(
-        receipt_status(&opened, &cp_past, None, 150_000),
-        ReceiptStatus::Overdue
-    );
+    // 3. Past the deadline, and the skew and far-future cases: see m4b.
 
     // 4. Witnessed checkpoint past deadline WITH valid inclusion proof -> Included!
     let cp_full = keys.cosigned(&log.checkpoint_at(3), &[0, 1], 170_000);
-    let proof = log.inclusion_proof(1, 3).unwrap();
+    let inclusion = log.inclusion_proof(1, 3).unwrap();
     assert_eq!(
-        receipt_status(&opened, &cp_full, Some(&proof), 170_000),
+        receipt_status(&opened, &cp_full, Some(&inclusion), 170_000, 0),
         ReceiptStatus::Included
     );
 
-    // 5. Unwitnessed checkpoint falls back to `now > merge_deadline`.
+    // 5. Unwitnessed checkpoint (a k = 0 genesis, with a receipt under it) falls back to
+    //    `now > merge_deadline + skew`.
+    let policy_v1 = keys.policy_v1();
+    let v1_note = batch.sign(&keys.bound(0).signer).unwrap();
+    let opened_v1 = Receipt::open(&v1_note, 1, log.leaf_hash(1), &proof, &policy_v1).unwrap();
     let cp_v1 = keys.issued(&log.checkpoint_at(1));
     assert_eq!(
-        receipt_status(&opened, &cp_v1, None, 160_000),
+        receipt_status(&opened_v1, &cp_v1, None, 160_000, 0),
         ReceiptStatus::Pending
     );
     assert_eq!(
-        receipt_status(&opened, &cp_v1, None, 160_001),
+        receipt_status(&opened_v1, &cp_v1, None, 160_001, 0),
+        ReceiptStatus::Overdue
+    );
+    assert_eq!(
+        receipt_status(&opened_v1, &cp_v1, None, 165_000, 5_000),
+        ReceiptStatus::Pending
+    );
+    assert_eq!(
+        receipt_status(&opened_v1, &cp_v1, None, 165_001, 5_000),
         ReceiptStatus::Overdue
     );
 
-    // 6. Foreign log checkpoint is always Pending, never Overdue.
+    // 6. A checkpoint of another log (another origin, or this origin under another genesis) is
+    //    always Pending, never Overdue.
     let foreign_cp = other_keys.issued(&log_of(OTHER_ORIGIN, &[1]).checkpoint());
     assert_eq!(
-        receipt_status(&opened, &foreign_cp, None, 999_999),
+        receipt_status(&opened, &foreign_cp, None, 999_999, 0),
+        ReceiptStatus::Pending
+    );
+    assert_eq!(
+        receipt_status(&opened, &cp_v1, None, 999_999, 0),
+        ReceiptStatus::Pending
+    );
+}
+
+#[test]
+fn m4b_overdue_reads_the_earliest_attestation() {
+    let keys = TestKeys::new(ORIGIN, 3, 1);
+    let policy = keys.policy(2);
+    let log = log_of(ORIGIN, &[10, 20, 30]);
+    let tree = BatchTree::new(&[log.leaf_hash(1), log.leaf_hash(2)]).unwrap();
+    let note = tree
+        .batch(ORIGIN, 1, 100_000, 160_000)
+        .sign(&keys.bound(2).signer)
+        .unwrap();
+    let opened =
+        Receipt::open(&note, 1, log.leaf_hash(1), &tree.proof(0).unwrap(), &policy).unwrap();
+
+    // At 162_000: 161_000 > 160_000 -> Overdue (skew 0); with 1_000 ms of skew, Pending; with
+    //    999 ms, Overdue.
+    let cp_past = keys.cosigned(&log.checkpoint_at(1), &[0, 1], 162_000);
+    assert_eq!(cp_past.earliest_cosign_time(), Some(162_000));
+    assert_eq!(
+        receipt_status(&opened, &cp_past, None, 150_000, 0),
+        ReceiptStatus::Overdue
+    );
+    assert_eq!(
+        receipt_status(&opened, &cp_past, None, 150_000, 1_000),
+        ReceiptStatus::Pending
+    );
+    assert_eq!(
+        receipt_status(&opened, &cp_past, None, 150_000, 999),
+        ReceiptStatus::Overdue
+    );
+    assert_eq!(
+        receipt_status(&opened, &cp_past, None, 150_000, u64::MAX),
+        ReceiptStatus::Pending
+    );
+
+    // One witness stamping a far-future time can't make an old checkpoint Overdue: the
+    // earliest (honest) time decides.
+    let text = text_of(&log.checkpoint_at(1));
+    let skewed = Note::new(
+        &text.to_bytes(),
+        &[
+            keys.log_sig(2, &text),
+            keys.witnesses[0].sign(120_000, &text).unwrap(),
+            keys.witnesses[1].sign(9_000_000, &text).unwrap(),
+        ],
+    )
+    .unwrap()
+    .to_bytes();
+    let cp_skewed = policy.open(&skewed).unwrap();
+    assert_eq!(cp_skewed.latest_cosign_time(), Some(9_000_000));
+    assert_eq!(cp_skewed.earliest_cosign_time(), Some(120_000));
+    assert_eq!(
+        receipt_status(&opened, &cp_skewed, None, 9_000_000, 0),
         ReceiptStatus::Pending
     );
 }
@@ -1135,16 +1101,15 @@ fn m7_clash_across_different_sizes() {
 }
 
 #[test]
-fn m7_witness_origin_mismatch_malformed_and_untimed() {
+fn m7_witness_origin_mismatch_malformed_and_unsupported() {
     let keys = TestKeys::new(ORIGIN, 1, 1);
     let other_keys = TestKeys::new(OTHER_ORIGIN, 0, 50);
     let policy = keys.policy(1);
 
     // Mutant 11: OriginMismatch in WitnessPolicy::open.
     let foreign_cp = log_of(OTHER_ORIGIN, &[1]).checkpoint();
-    let foreign_text =
-        CheckpointText::new(OTHER_ORIGIN, foreign_cp.size, foreign_cp.root, &[]).unwrap();
-    let sig = other_keys.log.sign(0, &foreign_text).unwrap();
+    let foreign_text = text_of(&foreign_cp);
+    let sig = other_keys.log_sig(0, &foreign_text);
     let foreign_note = Note::new(&foreign_text.to_bytes(), &[sig])
         .unwrap()
         .to_bytes();
@@ -1155,32 +1120,26 @@ fn m7_witness_origin_mismatch_malformed_and_untimed() {
 
     // Mutant 12a: MalformedCheckpoint text.
     let mut bad_text_note = Note::new(b"not a checkpoint\n", &[]).unwrap();
-    bad_text_note.add_sigs(&[&keys.log_note_signer]).unwrap();
+    bad_text_note
+        .add_sigs(&[&keys.bound(1).signer.note_signer(SignatureKind::Checkpoint)])
+        .unwrap();
     assert!(matches!(
         policy.open(&bad_text_note.to_bytes()).unwrap_err(),
         WitnessError::MalformedCheckpoint
     ));
 
-    // Mutant 12b: Untimed witness verifier (Ed25519NoteVerifier used as witness).
-    let untimed_name = KeyName::new("untimed.example".into()).unwrap();
-    let untimed_sk = key(77);
-    let untimed_signer = Ed25519NoteSigner::new(untimed_name.clone(), untimed_sk.clone());
-    let untimed_verifier = Ed25519NoteVerifier::new(untimed_name, untimed_sk.verifying_key());
-    let log_vk = Ed25519NoteVerifier::new_from_encoded_key(&keys.log_vkey).unwrap();
-    let untimed_policy = WitnessPolicy::new(
-        ORIGIN,
-        vec![Box::new(log_vk)],
-        vec![Box::new(untimed_verifier)],
-        1,
-    )
-    .unwrap();
-    let cp = log_of(ORIGIN, &[1]).checkpoint();
-    let text = CheckpointText::new(ORIGIN, cp.size, cp.root, &[]).unwrap();
-    let mut note = Note::new(&text.to_bytes(), &[keys.log.sign(0, &text).unwrap()]).unwrap();
-    note.add_sigs(&[&untimed_signer]).unwrap();
+    // 12b (was: an untimed witness verifier; witnesses are now subtree/v1, always timed): a
+    // genesis listing the reserved composite witness cosignature is unsupported, not a panic.
+    let mut params = keys.params(1);
+    params.witnesses = vec![GenesisWitness {
+        name: "composite.example".into(),
+        alg: WitnessAlg::Composite(Algorithm::MlDsa87SlhDsaSha2_128s),
+        key: composite_key(CODE3, 77).public_key().as_bytes().to_vec(),
+    }];
+    let genesis = Genesis::new(params).unwrap();
     assert!(matches!(
-        untimed_policy.open(&note.to_bytes()).unwrap_err(),
-        WitnessError::UntimedCosignature(name) if name == "untimed.example"
+        WitnessPolicy::from_genesis(&genesis).unwrap_err(),
+        WitnessError::UnsupportedWitnessAlgorithm(name) if name == "composite.example"
     ));
 }
 
@@ -1653,14 +1612,10 @@ mod serde_roundtrip {
 
         roundtrip(&cp1);
 
-        let receipt = Receipt {
-            origin: ORIGIN.into(),
-            leaf_index: 2,
-            entry_hash: log.leaf_hash(2),
-            sequenced_at: 1000,
-            merge_deadline: 2000,
-        };
-        roundtrip(&receipt);
+        let batch = BatchTree::new(&[log.leaf_hash(2)])
+            .unwrap()
+            .batch(ORIGIN, 2, 1000, 2000);
+        roundtrip(&batch);
 
         for alarm in [
             Alarm::Rollback {

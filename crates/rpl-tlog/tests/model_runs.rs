@@ -2,81 +2,30 @@
 //! signatures and real consistency proofs. Each test names the Quint run it follows. The model's
 //! histories are lists of 0s and 1s; here entry `v` is the byte `v`.
 
-use ed25519_dalek::SigningKey;
+mod common;
+
 use rpl_tlog::{
-    Alarm, ClientState, CompareError, CompareVerdict, CosignedCheckpoint, Gate, KeyName,
-    NoteVerifier, ServeOutcome, WitnessError, WitnessPolicy, checkpoint::Checkpoint,
-    memlog::MemLog, time::committed_before,
+    Alarm, ClientState, CompareError, CompareVerdict, Gate, Genesis, GenesisError, ServeOutcome,
+    WitnessError, memlog::MemLog, time::committed_before,
 };
-use signed_note::{Ed25519NoteVerifier, Note, NoteSignature};
-use tlog_checkpoint::{CheckpointSigner, CheckpointText, Ed25519CheckpointSigner};
-use tlog_cosignature::{CosignatureV1CheckpointSigner, CosignatureV1NoteVerifier};
+use signed_note::{Note, NoteSignature};
+use tlog_checkpoint::{CheckpointSigner, CheckpointText};
 
-const ORIGIN: &str = "example.org/rpl-test-log";
+use common::{ORIGIN, TestKeys};
 
-fn key(seed: u8) -> SigningKey {
-    SigningKey::from_bytes(&[seed; 32])
-}
+/// The model's keys: the log's composite key (code 3, for speed) and `n` `subtree/v1` witnesses.
+struct Keys(TestKeys);
 
-struct Keys {
-    log: Ed25519CheckpointSigner,
-    log_vk: Ed25519NoteVerifier,
-    witnesses: Vec<CosignatureV1CheckpointSigner>,
-    witness_vks: Vec<CosignatureV1NoteVerifier>,
+impl std::ops::Deref for Keys {
+    type Target = TestKeys;
+    fn deref(&self) -> &TestKeys {
+        &self.0
+    }
 }
 
 impl Keys {
     fn new(n: usize) -> Self {
-        let log_name = KeyName::new(ORIGIN.into()).unwrap();
-        let signing_key = key(1);
-        let log_vk = Ed25519NoteVerifier::new(log_name.clone(), signing_key.verifying_key());
-        let log = Ed25519CheckpointSigner::new(log_name, signing_key);
-        let mut witnesses = Vec::with_capacity(n);
-        let mut witness_vks = Vec::with_capacity(n);
-        for i in 0..n {
-            let name = KeyName::new(format!("witness-{i}.example")).unwrap();
-            let sk = key(10 + u8::try_from(i).unwrap());
-            witness_vks.push(CosignatureV1NoteVerifier::new(
-                name.clone(),
-                sk.verifying_key(),
-            ));
-            witnesses.push(CosignatureV1CheckpointSigner::new(name, sk));
-        }
-        Self {
-            log,
-            log_vk,
-            witnesses,
-            witness_vks,
-        }
-    }
-
-    fn policy(&self, k: usize) -> WitnessPolicy {
-        let witnesses: Vec<Box<dyn NoteVerifier + Send + Sync>> = self
-            .witness_vks
-            .iter()
-            .cloned()
-            .map(|v| Box::new(v) as Box<dyn NoteVerifier + Send + Sync>)
-            .collect();
-        WitnessPolicy::new(ORIGIN, vec![Box::new(self.log_vk.clone())], witnesses, k).unwrap()
-    }
-
-    /// The note for `cp`, signed by the log and cosigned by `cosigners` at `time` (ms).
-    fn note(&self, cp: &Checkpoint, cosigners: &[usize], time: u64) -> Vec<u8> {
-        let text = CheckpointText::new(ORIGIN, cp.size, cp.root, &[]).unwrap();
-        let mut sigs: Vec<NoteSignature> = vec![self.log.sign(time, &text).unwrap()];
-        for &i in cosigners {
-            sigs.push(self.witnesses[i].sign(time, &text).unwrap());
-        }
-        Note::new(&text.to_bytes(), &sigs).unwrap().to_bytes()
-    }
-
-    /// `cp` signed by the log alone, opened under a k = 0 policy (v1).
-    fn issued(&self, cp: &Checkpoint) -> CosignedCheckpoint {
-        self.policy_v1().open(&self.note(cp, &[], 0)).unwrap()
-    }
-
-    fn policy_v1(&self) -> WitnessPolicy {
-        WitnessPolicy::new(ORIGIN, vec![Box::new(self.log_vk.clone())], Vec::new(), 0).unwrap()
+        Self(TestKeys::new(ORIGIN, n, 1))
     }
 }
 
@@ -297,8 +246,8 @@ fn equivocation_needs_three_of_five() {
     let policy = keys.policy(4);
     let a = log_of(&[0]).checkpoint();
     let b = log_of(&[1]).checkpoint();
-    assert!(policy.open(&keys.note(&a, &[0, 1, 2, 3], 1000)).is_ok());
-    assert!(policy.open(&keys.note(&b, &[0, 1, 2, 4], 1000)).is_ok());
+    assert!(policy.open(&keys.note(4, &a, &[0, 1, 2, 3], 1000)).is_ok());
+    assert!(policy.open(&keys.note(4, &b, &[0, 1, 2, 4], 1000)).is_ok());
 }
 
 // equivTwoTest / stallTest (4-of-5): three cosignatures don't make a checkpoint.
@@ -307,7 +256,9 @@ fn three_cosignatures_are_not_enough() {
     let keys = Keys::new(5);
     let policy = keys.policy(4);
     let b = log_of(&[1]).checkpoint();
-    let err = policy.open(&keys.note(&b, &[0, 1, 4], 1000)).unwrap_err();
+    let err = policy
+        .open(&keys.note(4, &b, &[0, 1, 4], 1000))
+        .unwrap_err();
     assert!(matches!(
         err,
         WitnessError::InsufficientCosignatures { have: 3, need: 4 }
@@ -318,13 +269,12 @@ fn three_cosignatures_are_not_enough() {
 #[test]
 fn policy_requires_majority() {
     let keys = Keys::new(2);
-    let witnesses: Vec<Box<dyn NoteVerifier + Send + Sync>> = keys
-        .witness_vks
-        .iter()
-        .cloned()
-        .map(|v| Box::new(v) as Box<dyn NoteVerifier + Send + Sync>)
-        .collect();
-    assert!(WitnessPolicy::new(ORIGIN, vec![Box::new(keys.log_vk.clone())], witnesses, 1).is_err());
+    let mut params = keys.params(2);
+    params.k = 1;
+    assert!(matches!(
+        Genesis::new(params),
+        Err(GenesisError::InvalidPolicy(_))
+    ));
 }
 
 // A witness's duplicate signatures count once; the log's own signature is required.
@@ -333,7 +283,7 @@ fn cosigners_are_distinct_and_log_signs() {
     let keys = Keys::new(3);
     let policy = keys.policy(2);
     let a = log_of(&[0]).checkpoint();
-    let err = policy.open(&keys.note(&a, &[0, 0], 1000)).unwrap_err();
+    let err = policy.open(&keys.note(2, &a, &[0, 0], 1000)).unwrap_err();
     assert!(matches!(
         err,
         WitnessError::InsufficientCosignatures { have: 1, need: 2 }
@@ -417,7 +367,7 @@ fn beacon_margin_uses_latest_cosignature() {
     let a = log_of(&[0]).checkpoint();
     let text = CheckpointText::new(ORIGIN, a.size, a.root, &[]).unwrap();
     let sigs = vec![
-        keys.log.sign(0, &text).unwrap(),
+        keys.log_sig(2, &text),
         keys.witnesses[0].sign(10_000, &text).unwrap(),
         keys.witnesses[1].sign(50_000, &text).unwrap(),
     ];

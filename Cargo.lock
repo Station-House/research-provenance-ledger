@@ -540,13 +540,17 @@ dependencies = [
 
 [[package]]
 name = "rpl-tlog"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
  "getrandom 0.4.4",
+ "ml-dsa",
+ "rand 0.10.5",
+ "rpl-sig",
  "serde",
  "sha2",
+ "signature",
  "signed_note",
  "thiserror",
  "tlog_checkpoint",
