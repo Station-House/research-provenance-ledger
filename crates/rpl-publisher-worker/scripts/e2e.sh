@@ -14,19 +14,22 @@
 # 2. builds the test, then starts `wrangler -e dev dev --test-scheduled` for the publisher on
 #    $PUB_PORT with local state in a new temporary directory, built against the log's dev
 #    genesis ($RPL_PUBLISHER_GENESIS) and that config;
-# 3. runs `cargo test -p rpl-publisher-worker --test e2e -- --ignored`, which serves the fakes and
-#    fires the cron through `/__scheduled` (see tests/e2e.rs);
+# 3. runs `cargo test -p rpl-publisher-worker --test e2e -- --ignored --exact "$E2E_TEST"`, which
+#    serves the fakes and fires the cron through `/__scheduled` (see tests/e2e.rs);
 # 4. stops wrangler and removes the temporary state and `.dev.vars`, whatever the outcome.
 #
 # Environment: BASE_URL, SUBMIT_TOKEN, SEAL_TOKEN and RPL_PUBLISHER_GENESIS (from the sequencer's
-# script); PUB_PORT (default 8788) and FAKE_PORT (default PUB_PORT + 1). Uses the sequencer
-# crate's pinned wrangler (its `npm ci`).
+# script); PUB_PORT (default 8788) and FAKE_PORT (default PUB_PORT + 1); E2E_TEST, the test to
+# run (default `publisher_worker_end_to_end`; the sequencer's first-start phase runs
+# `publisher_worker_first_start`, with MIRROR_EXPORT, an existing empty directory the mirror's
+# tip is written to). Uses the sequencer crate's pinned wrangler (its `npm ci`).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$here"
 : "${BASE_URL:?}" "${SUBMIT_TOKEN:?}" "${SEAL_TOKEN:?}" "${RPL_PUBLISHER_GENESIS:?}"
 pub_port="${PUB_PORT:-8788}"
+e2e_test="${E2E_TEST:-publisher_worker_end_to_end}"
 fake_port="${FAKE_PORT:-$((pub_port + 1))}"
 pub_url="http://localhost:${pub_port}"
 wrangler="$here/../rpl-log-worker/node_modules/.bin/wrangler"
@@ -135,5 +138,5 @@ fi
 BASE_URL="$BASE_URL" SUBMIT_TOKEN="$SUBMIT_TOKEN" PUB_URL="$pub_url" FAKE_PORT="$fake_port" \
     GITHUB_TOKEN="$github_token" STATE_HMAC_KEY="$state_key" WRANGLER_LOG="$log" \
     WRANGLER="$wrangler" \
-    PERSIST="$state/state" \
-    cargo test -p rpl-publisher-worker --test e2e -- --ignored --nocapture
+    PERSIST="$state/state" MIRROR_EXPORT="${MIRROR_EXPORT:-}" \
+    cargo test -p rpl-publisher-worker --test e2e -- --ignored --nocapture --exact "$e2e_test"

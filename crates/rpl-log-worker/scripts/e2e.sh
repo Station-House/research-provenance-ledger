@@ -11,7 +11,16 @@
 #    config.dev.json that asks for the TEST-ONLY hooks (RPL_CONFIG_FILE, for wrangler only; the
 #    dev environment's build has the `test-only-hooks` feature, and build.rs refuses that config
 #    without it);
-# 3. waits until it answers, runs `cargo test -p rpl-log-worker --test e2e -- --ignored`, then
+# 3. **the first start** (a first production deployment: `SUBMIT_TOKEN` unset, so `add-entry`
+#    fails closed and nothing else starts the log): wrangler with `SUBMIT_TOKEN` removed from
+#    .dev.vars, on its own fresh state; `first_start_with_init` checks that nothing starts the
+#    log until `POST /init` (SEAL_TOKEN), that /init is idempotent, and that the first round
+#    sequences exactly the genesis as entry 0 (checkpoint size 1); then the seal publisher
+#    Worker's `publisher_worker_first_start` seals size 1 (a seal record covering the genesis)
+#    into an empty fake mirror, one commit, and `rpl-publisher check-mirror` verifies that mirror
+#    against the log; then wrangler stops and .dev.vars gets SUBMIT_TOKEN back;
+# 4. on new state, waits until it answers, runs
+#    `cargo test -p rpl-log-worker --test e2e -- --ignored --skip first_start`, then
 #    the seal publisher's end-to-end test against the same Worker
 #    (`cargo test -p rpl-publisher --features native --test e2e -- --ignored --exact
 #    publisher_end_to_end`: the `rpl-publisher` CLI seals the log with TEST-ONLY authorities
@@ -21,12 +30,12 @@
 #    that a tampered saved root is a safety stop, exit 4), then the failover's first phase
 #    (`failover_1_before_the_switch`: entries, receipts, a checkpoint and a mirrored seal under
 #    key A);
-# 4. **failover**: stops wrangler, makes the standby key B the Worker's `LOG_SIGNING_KEY`
+# 5. **failover**: stops wrangler, makes the standby key B the Worker's `LOG_SIGNING_KEY`
 #    (.dev.vars), restarts wrangler on the same local state, and runs the second phase
 #    (`failover_2_after_the_switch`: the log carries on under B; checkpoints and receipts of
 #    both keys verify, the publisher's scan from genesis counts both eras' seals with no alarm,
 #    and the mirror extends);
-# 5. **the runbook** (README, "Runbook: recovering from that stall"): simulates a crash in the
+# 6. **the runbook** (README, "Runbook: recovering from that stall"): simulates a crash in the
 #    first round under B. With wrangler stopped, it puts A's older checkpoint (saved by phase 1)
 #    back as the local bucket's `checkpoint` (`wrangler r2 object put --local`), so the Durable
 #    Object's copy is B's and the bucket's A's; restarts, and runs `failover_3_stalled` (every
@@ -35,11 +44,11 @@
 #    stopped, it fetches the bucket's checkpoint, re-signs it with B
 #    (`rpl-ops resign-checkpoint`), puts it back, restarts, and runs
 #    `failover_4_after_the_recovery` (the log carries on under B and a seal is mirrored);
-# 6. then the seal publisher Worker's end-to-end test against the same Worker
+# 7. then the seal publisher Worker's end-to-end test against the same Worker
 #    (`../rpl-publisher-worker/scripts/e2e.sh`: a second `wrangler dev` on PORT + 1 runs the
 #    publisher, its fake GitHub and TEST-ONLY authorities on PORT + 2, the cron fired through
 #    `/__scheduled`);
-# 7. stops wrangler, puts key A back in .dev.vars, and removes the temporary state, whatever
+# 8. stops wrangler, puts key A back in .dev.vars, and removes the temporary state, whatever
 #    the outcome.
 #
 # Environment: PORT (default 8787; the publisher Worker's test also uses PORT + 1 and PORT + 2).
@@ -90,7 +99,8 @@ cleanup() {
         echo "--- wrangler log (last 60 lines) ---"
         tail -n 60 "$log"
     fi
-    # Key A back in .dev.vars (the failover put the standby key there).
+    # Key A and SUBMIT_TOKEN back in .dev.vars (the first start removed the token; the failover
+    # put the standby key there).
     if [ -f "$state/active.vars" ]; then
         cp -p "$state/active.vars" .dev.vars
     fi
@@ -110,11 +120,12 @@ grep -q '"test_only_hooks": true' .dev/config.json || {
 }
 export WRANGLER_SEND_METRICS=false
 
-# Starts wrangler on the persistent local state "$state/state" and waits until it answers.
+# Starts wrangler on the persistent local state "$persist" and waits until it answers.
+persist="$state/state"
 start_wrangler() {
     set -m
     RPL_CONFIG_FILE=.dev/config.json npx wrangler -e dev dev --port "$port" \
-        --persist-to "$state/state" --no-live-reload >>"$log" 2>&1 &
+        --persist-to "$persist" --no-live-reload >>"$log" 2>&1 &
     wrangler_pid=$!
     set +m
 
@@ -136,12 +147,63 @@ start_wrangler() {
     exit 1
 }
 
-start_wrangler
-
 token="$(sed -n 's/^SUBMIT_TOKEN=//p' .dev.vars)"
 seal_token="$(sed -n 's/^SEAL_TOKEN=//p' .dev.vars)"
+[ -n "$token" ] && [ -n "$seal_token" ] || {
+    echo ".dev.vars lacks SUBMIT_TOKEN or SEAL_TOKEN"
+    exit 1
+}
+
+# The first start: a first production deployment has no SUBMIT_TOKEN (add-entry fails closed),
+# so only POST /init starts the log. Fresh state of its own; .dev.vars without the token (the
+# test still knows it, to show it is refused).
+echo "first start: wrangler dev with SUBMIT_TOKEN unset, on fresh state"
+cp -p .dev.vars "$state/active.vars"
+(umask 077 && grep -v '^SUBMIT_TOKEN=' "$state/active.vars" >.dev.vars)
+if grep -q '^SUBMIT_TOKEN=' .dev.vars; then
+    echo "could not remove SUBMIT_TOKEN from .dev.vars"
+    exit 1
+fi
+persist="$state/first-start"
+start_wrangler
 BASE_URL="$base" SUBMIT_TOKEN="$token" SEAL_TOKEN="$seal_token" \
-    cargo test -p rpl-log-worker --test e2e -- --ignored --nocapture
+    cargo test -p rpl-log-worker --test e2e -- --ignored --nocapture --exact first_start_with_init
+mkdir "$state/first-start-mirror"
+BASE_URL="$base" SUBMIT_TOKEN="$token" SEAL_TOKEN="$seal_token" \
+    RPL_PUBLISHER_GENESIS="$here/.dev/genesis.bin" PUB_PORT="$((port + 1))" \
+    FAKE_PORT="$((port + 2))" E2E_TEST=publisher_worker_first_start \
+    MIRROR_EXPORT="$state/first-start-mirror" "$here/../rpl-publisher-worker/scripts/e2e.sh"
+# rpl-publisher check-mirror over the mirror's tip, against the log (the authorities aren't
+# asked: nothing listens on their port).
+cat >"$state/first-start-check.toml" <<TOML
+log_url = "$base"
+origin = "$(sed -n 's/.*"origin": "\(.*\)".*/\1/p' config.dev.json)"
+genesis_file = "$here/.dev/genesis.bin"
+mirror_dir = "$state/first-start-mirror"
+TOML
+for c in a b c d; do
+    printf '\n[[authority]]\nname = "test-only-tsa-%s"\nurl = "http://127.0.0.1:%s/test-only-tsa-%s"\n' \
+        "$c" "$((port + 2))" "$c" >>"$state/first-start-check.toml"
+done
+check="$(cd "$here/../.." && SEAL_TOKEN="$seal_token" cargo run --quiet -p rpl-publisher \
+    --features native -- check-mirror --config "$state/first-start-check.toml" 2>&1)" || {
+    echo "$check"
+    echo "rpl-publisher check-mirror failed on the first start's mirror"
+    exit 1
+}
+echo "$check"
+echo "$check" | grep -q "mirror ok: .* head size 2, log size 2, 1 counted seal(s)" || {
+    echo "check-mirror didn't report the first start's one seal"
+    exit 1
+}
+stop_wrangler
+cp -p "$state/active.vars" .dev.vars
+echo "first start passed: /init, the genesis at size 1, sealed and mirrored, check-mirror clean"
+
+persist="$state/state"
+start_wrangler
+BASE_URL="$base" SUBMIT_TOKEN="$token" SEAL_TOKEN="$seal_token" \
+    cargo test -p rpl-log-worker --test e2e -- --ignored --nocapture --skip first_start
 publisher_test() {
     BASE_URL="$base" SUBMIT_TOKEN="$token" SEAL_TOKEN="$seal_token" \
         RPL_PUBLISHER_GENESIS="$here/.dev/genesis.bin" RPL_FAILOVER_DIR="$state/failover" \
@@ -201,4 +263,4 @@ publisher_test failover_4_after_the_recovery
 BASE_URL="$base" SUBMIT_TOKEN="$token" SEAL_TOKEN="$seal_token" \
     RPL_PUBLISHER_GENESIS="$here/.dev/genesis.bin" PUB_PORT="$((port + 1))" \
     FAKE_PORT="$((port + 2))" "$here/../rpl-publisher-worker/scripts/e2e.sh"
-echo "end-to-end test passed (including the failover, the stall, the recovery and the publisher Worker)"
+echo "end-to-end test passed (including the first start, the failover, the stall, the recovery and the publisher Worker)"
