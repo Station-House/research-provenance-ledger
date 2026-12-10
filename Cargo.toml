@@ -3,9 +3,10 @@ resolver = "3"
 members = ["crates/rpl-sig", "crates/rpl-tlog"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
-rust-version = "1.85"
+# 1.88: `rpl-tlog` uses let chains (stable since 1.88); `rpl-sig` sets its own 1.87.
+rust-version = "1.88"
 license = "Apache-2.0"
 repository = "https://github.com/Station-House/research-provenance-ledger"
 authors = ["The Research Provenance Ledger Authors"]
