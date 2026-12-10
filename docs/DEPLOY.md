@@ -1,18 +1,22 @@
 # Deploying the log and its seal publisher
 
 The operator's runbook for the Research Provenance Ledger's first deployment (SPEC D61): the
-sequencer Worker (`crates/rpl-log-worker`) and the seal publisher Worker
-(`crates/rpl-publisher-worker`), first on **staging**, then on **production**. Run the steps in
-order, in one shell (step 0 sets its variables), with your own `wrangler` login. Nothing in this
-repository deploys anything by itself.
+sequencer Worker (`crates/rpl-log-worker`), the seal publisher Worker
+(`crates/rpl-publisher-worker`) and the alert Tail Worker that pages for both, first on
+**staging**, then on **production**. Run the steps in order, in one shell (step 0 sets its
+variables and functions), with your own `wrangler` and `cf` logins. Nothing in this repository
+deploys anything by itself.
 
 Steps that create or change something outside your machine are marked:
 
 - **[CF: creates]** / **[CF: changes]** / **[CF: deletes]**: a Cloudflare resource;
+- **[CF: zone]**: a setting of the whole `stationhouse.ai` zone, which other services share:
+  **needs the CTO's go** before it is applied;
 - **[GH: creates]** / **[GH: changes]**: a GitHub resource;
+- **[Slack: creates]**: a Slack resource;
 - **[repo: commit]**: a commit to this repository (through a pull request, as usual).
 
-Everything else only reads (`curl`, `git clone`, the local CLIs).
+Everything else only reads (`curl`, `git clone`, the local CLIs, `get` and `list` commands).
 
 ## The two environments
 
@@ -24,6 +28,8 @@ Everything else only reads (`curl`, `git clone`, the local CLIs).
 | Genesis (`crates/rpl-log-worker/`) | `genesis.staging.bin` (from `genesis.staging.json`) | `genesis.production.bin` (from `genesis.production.json`), approved by the CTO on 2026-12-10 |
 | Genesis pin (entry 0's leaf hash) | `2303a4437df71eb9b845049de689f7ea9a11f55d326816cf2a3128bfef03608f` | `f7e3b32d710af49abca2fdd15caeb22f8789346e10839c473a077c90e202d893` |
 | Log keys | its own throwaway active and standby keys | the active key (an encrypted offline backup the CTO holds) and the offline standby key (D61) |
+| Region (Durable Objects and buckets) | `wnam` | `wnam` |
+| Alert Tail Worker | `rpl-alert-staging` | `rpl-alert` |
 | Sequencer Worker | `rpl-log-staging` | `rpl-log` |
 | Tile bucket (R2, binding `public_<name>`) | `rpl-log-tiles-staging` | `rpl-log-tiles` |
 | Dedup cache (KV, binding `cache_<name>`) | created in step S2 | created in step P2 |
@@ -37,57 +43,84 @@ and the timestamp-authority bootstrap. D61's values: `P_batch` 5 s (`p_batch_mil
 `P_seal` 10 min (the cron), `P_seal_max` 15 min, `P_mmd` 60 min (`p_mmd_millis`), `P_k_tsa` 3.
 The configuration values and why each was chosen are at the end of this document.
 
-**Never, on a deployed log:** rename the Worker, change `name` in its `config.<env>.json`, remove
-a Durable Object class or its binding, delete the Worker (`wrangler delete`), or delete the tile
-bucket or its objects. The Sequencer is a Durable Object named by the config's `name` inside the
-Worker's namespace, and its storage holds the log's committed state: any of these starts a new,
-empty log or destroys the old one, and a log that grows again from an older state can sign two
-different trees of one size (equivocation).
+**Never, on a deployed log:** rename the Worker, change `name` in its `config.<env>.json`, change
+a `bucket_name` in its `wrangler.jsonc`, remove a Durable Object class or its binding, delete the
+Worker (`wrangler delete`), or delete the tile bucket or its objects. The Sequencer is a Durable
+Object named by the config's `name` inside the Worker's namespace, and its storage holds the
+log's committed state, while the tile bucket holds the tiles and checkpoints the Sequencer has
+published: any of these starts a new, empty log, points the log at an empty bucket, or destroys
+the old log, and a log that grows again from an older state can sign two different trees of one
+size (equivocation).
+
+**Irreversible once created:** the region of the Durable Objects and of the buckets, the
+buckets' names (an R2 bucket can't be renamed; a new name is a new, empty bucket), the Workers'
+names and the account they live in. Check each against this document before the step that
+creates it.
 
 ## 0. Once, before either environment
 
-1. **Decide the location** (before step S1; it can't be changed afterwards). The Durable Objects
-   (`location_hint` in `config.<env>.json`, honoured when the object is first created) and the
-   R2 buckets (`--location`, honoured when the bucket is first created) are placed in the same
-   region, `enam` (eastern North America), so each sequencing round's R2 writes stay local. To
-   choose another region, change `location_hint` in both `config.staging.json` and
-   `config.production.json` **[repo: commit]** and use the same value below.
+1. **The region: `wnam` (western North America), decided by the CTO on 2026-12-10.** The Durable
+   Objects (`location_hint` in `crates/rpl-log-worker/config.<env>.json`, honoured when the
+   object is first created) and the R2 buckets (`--location`, honoured when the bucket is first
+   created) are placed in the same region, so each sequencing round's R2 writes stay local. It
+   **can't be changed afterwards**: a Durable Object stays where it was created, and a bucket
+   can't be moved or renamed. Every `r2 bucket create` below says `--location wnam`; a unit test
+   checks that both configs say `"location_hint": "wnam"`.
 2. **Tools.** Rust stable with the `wasm32-unknown-unknown` target, `worker-build` 0.8.5
    (`cargo install --locked worker-build@0.8.5`), Node, `git`, `curl`, `openssl`, `xxd`, `age`
-   (production key only). Then the repository's pinned wrangler and the operator CLIs:
+   (production key only), the `cf` CLI (the zone steps) and `gh` (one repository secret). Then
+   the repository's pinned wrangler and the operator CLIs:
 
    ```sh
+   set -o pipefail   # a pipeline fails if any command in it fails (`age -d | ...`, `curl | ...`)
+   unset RPL_CONFIG_FILE RPL_PUBLISHER_CONFIG_FILE RPL_GENESIS_FILE   # local development only
    export REPO="$(git rev-parse --show-toplevel)"     # in a checkout of the commit to deploy
    (cd "$REPO/crates/rpl-log-worker" && npm ci)
    export WR="$REPO/crates/rpl-log-worker/node_modules/.bin/wrangler"
-   wlog() { "$WR" --cwd "$REPO/crates/rpl-log-worker" "$@"; }        # the sequencer's config
-   wpub() { "$WR" --cwd "$REPO/crates/rpl-publisher-worker" "$@"; }  # the publisher's config
+   acct()   { : "${CLOUDFLARE_ACCOUNT_ID:?export CLOUDFLARE_ACCOUNT_ID first (step 0.3)}"; }
+   wr()     { acct && "$WR" "$@"; }                                          # buckets, KV, objects
+   wlog()   { acct && "$WR" --cwd "$REPO/crates/rpl-log-worker" "$@"; }      # the sequencer
+   wpub()   { acct && "$WR" --cwd "$REPO/crates/rpl-publisher-worker" "$@"; }  # the publisher
+   walert() { acct && "$WR" --cwd "$REPO/crates/rpl-alert-worker" "$@"; }    # the alert Worker
    (cd "$REPO" && cargo build --release -p rpl-ops -p rpl-publisher --features rpl-publisher/native)
    export RPL_PUBLISHER="$REPO/target/release/rpl-publisher"
    ```
 
-   `wlog` and `wpub` run the pinned wrangler as if started in that Worker's directory, so it
-   reads that Worker's `wrangler.jsonc` and runs its build there. Run the bucket and KV commands
-   with plain `"$WR"` from the repository root, which has no `wrangler.jsonc`.
+   `wlog`, `wpub` and `walert` run the pinned wrangler as if started in that Worker's directory,
+   so it reads that Worker's `wrangler.jsonc` and runs its build there; `wr` runs it from
+   wherever you are (run it from the repository root, which has no `wrangler.jsonc`). All four
+   refuse to run until `CLOUDFLARE_ACCOUNT_ID` is set (step 0.3). `walert`'s directory is the
+   alert Worker's crate from the `rust/alerting` pull request; if it lands elsewhere, use that
+   path. The `staging` and `production` builds refuse to run while `RPL_CONFIG_FILE`,
+   `RPL_PUBLISHER_CONFIG_FILE` or `RPL_GENESIS_FILE` is set (local development's overrides), so
+   the `unset` above is also enforced.
 
-3. **Account.** The account that holds the `stationhouse.ai` zone (Workers Paid plan: the
-   CPU limits below exceed the free plan's). Log in and select it; the repository has no account
-   ID:
+3. **The account: the corporate account that holds the `stationhouse.ai` zone** (Workers Paid
+   plan: the CPU limits below exceed the free plan's). Your login may also see other accounts (a
+   personal one, say); **never deploy into any of them**. The repository has no account ID; find
+   it from the zone:
 
    ```sh
    "$WR" login
-   export CLOUDFLARE_ACCOUNT_ID=<the account's ID>
-   "$WR" whoami
+   cf zones list --name stationhouse.ai     # the zone; its account's ID is account.id
+   export CLOUDFLARE_ACCOUNT_ID=<that account ID>
+   "$WR" whoami                              # that account is listed among yours
    ```
+
+   **Export it in every shell before every step** (a new terminal starts without it, and
+   `wr`/`wlog`/`wpub`/`walert` refuse to run without it); wrangler then never asks which account
+   to use, and never picks another. Check it with `echo "$CLOUDFLARE_ACCOUNT_ID"` against
+   `cf zones list` whenever in doubt.
 
    The zone must have **no DNS record** yet for `rpl-staging.stationhouse.ai` or
    `rpl.stationhouse.ai`: deploying creates each Custom Domain's record and certificate.
 4. **A private directory for secrets**, outside the repository, kept for the bootstrap runbooks
-   (`STATE_HMAC_KEY` is needed again later):
+   (`STATE_HMAC_KEY` is needed again later). Give an absolute path, so `$SECRETS` means the same
+   directory after any `cd` and in the CLI's configuration files below:
 
    ```sh
    umask 077
-   export SECRETS=<a directory of your choosing>; mkdir -p "$SECRETS"; chmod 700 "$SECRETS"
+   export SECRETS=<an absolute path of your choosing>; mkdir -p "$SECRETS"; chmod 700 "$SECRETS"
    ```
 
 5. **The mirror repositories** exist (public, one README commit on `main`, a ruleset on `main`
@@ -99,6 +132,83 @@ different trees of one size (equivocation).
    expiry and a calendar reminder to rotate it (`wpub secret put GITHUB_TOKEN -e <env>`) before
    it lapses **[GH: creates]**. Keep the two tokens apart: staging's never reaches production.
    See `crates/rpl-publisher-worker/README.md` ("GitHub settings").
+7. **The zone rule for the two log hostnames** **[CF: zone]**, before the first log is deployed
+   (S5). Researchers' tools, monitors, the freshness check and `rpl-publisher check-mirror` are
+   automated `GET` clients; a zone-wide challenge (Security Level, I'm Under Attack) or Browser
+   Integrity Check (which blocks requests with missing or suspicious headers, such as no
+   `User-Agent`) would answer them with a challenge page or a `403` instead of the log. The log's
+   reads are public and its writes are gated by tokens, so these checks protect nothing on its
+   two hostnames. One **configuration rule** (phase `http_config_settings`), matching **only**
+   `rpl.stationhouse.ai` and `rpl-staging.stationhouse.ai`, sets Security Level to `off` and
+   Browser Integrity Check off for them; the rest of the zone is unchanged. **Bot Fight Mode is
+   already off on the zone** (checked below, read-only); keep it off, since it can't be scoped to
+   hostnames.
+
+   First, read-only:
+
+   ```sh
+   cf bot-management get --zone stationhouse.ai          # fight_mode: false (Bot Fight Mode off)
+   cf zones settings get security_level --zone stationhouse.ai   # the zone's own: unchanged by the rule
+   cf zones settings get browser_check --zone stationhouse.ai    # the zone's own: unchanged by the rule
+   cf rulesets entrypoint get http_config_settings --zone stationhouse.ai
+   #   the zone's configuration rules: a ruleset (note its id), or "not found" if it has none
+   ```
+
+   The rule (not a secret; written where the other files are):
+
+   ```sh
+   cat > "$SECRETS/rpl-config-rule.json" <<'EOF'
+   {
+     "ref": "rpl_log_hosts_no_challenge",
+     "description": "RPL log hostnames: public reads, token-gated writes; no challenge, no Browser Integrity Check",
+     "expression": "http.host in {\"rpl.stationhouse.ai\" \"rpl-staging.stationhouse.ai\"}",
+     "action": "set_config",
+     "action_parameters": { "security_level": "off", "bic": false },
+     "enabled": true
+   }
+   EOF
+   ```
+
+   **With the CTO's go**, apply it in one of two ways, depending on the read above. Each command
+   takes `--validate-only` first, which checks the request without applying it.
+
+   - The zone already has a `http_config_settings` ruleset: add the rule at its end (the other
+     rules stay as they are; a later rule's settings win over an earlier one's):
+
+     ```sh
+     cf rulesets rules create <the ruleset's id> --zone stationhouse.ai \
+       --body "$(cat "$SECRETS/rpl-config-rule.json")"
+     ```
+
+   - It has none: create it with this one rule:
+
+     ```sh
+     cf rulesets entrypoint update http_config_settings --zone stationhouse.ai \
+       --body "{\"rules\": [$(cat "$SECRETS/rpl-config-rule.json")]}"
+     ```
+
+     **Never** run `entrypoint update` on an existing ruleset: it replaces all of its rules.
+
+   Verify, read-only: `cf rulesets entrypoint get http_config_settings --zone stationhouse.ai`
+   lists the rule with that expression, enabled, and nothing else in it changed; once a log is
+   deployed (S5, P5), a request without a `User-Agent` reaches the log rather than a `403` (see
+   there).
+8. **Alerts: the Slack webhook and the freshness check's secret.** Paging is a Tail Worker per
+   environment (`rpl-alert-staging`, `rpl-alert`, from the `rust/alerting` pull request) that
+   posts the RPL Workers' alert lines to a Slack channel, and a scheduled GitHub Actions workflow
+   in this repository, `.github/workflows/rpl-freshness.yml` (same pull request), that pages
+   when the production log is unreachable or leaves entries unsealed past `P_mmd`, so an outage
+   of the Workers or of the cron still pages. Both post through the CTO's Slack **incoming
+   webhook** **[Slack: creates]**; its URL is a secret: keep it out of files, history and chat,
+   and paste it at each prompt below. **[GH: changes]** the repository secret the workflow reads
+   (needs `rust/alerting` merged, or about to be: without the secret the workflow fails visibly
+   and posts nothing):
+
+   ```sh
+   gh secret set RPL_SLACK_WEBHOOK_URL --repo Station-House/research-provenance-ledger
+   #   paste the webhook URL at the prompt
+   gh secret list --repo Station-House/research-provenance-ledger   # RPL_SLACK_WEBHOOK_URL
+   ```
 
 ## Staging
 
@@ -110,13 +220,14 @@ export LOG=https://rpl-staging.stationhouse.ai
 ### S1. Buckets
 
 **[CF: creates]** the log's tile bucket and the publisher's state bucket, both private (no
-public access, no `r2.dev` URL, no custom domain on either):
+public access, no `r2.dev` URL, no custom domain on either). Their names and region are final
+(step 0.1): an R2 bucket can't be renamed or moved.
 
 ```sh
-"$WR" r2 bucket create rpl-log-tiles-staging --location enam
-"$WR" r2 bucket create rpl-publisher-state-staging --location enam
-"$WR" r2 bucket dev-url get rpl-log-tiles-staging         # must say it is disabled
-"$WR" r2 bucket dev-url get rpl-publisher-state-staging   # must say it is disabled
+wr r2 bucket create rpl-log-tiles-staging --location wnam
+wr r2 bucket create rpl-publisher-state-staging --location wnam
+wr r2 bucket dev-url get rpl-log-tiles-staging         # must say it is disabled
+wr r2 bucket dev-url get rpl-publisher-state-staging   # must say it is disabled
 ```
 
 Clients never read the buckets directly: they read through the log Worker's `GET` routes (see
@@ -127,7 +238,7 @@ Clients never read the buckets directly: they read through the log Worker's `GET
 **[CF: creates]** the KV namespace:
 
 ```sh
-"$WR" kv namespace create rpl-log-dedup-staging
+wr kv namespace create rpl-log-dedup-staging
 ```
 
 It prints the namespace's `id`. **[repo: commit]** put it in place of
@@ -153,7 +264,29 @@ The staging log keys are the two files `rpl-ops keygen --origin rpl-staging.stat
 wrote when the staging genesis was built (the active and the standby key, mode 0600, outside the
 repository). They are throwaway keys: never the production keys, never in git.
 
-### S4. Deploy the log
+### S4. Deploy the alert Worker
+
+> **Needs the `rust/alerting` pull request merged first**, and this checkout at a commit that
+> has it.
+
+The log and the publisher name `rpl-alert-staging` as their Tail Worker (`tail_consumers` in
+their `wrangler.jsonc`), so it is deployed first: a producer is never deployed naming a Tail
+Worker that doesn't exist yet. **[CF: creates]** the Worker (no route), then at once
+**[CF: changes]** its secret:
+
+```sh
+walert deploy -e staging
+walert secret put SLACK_WEBHOOK_URL -e staging     # paste the webhook URL at the prompt
+walert secret list -e staging                       # SLACK_WEBHOOK_URL
+```
+
+The alert Worker's README (`rust/alerting`) says what it posts and how it de-duplicates; S11
+checks that a staged alert reaches the channel.
+
+### S5. Deploy the log
+
+Before it: the zone rule of step 0.7 is in place (`cf rulesets entrypoint get
+http_config_settings --zone stationhouse.ai`, read-only).
 
 **[CF: creates]** the Worker `rpl-log-staging`, its Durable Object classes (migration `v1`) and
 the Custom Domain `rpl-staging.stationhouse.ai` (its DNS record and certificate):
@@ -161,12 +294,17 @@ the Custom Domain `rpl-staging.stationhouse.ai` (its DNS record and certificate)
 ```sh
 wlog deploy -e staging
 curl -sS -o /dev/null -w '%{http_code}\n' "$LOG/checkpoint"        # 404: no log yet
+curl -sS -o /dev/null -w '%{http_code}\n' -A '' "$LOG/checkpoint"  # 404 too, never 403 (step 0.7)
 curl -sS -o /dev/null -w '%{http_code}\n' -X POST --data-binary x "$LOG/add-entry"   # 401
 ```
 
+On the first deploy the Custom Domain's DNS record and certificate can take a minute or so: until
+then `curl` fails to connect or to verify the certificate. Wait 30 to 60 seconds and repeat; any
+answer from the Worker (the `404` above) means the domain is live.
+
 With no secret set, every gate fails closed and nothing has touched the Sequencer.
 
-### S5. The log's secrets
+### S6. The log's secrets
 
 **[CF: changes]** (each `secret put` deploys a new version of the Worker):
 
@@ -177,10 +315,10 @@ wlog secret put SUBMIT_TOKEN -e staging < "$SECRETS/staging-submit-token"
 wlog secret list -e staging          # LOG_SIGNING_KEY, SEAL_TOKEN, SUBMIT_TOKEN
 ```
 
-### S6. Start the log (genesis only) and check entry 0
+### S7. Start the log (genesis only) and check entry 0
 
 > **Needs `rpl-log-worker`'s `POST /init` (a separate pull request) merged first**, and the
-> staging sequencer deployed (S4) from a commit that has it. Without it nothing but a first
+> staging sequencer deployed (S5) from a commit that has it. Without it nothing but a first
 > `POST /add-entry` starts the log; production has no `SUBMIT_TOKEN`, and staging starts the
 > same way as production so that its first seal rehearses production's.
 
@@ -207,10 +345,11 @@ G="$REPO/crates/rpl-log-worker/genesis.staging.bin"
 curl -fsS "$LOG/tile/entries/000.p/1" | tail -c +3 | cmp - "$G" && echo 'leaf 0 is the staging genesis'
 ```
 
-(An entry bundle is each entry's two-byte big-endian length, then its bytes.) Nothing else is
-appended until the publisher's first seal (S8) and the smoke test (S9).
+(An entry bundle is each entry's two-byte big-endian length, then its bytes. With step 0.2's
+`pipefail`, a failed `curl` fails the whole pipeline instead of handing `xxd` or `cmp` an empty
+input.) Nothing else is appended until the publisher's first seal (S9) and the smoke test (S10).
 
-### S7. Deploy the publisher, then its secrets
+### S8. Deploy the publisher, then its secrets
 
 **[CF: creates]** the Worker `rpl-publisher-staging` and its cron; no route:
 
@@ -230,7 +369,7 @@ wpub secret list -e staging   # GITHUB_TOKEN, SEAL_TOKEN, STATE_HMAC_KEY
 
 `SEAL_TOKEN` is the same value as the log's.
 
-### S8. Verify the first seal and its mirror commit
+### S9. Verify the first seal and its mirror commit
 
 The cron runs at every tenth minute (UTC). Watch one run:
 
@@ -241,15 +380,20 @@ wpub tail -e staging --format pretty
 **[GH: changes]** (by the Worker): as production's will, the first run seals the tree of size 1
 (the genesis alone), the sequencer appends the seal record as leaf 1, and the Worker commits one
 mirror entry, `checkpoints/00000000000000000002` (the checkpoint of size 2 that covers the
-record), plus the head copy `checkpoint`. Check the mirror and
-the Worker's state, read-only:
+record), plus the head copy `checkpoint`. Check the mirror and the Worker's state, read-only:
 
 ```sh
 git clone https://github.com/Station-House/rpl-checkpoints-staging "$SECRETS/mirror-staging"
 git -C "$SECRETS/mirror-staging" log --stat --oneline
-"$WR" r2 object get rpl-publisher-state-staging/rpl-publisher/mirror-tip --remote --pipe | head -1
-"$WR" r2 object get rpl-publisher-state-staging/rpl-publisher/stopped --remote --pipe   # must not exist
+git -C "$SECRETS/mirror-staging" rev-parse HEAD
+wr r2 object get rpl-publisher-state-staging/rpl-publisher/mirror-tip --remote --pipe
+#   four lines: rpl-publisher-state/v1 <tag>, rpl-publisher-mirror-tip/v1, the commit, the size:
+#   the commit must be the rev-parse above, and the size 2
+wr r2 object get rpl-publisher-state-staging/rpl-publisher/stopped --remote --pipe   # must not exist
 ```
+
+(The mirror tip isn't secret: its first line is an HMAC tag over the rest, which proves nothing
+without `STATE_HMAC_KEY`.)
 
 Then re-verify the whole mirror against the log with the CLI. Its configuration
 (`$SECRETS/publisher-staging.toml`; relative paths are relative to this file, so use absolute
@@ -291,7 +435,7 @@ echo "exit $?"     # 0: every mirrored checkpoint verifies, each covers a counte
 
 (`check-mirror` only reads, and needs no seal token.)
 
-### S9. Smoke test
+### S10. Smoke test
 
 **[CF: changes]** append a few entries:
 
@@ -305,8 +449,8 @@ curl -fsS "$LOG/receipt/2" | cmp - "$SECRETS/staging-receipt-1" && echo 'receipt
 ```
 
 Each answers within `P_batch` (5 s) with a receipt; the first is leaf 2 (leaf 1 is the first
-seal record), and `GET /receipt/2` serves the same bytes again. After the next cron run (at most 10 minutes),
-**[GH: changes]** (by the Worker) the mirror has a second entry above the first:
+seal record), and `GET /receipt/2` serves the same bytes again. After the next cron run (at most
+10 minutes), **[GH: changes]** (by the Worker) the mirror has a second entry above the first:
 
 ```sh
 git -C "$SECRETS/mirror-staging" pull --ff-only
@@ -317,12 +461,35 @@ echo "exit $?"     # 0, with two seals
 
 A run with nothing new to seal is idle: it asks no authority and writes nothing (the mirror
 doesn't move). Check in the Worker's logs that no line is at error level (`SAFETY STOP`,
-`STOPPED`, `ALERT`).
+`STOPPED`, `ALERT`), and that the channel got no alert.
 
-### S10. Optional: rehearse the stop and the failover on staging
+### S11. An alert, end to end
 
-- The latch: write it, watch the next run log `STOPPED`, then clear it with the README's
-  runbook (`crates/rpl-publisher-worker/README.md`, "Clearing the latch").
+**[CF: changes]** Stage a real `ALERT` on staging: take the publisher's seal token away, so its
+runs fail.
+
+```sh
+wpub secret delete SEAL_TOKEN -e staging
+```
+
+Each run now fails, and the third in a row (`alert_after_failures` = 3, so within 30 minutes)
+logs `ALERT: 3 consecutive failed runs ...` at error level. **Check that it reaches the Slack
+channel** through `rpl-alert-staging`, with the environment (staging), the Worker and the line.
+Then put the token back; the next run succeeds and resets the count:
+
+```sh
+wpub secret put SEAL_TOKEN -e staging < "$SECRETS/staging-seal-token"
+```
+
+The alert Worker de-duplicates: an alert that repeats on every run posts once, not every 10
+minutes (its README gives the rule). If the channel stays silent, check the alert Worker's own
+logs (`walert tail -e staging --format pretty`) before going on: production's paging is the same
+code.
+
+### S12. Optional: rehearse the stop and the failover on staging
+
+- The latch: write it, watch the next run log `STOPPED` (the channel gets it too), then clear it
+  with the README's runbook (`crates/rpl-publisher-worker/README.md`, "Clearing the latch").
 - The failover (SPEC D61): `wlog secret put LOG_SIGNING_KEY -e staging < <the staging standby
   key file>`, append an entry, check that the next seal is mirrored and
   `check-mirror` passes; then put the active key back.
@@ -331,6 +498,8 @@ doesn't move). Check in the Worker's logs that no line is at error level (`SAFET
 
 Production differs from staging in three ways: its log key comes from the CTO's encrypted
 backup, `SUBMIT_TOKEN` stays unset, and so nothing but the genesis and seal records is appended.
+Check `echo "$CLOUDFLARE_ACCOUNT_ID"` once more (step 0.3): production goes into the account that
+holds the `stationhouse.ai` zone, and no other.
 
 ```sh
 export LOG=https://rpl.stationhouse.ai
@@ -338,18 +507,18 @@ export LOG=https://rpl.stationhouse.ai
 
 ### P1. Buckets
 
-**[CF: creates]**, both private:
+**[CF: creates]**, both private, in `wnam`; names and region are final (step 0.1):
 
 ```sh
-"$WR" r2 bucket create rpl-log-tiles --location enam
-"$WR" r2 bucket create rpl-publisher-state --location enam
-"$WR" r2 bucket dev-url get rpl-log-tiles          # disabled
-"$WR" r2 bucket dev-url get rpl-publisher-state    # disabled
+wr r2 bucket create rpl-log-tiles --location wnam
+wr r2 bucket create rpl-publisher-state --location wnam
+wr r2 bucket dev-url get rpl-log-tiles          # disabled
+wr r2 bucket dev-url get rpl-publisher-state    # disabled
 ```
 
 ### P2. The dedup cache, and its ID in the repository
 
-**[CF: creates]** `"$WR" kv namespace create rpl-log-dedup-production`; **[repo: commit]** its
+**[CF: creates]** `wr kv namespace create rpl-log-dedup-production`; **[repo: commit]** its
 `id` in place of `REPLACE_WITH_PRODUCTION_KV_ID` in `crates/rpl-log-worker/wrangler.jsonc`, and
 deploy from that commit (until then every production build of the sequencer refuses).
 
@@ -363,7 +532,23 @@ printf 'Authorization: Bearer %s\n' "$(cat "$SECRETS/production-seal-token")" > 
 
 No `SUBMIT_TOKEN`. Never reuse a staging value.
 
-### P4. Deploy the log, then its secrets
+### P4. Deploy the alert Worker
+
+> **Needs the `rust/alerting` pull request merged first** (as S4), and S11's staged alert seen in
+> the channel.
+
+**[CF: creates]** `rpl-alert`, then **[CF: changes]** its secret, before the log and the
+publisher that name it:
+
+```sh
+walert deploy -e production
+walert secret put SLACK_WEBHOOK_URL -e production   # paste the webhook URL at the prompt
+walert secret list -e production                     # SLACK_WEBHOOK_URL
+```
+
+### P5. Deploy the log, then its secrets
+
+Before it: the zone rule of step 0.7 is in place (read-only check as in S5).
 
 **[CF: creates]** the Worker `rpl-log`, its Durable Object classes and the Custom Domain
 `rpl.stationhouse.ai`:
@@ -371,19 +556,32 @@ No `SUBMIT_TOKEN`. Never reuse a staging value.
 ```sh
 wlog deploy -e production
 curl -sS -o /dev/null -w '%{http_code}\n' "$LOG/checkpoint"        # 404: no log yet
+curl -sS -o /dev/null -w '%{http_code}\n' -A '' "$LOG/checkpoint"  # 404 too, never 403 (step 0.7)
 ```
 
+As in S5, the new Custom Domain's DNS record and certificate can take 30 to 60 seconds; repeat
+the `curl` until the Worker answers.
+
 **[CF: changes]** the log key straight from its age-encrypted backup into the secret, never
-through a file or the shell's history (age asks for the passphrase on the terminal):
+through a file or the shell's history. Step 0.2's `set -o pipefail` must be on in this shell
+(`set -o | grep pipefail` says `on`), so that a failing `age` (a wrong passphrase, a mistyped
+path) fails the pipeline visibly:
 
 ```sh
 age -d -i <your age identity> <the active key's backup>.age | wlog secret put LOG_SIGNING_KEY -e production
+echo "exit $?"     # 0; anything else: age or wrangler failed, so put the key again
 wlog secret put SEAL_TOKEN -e production < "$SECRETS/production-seal-token"
 wlog secret list -e production      # exactly LOG_SIGNING_KEY and SEAL_TOKEN: no SUBMIT_TOKEN
 curl -sS -o /dev/null -w '%{http_code}\n' -X POST --data-binary x "$LOG/add-entry"   # 401
 ```
 
-### P5. Start the log (genesis only) and check entry 0
+age asks for the passphrase on the terminal. If the backup was encrypted with a passphrase
+directly (`age -p`) rather than to an identity, **omit `-i <your age identity>`**. Even if a
+failed `age` left an empty or wrong secret, the Sequencer refuses to start with a key that isn't
+one of the genesis's log keys (`crates/rpl-log-worker/README.md`, "Startup checks"), so it never
+signs with it; P6 would show it.
+
+### P6. Start the log (genesis only) and check entry 0
 
 > **Needs `rpl-log-worker`'s `POST /init` (a separate pull request) merged first**, and the
 > production sequencer deployed from a commit that has it. Without it nothing but a first
@@ -411,7 +609,7 @@ G="$REPO/crates/rpl-log-worker/genesis.production.bin"
 curl -fsS "$LOG/tile/entries/000.p/1" | tail -c +3 | cmp - "$G" && echo 'leaf 0 is the approved genesis'
 ```
 
-### P6. Deploy the publisher, then its secrets
+### P7. Deploy the publisher, then its secrets
 
 **[CF: creates]** the Worker `rpl-publisher` and its cron, then at once **[CF: changes]** its
 secrets:
@@ -427,12 +625,12 @@ wpub secret list -e production
 Keep `$SECRETS/production-state-hmac-key` (mode 0600, and backed up as the CTO's other keys are):
 the bootstrap runbook needs it.
 
-### P7. Verify the first seal and its mirror commit
+### P8. Verify the first seal and its mirror commit
 
 The publisher seals a log that holds only the genesis: entry 0 isn't a seal record, so it counts
 as pending (`crates/rpl-publisher/src/seal.rs`, step 5), and
 `crates/rpl-publisher/tests/offline.rs` (`the_first_run_seals_the_genesis`) checks that the first
-run's seal is of size 1. So the first run after P6 **[GH: changes]** (by the Worker) seals the
+run's seal is of size 1. So the first run after P7 **[GH: changes]** (by the Worker) seals the
 tree of size 1, the sequencer appends the seal record as leaf 1, and the mirror gets one commit
 adding `checkpoints/00000000000000000002` (the checkpoint of size 2 that covers the record) and
 `checkpoint`. Later runs are idle until entries are appended: the only entry past the seal is the
@@ -442,18 +640,27 @@ seal record itself.
 wpub tail -e production --format pretty      # one run: sealed, mirrored
 git clone https://github.com/Station-House/rpl-checkpoints "$SECRETS/mirror-production"
 git -C "$SECRETS/mirror-production" log --stat --oneline
+git -C "$SECRETS/mirror-production" rev-parse HEAD
+wr r2 object get rpl-publisher-state/rpl-publisher/mirror-tip --remote --pipe
+#   four lines, as in S9: the commit must be the rev-parse above, and the size 2
+wr r2 object get rpl-publisher-state/rpl-publisher/stopped --remote --pipe   # must not exist
 ```
 
 and `check-mirror` with `$SECRETS/publisher-production.toml`, the staging file with
 `log_url = "https://rpl.stationhouse.ai"`, `origin = "rpl.stationhouse.ai/log"`, the production
 genesis and the production clone; exit `0`.
 
-### P8. Alerts
+### P9. Paging is live
 
-Page on any error-level line from either Worker (Workers Logs is on for both;
-`crates/rpl-publisher-worker/README.md` lists the publisher's lines). Workers Logs stores and
-queries; it doesn't page by itself, so route the error lines to whatever pages you (a Logpush job
-to the alerting system, or a Tail Worker) **[CF: creates]**.
+- **The Tail Worker** (`rpl-alert`, P4) receives both production Workers' logs: their
+  `wrangler.jsonc` name it in `tail_consumers`. S11 proved the same code on staging; nothing is
+  staged on production.
+- **The freshness check** (`.github/workflows/rpl-freshness.yml`, scheduled, production by
+  default) needs the repository secret of step 0.8. Run it once by hand (the repository's
+  Actions tab, "Run workflow", or `gh workflow run rpl-freshness.yml --repo
+  Station-House/research-provenance-ledger`) **[GH: changes]**: it passes and posts nothing on a
+  healthy log (an idle log is healthy).
+- Workers Logs (on for both Workers) keeps every line for queries; it doesn't page by itself.
 
 ## Stopping, and rolling back
 
@@ -462,18 +669,20 @@ to the alerting system, or a Tail Worker) **[CF: creates]**.
 
   ```sh
   printf 'operator stop: %s\n' '<reason>' \
-    | "$WR" r2 object put rpl-publisher-state/rpl-publisher/stopped --pipe --remote
+    | wr r2 object put rpl-publisher-state/rpl-publisher/stopped --pipe --remote
   ```
 
-  It logs `STOPPED` at error level on every trigger. Clear it only with the README's runbook
-  ("Clearing the latch": read it, check the mirror with `check-mirror`, resolve, bootstrap if
-  needed, then delete it). For staging, use the `-staging` bucket.
+  It logs `STOPPED` at error level on every trigger (the alert Worker posts it). Clear it only
+  with the README's runbook ("Clearing the latch": read it, check the mirror with
+  `check-mirror`, resolve, bootstrap if needed, then delete it). For staging, use the `-staging`
+  bucket.
 - **Disable the cron** (no trigger at all). **[CF: changes]** Set `"crons": []` in the
   environment's `triggers` in a local, uncommitted copy of
   `crates/rpl-publisher-worker/wrangler.jsonc` and run `wpub triggers deploy -e production`, or
   delete the trigger in the dashboard (the Worker's Settings, Triggers). Re-enable with the
-  committed file (`git checkout` it), then `wpub triggers deploy -e production`. While the cron is off nothing seals;
-  receipted entries pass `P_mmd` after 60 minutes.
+  committed file (`git checkout` it), then `wpub triggers deploy -e production`. While the cron is
+  off nothing seals; receipted entries pass `P_mmd` after 60 minutes (and the freshness check
+  pages).
 - **Stop appends.** **[CF: changes]** `wlog secret delete SUBMIT_TOKEN -e <env>` (production
   has none) closes `POST /add-entry`; deleting the log's `SEAL_TOKEN` closes `/seal` and
   `/seal/nudge` (the publisher's runs then fail and page).
@@ -481,9 +690,9 @@ to the alerting system, or a Tail Worker) **[CF: creates]**.
   Worker without a key: the Sequencer refuses to start and signs nothing, while the `GET` routes
   keep serving what is in the bucket. Putting the same key back resumes from the stored state.
 - **Roll back the code.** **[CF: changes]** `wlog deployments list -e <env>`, then
-  `wlog rollback <version id> -e <env>` (`wpub` for the publisher). Only to a version built from the same
-  `config.<env>.json` `name` and the same genesis; the Durable Objects' storage isn't rolled
-  back, and mustn't be.
+  `wlog rollback <version id> -e <env>` (`wpub` for the publisher). Only to a version built from
+  the same `config.<env>.json` `name` and the same genesis; the Durable Objects' storage isn't
+  rolled back, and mustn't be.
 - **A log key lost or a crash after a failover:** `crates/rpl-log-worker/README.md` ("Several
   genesis log keys, and failover", and its runbook). A compromised key needs a new log and
   genesis (SPEC §21).
@@ -491,11 +700,13 @@ to the alerting system, or a Tail Worker) **[CF: creates]**.
 ## Tearing staging down (staging only)
 
 Staging is disposable. **[CF: deletes]** in this order, and never with `-e production`:
-`wpub delete -e staging` (the publisher), `wlog delete -e staging` (the log:
-this destroys its Durable Objects, so the staging log), then empty and delete
-`rpl-log-tiles-staging` and `rpl-publisher-state-staging`, delete the KV namespace, and revoke
-staging's GitHub token **[GH: changes]**. The mirror repository stays (its ruleset blocks
-deleting `main`).
+`wpub delete -e staging` (the publisher), `wlog delete -e staging` (the log: this destroys its
+Durable Objects, so the staging log), then `walert delete -e staging` (the alert Worker, once
+nothing names it as a Tail Worker), then empty and delete `rpl-log-tiles-staging` and
+`rpl-publisher-state-staging`, delete the KV namespace, and revoke staging's GitHub token
+**[GH: changes]**. The mirror repository stays (its ruleset blocks deleting `main`). The zone
+rule of step 0.7 may keep `rpl-staging.stationhouse.ai` in its expression; it matches nothing
+once the hostname is gone.
 
 ## What is public
 
@@ -506,7 +717,8 @@ deleting `main`).
   `Access-Control-Allow-Origin: *` (`crates/rpl-log-worker/src/frontend.rs`, `serve_object`).
   The Worker reads them from the tile bucket, so **the bucket itself stays private**: public
   bucket access would add a second read path that bypasses the Worker's path checks and headers,
-  and serves nothing the Worker doesn't.
+  and serves nothing the Worker doesn't. The zone rule (step 0.7) keeps automated readers from
+  being challenged on the two log hostnames.
 - **Writes are gated:** `POST /add-entry` by `SUBMIT_TOKEN` (unset in production), `POST /seal`,
   `/seal/nudge` and `/init` (once merged) by `SEAL_TOKEN`; each fails closed when its secret is
   unset.
@@ -514,7 +726,7 @@ deleting `main`).
   each mirrored checkpoint against the genesis (SPEC §7.3).
 - **The publisher's state bucket is private** and only the publisher Worker is bound to it; its
   objects are authenticated with `STATE_HMAC_KEY` anyway (D64). The publisher has no route and no
-  `fetch` handler.
+  `fetch` handler; nor has the alert Worker a route.
 - **The publisher reaches the log over HTTPS at the Custom Domain**, with a plain `fetch`: a
   Worker on a Custom Domain accepts same-zone `fetch` from another Worker without a service
   binding (Cloudflare's Custom Domains documentation, "Worker to Worker communication"; a Worker
@@ -526,7 +738,7 @@ deleting `main`).
 
 Every value in `config.staging.json` and `config.production.json` of both Workers, and in
 `wrangler.jsonc`. Staging and production are identical except for names, origins, URLs, buckets,
-the KV namespace and the mirror.
+the KV namespace, the alert Worker and the mirror.
 
 ### The sequencer (`crates/rpl-log-worker/config.<env>.json`)
 
@@ -544,7 +756,7 @@ the KV namespace and the mirror.
 | `max_batch_entries` | `256` | unused with no batchers; Azul's default (validated positive) |
 | `batch_timeout_millis` | `100` | unused with no batchers; Azul's default |
 | `clean_interval_secs` | `600` | the Cleaner deletes partial tiles superseded by full ones; one run cleans up to about 127 000 entries (Azul), so every 10 minutes keeps up with about 200 entries a second, far above this log's rate, at a tenth of the default's R2 operations |
-| `location_hint` | `enam` | the Durable Objects next to the buckets (step 0.1); honoured at creation only |
+| `location_hint` | `wnam` | the CTO's region (2026-12-10); the Durable Objects next to the buckets, created `--location wnam` (step 0.1), so each round's R2 writes stay local. Honoured at creation only; a unit test pins it |
 | `test_only_hooks` | `false` | never in a deployed build (build.rs refuses the hooks' feature outside `dev`) |
 
 ### The publisher (`crates/rpl-publisher-worker/config.<env>.json`)
@@ -576,7 +788,8 @@ the KV namespace and the mirror.
 | Log `limits.cpu_ms` | `30000` | the heaviest request is a seal (up to six token verifications and one code-1 signature, about 0.3 s in wasm) and the heaviest alarm a round signing twice; 30 s (the paid plan's default, stated) is wide headroom |
 | Publisher `limits.cpu_ms` | `60000` | one run is a seal (token verifications, a scan of the entries since the saved state) plus one audit step (at most 64 seal records, each a composite verification of about 0.6 ms in wasm and up to six token and issuing-CA verifications, and 4096 entries): a few seconds; 60 s is about tenfold headroom under the 5 min ceiling. Waiting on fetches isn't CPU; the cron's wall-clock limit is 15 min |
 | `observability.enabled` | `true` | Workers Logs keeps the error-level lines the alerts depend on |
-| Buckets | `rpl-log-tiles-staging`, `rpl-log-tiles`; `rpl-publisher-state-staging`, `rpl-publisher-state` | the log's tile bucket, and the publisher's dedicated private bucket (never the tile bucket) |
+| `tail_consumers` | `rpl-alert-staging`, `rpl-alert` | the alert Tail Worker of the same environment receives each invocation's logs and outcome and posts the alerts to Slack (step 0.8); deployed before the Workers that name it (S4, P4) |
+| Buckets | `rpl-log-tiles-staging`, `rpl-log-tiles`; `rpl-publisher-state-staging`, `rpl-publisher-state` | the log's tile bucket, and the publisher's dedicated private bucket (never the tile bucket); final once created |
 | KV | `REPLACE_WITH_<ENV>_KV_ID` until steps S2 and P2 | known only once created; `build.rs` refuses that environment's build while it is a placeholder |
 | Durable Objects, migration | `Sequencer`, `Batcher`, `Cleaner`; `v1` | as `dev`; never removed on a deployed log |
-| Build | `DEPLOY_ENV=<env> worker-build --release` | embeds `config.<env>.json` and `genesis.<env>.bin`; no feature, so no TEST-ONLY code |
+| Build | `DEPLOY_ENV=<env> worker-build --release` | embeds `config.<env>.json` and `genesis.<env>.bin`; no feature, so no TEST-ONLY code; `build.rs` refuses while `RPL_CONFIG_FILE`, `RPL_PUBLISHER_CONFIG_FILE` or `RPL_GENESIS_FILE` is set (overrides are for `dev` only) |
