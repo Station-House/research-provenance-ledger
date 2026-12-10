@@ -31,6 +31,12 @@
 //!    deletes the latch, and the next trigger seals;
 //! 6. a tampered R2 `scan-state` (its tag doesn't verify) is a safety stop; with the object put
 //!    back and the latch deleted, runs resume.
+//!
+//! `publisher_worker_first_start` (`E2E_TEST=publisher_worker_first_start`, run by
+//! `crates/rpl-log-worker/scripts/e2e.sh`'s first phase) is the first deployment instead: a log
+//! started by `POST /init` with `SUBMIT_TOKEN` unset, holding only the genesis. The first trigger
+//! seals size 1 (a seal record covering the genesis) into an empty mirror, one commit; the next
+//! is idle. The mirror's tip is written to `$MIRROR_EXPORT` for `rpl-publisher check-mirror`.
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -414,4 +420,81 @@ async fn publisher_worker_end_to_end() {
     assert!(lines.contains("rpl-publisher-worker: sealed: "), "{lines}");
     assert!(lines.contains("scan state: resumed at size"), "{lines}");
     assert!(mirrored_head(&fake, &policy).checkpoint().size > third.checkpoint().size);
+}
+
+/// The first deployment (`crates/rpl-log-worker/scripts/e2e.sh`'s first phase): the log was
+/// started by `POST /init` with `SUBMIT_TOKEN` unset and holds only the genesis. The first
+/// trigger seals it (size 1) into the empty mirror in one commit, the head covering the seal
+/// record (size 2); the next trigger is idle. The tip's files go to `$MIRROR_EXPORT`, where the
+/// script runs `rpl-publisher check-mirror` over them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs both Workers under `wrangler dev`, the log fresh from POST /init (scripts/e2e.sh)"]
+async fn publisher_worker_first_start() {
+    let base = env("BASE_URL").trim_end_matches('/').to_owned();
+    let genesis =
+        Genesis::from_bytes(&std::fs::read(env("RPL_PUBLISHER_GENESIS")).unwrap()).unwrap();
+    let policy = WitnessPolicy::from_genesis(&genesis).unwrap();
+    let port: u16 = env("FAKE_PORT").parse().unwrap();
+    let fake = FakeGitHub::start(port, BRANCH, &env("GITHUB_TOKEN"), Some(tsa_handler())).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let worker = Worker {
+        url: env("PUB_URL").trim_end_matches('/').to_owned(),
+        log: env("WRANGLER_LOG"),
+        client: client.clone(),
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let today = u64::try_from(now.as_millis()).unwrap() / DAY_MS * DAY_MS;
+    let at = |minutes: u64| today + 12 * HOUR_MS + minutes * MINUTE_MS;
+    let done = "rpl-publisher-worker: audit: ";
+
+    // The log holds the genesis only.
+    let note = client
+        .get(format!("{base}/checkpoint"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(policy.open(&note).unwrap().checkpoint().size, 1);
+
+    // The first trigger: the genesis sealed, the empty mirror's first commit.
+    let commits = fake.lock().commits.len();
+    let lines = worker.fire(at(0), done).await;
+    assert!(lines.contains("rpl-publisher-worker: sealed: "), "{lines}");
+    let head = mirrored_head(&fake, &policy);
+    assert_eq!(
+        head.checkpoint().size,
+        2,
+        "the head covers the genesis and the seal record"
+    );
+    let tip = {
+        let r = fake.lock();
+        assert_eq!(r.commits.len(), commits + 1, "one commit");
+        let tip = r.tip(BRANCH);
+        assert_eq!(r.commits[&tip].2, "rpl-publisher: checkpoint 2");
+        assert_eq!(r.tsa_requests, 4, "one request per authority");
+        tip
+    };
+
+    // Nothing new since (the seal record is the publisher's own): idle.
+    let lines = worker.fire(at(10), done).await;
+    assert!(lines.contains("rpl-publisher-worker: idle: "), "{lines}");
+    assert_eq!(fake.lock().tip(BRANCH), tip, "nothing written");
+
+    // The mirror's files, for `rpl-publisher check-mirror`.
+    let dir = std::path::PathBuf::from(env("MIRROR_EXPORT"));
+    let r = fake.lock();
+    let paths = r.paths(&tip);
+    for path in &paths {
+        let file = dir.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, r.file_at(&tip, path).unwrap()).unwrap();
+    }
+    println!(
+        "first start: the genesis sealed, mirrored at size {} in one commit; {paths:?} exported",
+        head.checkpoint().size
+    );
 }

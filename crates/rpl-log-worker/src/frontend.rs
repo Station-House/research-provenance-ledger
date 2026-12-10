@@ -2,8 +2,9 @@
 // Cloudflare, Inc.; BSD-3-Clause, https://opensource.org/licenses/BSD-3-Clause).
 
 //! The Worker's HTTP API (the crate README documents it): `POST /add-entry`, the operator's
-//! `POST /seal` and `POST /seal/nudge` (timestamp-authority phase), `GET /receipt/<index>`, and the
-//! public objects `GET /checkpoint`, `GET /tile/...` and `GET /receipt-batch/...`.
+//! `POST /seal` and `POST /seal/nudge` (timestamp-authority phase) and `POST /init`,
+//! `GET /receipt/<index>`, and the public objects `GET /checkpoint`, `GET /tile/...` and
+//! `GET /receipt-batch/...`.
 
 use axum::{
     Router,
@@ -42,14 +43,15 @@ use crate::{
         BATCH_KEY_PREFIX, BatchObject, ListFrom, ListPage, batch_key, find_batch_start,
         parse_batch_key,
     },
+    init::INIT_ENDPOINT,
     seal::{SEAL_ENDPOINT, SEAL_NUDGE_ENDPOINT, SealOutcome},
 };
 
 /// The Worker secret holding the interim submission token.
 pub const SUBMIT_TOKEN_SECRET: &str = "SUBMIT_TOKEN";
 
-/// The Worker secret holding the operator's seal token (`POST /seal`), separate from
-/// [`SUBMIT_TOKEN_SECRET`].
+/// The Worker secret holding the operator's seal token (`POST /seal`, `POST /seal/nudge` and
+/// `POST /init`), separate from [`SUBMIT_TOKEN_SECRET`].
 pub const SEAL_TOKEN_SECRET: &str = "SEAL_TOKEN";
 
 /// The response header naming an accepted entry's leaf index (on `200` and `503` from
@@ -82,6 +84,7 @@ async fn main(req: HttpRequest, env: Env, _ctx: Context) -> Result<axum::http::R
         .route("/add-entry", post(add_entry))
         .route("/seal", post(seal))
         .route("/seal/nudge", post(seal_nudge))
+        .route("/init", post(init))
         .route("/receipt/{index}", get(get_receipt))
         .route("/checkpoint", get(get_checkpoint))
         .route("/tile/{*path}", get(get_tile))
@@ -228,7 +231,21 @@ async fn read_batch(bucket: &Bucket, first_index: LeafIndex) -> Result<Option<Ba
 /// Whether `headers` carry the secret `name` as a bearer token ([`authorized`]); logs an unset
 /// secret, which fails closed.
 fn authorized_by(env: &Env, headers: &HeaderMap, name: &str) -> bool {
-    let token = env.secret(name).ok().map(|s| Zeroizing::new(s.to_string()));
+    authorized_by_secret(|n| env_secret(env, n), headers, name)
+}
+
+/// The Worker secret `name`, if set.
+fn env_secret(env: &Env, name: &str) -> Option<Zeroizing<String>> {
+    env.secret(name).ok().map(|s| Zeroizing::new(s.to_string()))
+}
+
+/// [`authorized_by`] over a secret lookup (`secret(name)`: the Worker's secret `name`, if set).
+fn authorized_by_secret(
+    secret: impl FnOnce(&str) -> Option<Zeroizing<String>>,
+    headers: &HeaderMap,
+    name: &str,
+) -> bool {
+    let token = secret(name);
     if token.as_deref().is_none_or(String::is_empty) {
         log::error!(
             "{}: {name} is unset: refusing every request it gates",
@@ -340,6 +357,62 @@ async fn seal_nudge(State(env): State<Env>, headers: HeaderMap) -> AxumResponse 
     }
 }
 
+/// `POST /init`: the operator's start of the log, for a log that never receives an `add-entry`
+/// (`crate::init`): the Sequencer Durable Object makes sure Azul's sequencer is initialized (the
+/// log created, the genesis queued while it is empty, the alarm set) and answers `200` with the
+/// checkpoint's size. Gated by `SEAL_TOKEN` exactly as `/seal` is (`SUBMIT_TOKEN` doesn't open
+/// it), in every bootstrap phase. Idempotent; it appends nothing but the genesis that Azul's
+/// initialization queues itself. The body is ignored (send none).
+#[worker::send]
+async fn init(State(env): State<Env>, headers: HeaderMap) -> AxumResponse {
+    init_gated(|n| env_secret(&env, n), &headers, || init_sequencer(&env)).await
+}
+
+/// `/init`'s gate, then `forward` (only if the request carries `SEAL_TOKEN`).
+async fn init_gated<F: Future<Output = Result<AxumResponse>>>(
+    secret: impl FnOnce(&str) -> Option<Zeroizing<String>>,
+    headers: &HeaderMap,
+    forward: impl FnOnce() -> F,
+) -> AxumResponse {
+    if !authorized_by_secret(secret, headers, SEAL_TOKEN_SECRET) {
+        return unauthorized();
+    }
+    forward().await.unwrap_or_else(internal)
+}
+
+/// Sends `/init` to the Sequencer Durable Object and passes on its answer: `200` with its
+/// status line, or its error's status and message (`503` if it couldn't be reached).
+async fn init_sequencer(env: &Env) -> Result<AxumResponse> {
+    let stub = get_durable_object_stub(
+        env,
+        &CONFIG.name,
+        None,
+        generic_log_worker::SEQUENCER_BINDING,
+        CONFIG.location_hint.as_deref(),
+    )?;
+    let req = Request::new_with_init(
+        &format!("http://fake_url.com{INIT_ENDPOINT}"),
+        &RequestInit {
+            method: Method::Post,
+            ..Default::default()
+        },
+    )?;
+    let mut resp = match stub.fetch_with_request(req).await {
+        Ok(r) => r,
+        Err(e) => {
+            log::error!("{}: sequencer request failed: {e}", CONFIG.name);
+            return Ok(plain(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sequencer unavailable; retry\n",
+            ));
+        }
+    };
+    let status =
+        StatusCode::from_u16(resp.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let text = resp.text().await.unwrap_or_default();
+    Ok(text_response(status, text))
+}
+
 /// Forwards a seal (`body`) or a nudge to the Sequencer Durable Object's `endpoint`, with
 /// `do_headers`, and answers with the appended entry's receipt, or the refusal (its status,
 /// message and, on a floor refusal, the `rpl-seal-floor` header).
@@ -386,11 +459,9 @@ async fn seal_and_receipt(
     receipt_after_sequencing(env, &outcome.metadata, &outcome.record).await
 }
 
-/// A refusal from the Sequencer Durable Object, passed on: its status and message, and on the
-/// `409` refusing `size(S) ≤ floor` the floor as the `rpl-seal-floor` header (a decimal; anything
-/// else from the object is dropped, so a client never reads a malformed floor).
-fn refusal_response(status: StatusCode, text: String, floor: Option<&str>) -> AxumResponse {
-    let mut resp = (
+/// `text` as a `no-store` plain-text response with `status`.
+fn text_response(status: StatusCode, text: String) -> AxumResponse {
+    (
         status,
         [
             (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
@@ -398,7 +469,14 @@ fn refusal_response(status: StatusCode, text: String, floor: Option<&str>) -> Ax
         ],
         text,
     )
-        .into_response();
+        .into_response()
+}
+
+/// A refusal from the Sequencer Durable Object, passed on: its status and message, and on the
+/// `409` refusing `size(S) ≤ floor` the floor as the `rpl-seal-floor` header (a decimal; anything
+/// else from the object is dropped, so a client never reads a malformed floor).
+fn refusal_response(status: StatusCode, text: String, floor: Option<&str>) -> AxumResponse {
+    let mut resp = text_response(status, text);
     if status == StatusCode::CONFLICT
         && let Some(floor) = floor.and_then(parse_index)
     {
@@ -705,6 +783,98 @@ mod tests {
         let resp = unauthorized();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(resp.headers()[header::WWW_AUTHENTICATE], "Bearer");
+    }
+
+    fn block_on<T>(fut: impl Future<Output = T>) -> T {
+        use std::task::{Context, Poll, Waker};
+        let mut fut = std::pin::pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+                return v;
+            }
+        }
+    }
+
+    /// `/init`'s gate over a Worker whose `SUBMIT_TOKEN` is `submit-secret` and whose
+    /// `SEAL_TOKEN` is `seal` (unset if `None`): the response's status, and whether the request
+    /// was forwarded to the sequencer.
+    fn init_with(seal: Option<&'static str>, headers: &HeaderMap) -> (StatusCode, bool) {
+        let forwarded = std::cell::Cell::new(false);
+        let secret = move |name: &str| match name {
+            SUBMIT_TOKEN_SECRET => Some(Zeroizing::new("submit-secret".to_owned())),
+            SEAL_TOKEN_SECRET => seal.map(|s| Zeroizing::new(s.to_owned())),
+            _ => None,
+        };
+        let resp = block_on(init_gated(secret, headers, || {
+            forwarded.set(true);
+            std::future::ready(Ok(text_response(
+                StatusCode::OK,
+                "initialized: checkpoint size 1\n".into(),
+            )))
+        }));
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            assert_eq!(resp.headers()[header::WWW_AUTHENTICATE], "Bearer");
+        }
+        (resp.status(), forwarded.get())
+    }
+
+    /// `POST /init` opens only with `SEAL_TOKEN`, exactly as `/seal`: never with `SUBMIT_TOKEN`,
+    /// two `Authorization` headers, or with `SEAL_TOKEN` unset or empty (fails closed); a
+    /// refused request never reaches the sequencer.
+    #[test]
+    fn init_is_gated_by_the_seal_token_only() {
+        let refused = (StatusCode::UNAUTHORIZED, false);
+        assert_eq!(init_with(Some("s3al"), &headers(None)), refused);
+        assert_eq!(
+            init_with(Some("s3al"), &headers(Some("Bearer wrong"))),
+            refused
+        );
+        assert_eq!(
+            init_with(Some("s3al"), &headers(Some("Bearer submit-secret"))),
+            refused,
+            "SUBMIT_TOKEN doesn't open /init"
+        );
+        let mut two = headers(Some("Bearer s3al"));
+        two.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer s3al"),
+        );
+        assert_eq!(init_with(Some("s3al"), &two), refused);
+        for unset in [None, Some("")] {
+            for given in [None, Some("Bearer "), Some("Bearer submit-secret")] {
+                assert_eq!(
+                    init_with(unset, &headers(given)),
+                    refused,
+                    "{unset:?} {given:?}"
+                );
+            }
+        }
+        assert_eq!(
+            init_with(Some("s3al"), &headers(Some("Bearer s3al"))),
+            (StatusCode::OK, true)
+        );
+        // The sequencer's failure is a 500, never a 200.
+        let resp = block_on(init_gated(
+            |_| Some(Zeroizing::new("s3al".to_owned())),
+            &headers(Some("Bearer s3al")),
+            || std::future::ready(Err(Error::RustError("unreachable".into()))),
+        ));
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// The Sequencer's `/init` answer is passed on as plain text, `no-store`.
+    #[test]
+    fn init_answers_are_plain_and_not_cached() {
+        for status in [StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE] {
+            let resp = text_response(status, "x\n".into());
+            assert_eq!(resp.status(), status);
+            assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(
+                resp.headers()[header::CONTENT_TYPE],
+                "text/plain; charset=utf-8"
+            );
+        }
     }
 
     #[test]
