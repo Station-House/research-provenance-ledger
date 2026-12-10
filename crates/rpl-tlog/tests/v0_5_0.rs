@@ -1473,6 +1473,8 @@ fn the_policy_digest_binds_every_verdict_parameter() {
     reordered.swap(0, 1);
     let mut renamed = tsa::authorities();
     renamed[0].name = "tsa-z".into();
+    // Under the genesis's pin kind, so each row below differs from it in its named parameter
+    // only (the pin kind has its own row).
     let other_key = WitnessPolicy::from_parts(
         w.policy.binding().clone(),
         &[composite_key(CODE3, 72).public_key().clone()],
@@ -1482,7 +1484,8 @@ fn the_policy_digest_binds_every_verdict_parameter() {
         3,
         BootstrapPhase::TimestampAuthority,
     )
-    .unwrap();
+    .unwrap()
+    .with_tsa_pin_kind(w.policy.tsa_pin_kind());
     let two_keys = WitnessPolicy::from_parts(
         w.policy.binding().clone(),
         &[
@@ -1495,7 +1498,8 @@ fn the_policy_digest_binds_every_verdict_parameter() {
         3,
         BootstrapPhase::TimestampAuthority,
     )
-    .unwrap();
+    .unwrap()
+    .with_tsa_pin_kind(w.policy.tsa_pin_kind());
     let digests = [
         ("a pin distrusted", policy_with(&w, &without_d2(), 3)),
         ("k_tsa", policy_with(&w, &tsa::authorities(), 4)),
