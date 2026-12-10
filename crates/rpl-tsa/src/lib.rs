@@ -33,8 +33,9 @@
 //!
 //! ## Issuing-CA pins
 //!
-//! Under [`PinKind::IssuingCa`] ([`verify_token_with_pin_kind`], [`attestations_with_pin_kind`])
-//! a token counts for authority `A` iff, besides every check below:
+//! Under [`PinKind::IssuingCa`] ([`verify_token_with_pin_kind`],
+//! [`verify_response_with_pin_kind`], [`attestations_with_pin_kind`]) a token counts for
+//! authority `A` iff, besides every check below:
 //!
 //! - the **signer's certificate `S`** (the one the `SignerInfo`'s `sid` identifies, step 3) is a
 //!   timestamping leaf: its extended key usage is present, critical and exactly
@@ -42,8 +43,11 @@
 //!   is within its validity (steps 4, 7 and 9, which apply whatever the pin kind);
 //! - the token's own `certificates` carry an **issuer `I`** whose SHA-256 is one of `A`'s pins,
 //!   where `I`'s subject equals `S`'s issuer (DER); `I` is a CA (`basicConstraints` present with
-//!   `cA` true, and `keyCertSign` in its key usage if it has one); `I`'s key is RSA-3072 or
-//!   larger, or P-384; `genTime` is within `I`'s validity; and **`S`'s signature verifies under
+//!   `cA` true, and `keyCertSign` in its key usage if it has one); `I`'s extended key usage, if
+//!   it has one (of either criticality), contains `id-kp-timeStamping` or `anyExtendedKeyUsage`
+//!   (defence in depth: an operator can't pin a CA meant for something else, such as a
+//!   `serverAuth`-only CA); `I`'s key is RSA-3072 or larger, or P-384; `genTime` is within `I`'s
+//!   validity; and **`S`'s signature verifies under
 //!   `I`'s key** with `sha256`/`sha384`/`sha512WithRSAEncryption` (RSA) or `ecdsa-with-SHA384`
 //!   (P-384), `S`'s `signatureAlgorithm` equal to its `tbsCertificate.signature`. Nothing else is
 //!   accepted (no listed authority's CA signs with RSA-PSS).
@@ -139,8 +143,8 @@ pub use error::{Disallowed, IssuerError, TsaError};
 pub use request::{TimeStampRequest, checkpoint_imprint, checkpoint_text};
 pub use verify::{
     Accuracy, PinKind, PinnedAuthority, TimeAttestation, attestations, attestations_with_pin_kind,
-    token_from_response, validate_authorities, verify_response, verify_token,
-    verify_token_with_certificates, verify_token_with_pin_kind,
+    token_from_response, validate_authorities, verify_response, verify_response_with_pin_kind,
+    verify_token, verify_token_with_certificates, verify_token_with_pin_kind,
 };
 
 /// This crate's version (`CARGO_PKG_VERSION`). A verdict on a token can change between versions

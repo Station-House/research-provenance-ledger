@@ -33,7 +33,8 @@ pass on 1.88.0).
   timestamping leaf (critical EKU of exactly `id-kp-timeStamping`, not a CA, RSA-3072+ or P-384,
   `genTime` in its validity); and the token's own certificates carry a CA certificate `I`
   pinned by the authority, with `I`'s subject equal to `S`'s issuer, `cA` true (and
-  `keyCertSign` if it has a key usage), an RSA-3072+ or P-384 key, `genTime` in its validity,
+  `keyCertSign` if it has a key usage), `id-kp-timeStamping` or `anyExtendedKeyUsage` in its
+  extended key usage if it has one, an RSA-3072+ or P-384 key, `genTime` in its validity,
   and `S`'s signature verifying under `I`'s key with `sha256`/`sha384`/`sha512WithRSAEncryption`
   or `ecdsa-with-SHA384`. `S` must be issued directly by `I`. Every leaf constraint applies to
   `S`, never to another certificate in the token (the lesson of CVE-2026-39984). A token whose
@@ -74,7 +75,8 @@ let (atts, errors) = attestations_with_pin_kind(&tokens, &imprint, &authorities,
 `TimeAttestation` carries the authority's index and name, `gen_time_ms` (`genTime` floored to
 whole seconds, in Unix milliseconds), the serial number, policy, signature algorithm and key
 size, certificate hash, and the recorded-but-unchecked accuracy, `tsa` name, nonce and ordering.
-`verify_token_with_certificates` accepts the signer's certificate out of band, for tokens issued
+`verify_response_with_pin_kind` is `token_from_response` followed by `verify_token_with_pin_kind`
+(`verify_response` keeps signing-certificate pins). `verify_token_with_certificates` accepts the signer's certificate out of band, for tokens issued
 without `certReq` (under issuing-CA pins the pinned CA must still be in the token).
 
 The full verification checklist is in the crate documentation (`src/lib.rs`).

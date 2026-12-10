@@ -520,6 +520,24 @@ pub fn verify_response<A: PinnedAuthority>(
     verify_token(&token, expected_imprint, authorities, nonce)
 }
 
+/// [`token_from_response`] followed by [`verify_token_with_pin_kind`] (with no extra
+/// certificates): [`verify_response`] with the authorities' pins of the given [`PinKind`], for
+/// a format-3 genesis's issuing-CA pins.
+///
+/// # Errors
+///
+/// As [`token_from_response`] and [`verify_token_with_pin_kind`].
+pub fn verify_response_with_pin_kind<A: PinnedAuthority>(
+    response_der: &[u8],
+    expected_imprint: &[u8; 32],
+    authorities: &[A],
+    pin_kind: PinKind,
+    nonce: Option<&[u8]>,
+) -> Result<TimeAttestation, TsaError> {
+    let token = token_from_response(response_der)?;
+    verify_token_with_pin_kind(&token, expected_imprint, authorities, pin_kind, nonce, &[])
+}
+
 /// Verifies every token and keeps **one attestation per distinct authority, by name**: the
 /// first valid token for each, in input order (SPEC §7.2: each authority counts at most once
 /// toward `k_tsa`). A token matching any of an authority's pins counts for that authority, and
@@ -936,7 +954,8 @@ fn check_certificate_profile(cert: &Certificate) -> Result<(), TsaError> {
 ///
 /// Each pinned certificate must, without reference to any other certificate in the token: have
 /// `leaf`'s issuer as its subject (DER); be a CA (`basicConstraints` present with `cA` true,
-/// and `keyCertSign` in its key usage if it has one); have a key D51 allows; and verify `leaf`'s
+/// and `keyCertSign` in its key usage if it has one); allow timestamping if it has an extended
+/// key usage (`id-kp-timeStamping` or `anyExtendedKeyUsage`); have a key D51 allows; and verify `leaf`'s
 /// signature (`tbsCertificate`) with an allowed algorithm. `genTime` is checked against its
 /// validity later ([`check_issuer_validity`]). Nothing beyond one level is built: `leaf` must be
 /// issued directly by a pinned certificate.
@@ -1015,6 +1034,22 @@ fn check_issuer(issuer: &Certificate, leaf: &Certificate) -> Result<(), IssuerEr
     match tbs.get_extension::<KeyUsage>() {
         Err(_) => return Err(IssuerError::KeyUsage),
         Ok(Some((_, ku))) if !ku.key_cert_sign() => return Err(IssuerError::KeyUsage),
+        Ok(_) => {}
+    }
+    // Defence in depth: a CA whose extended key usage is present must allow timestamping (or any
+    // purpose). Absent, or of either criticality, it is accepted.
+    match tbs.get_extension::<ExtendedKeyUsage>() {
+        Err(_) => return Err(IssuerError::ExtendedKeyUsage("is malformed or repeated")),
+        Ok(Some((_, eku)))
+            if !eku
+                .0
+                .iter()
+                .any(|o| *o == oid::KP_TIME_STAMPING || *o == oid::ANY_EXTENDED_KEY_USAGE) =>
+        {
+            return Err(IssuerError::ExtendedKeyUsage(
+                "has neither id-kp-timeStamping nor anyExtendedKeyUsage",
+            ));
+        }
         Ok(_) => {}
     }
     let key = algorithm::signer_key(tbs.subject_public_key_info()).map_err(|e| match e {

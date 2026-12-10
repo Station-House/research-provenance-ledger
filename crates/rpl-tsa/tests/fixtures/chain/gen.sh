@@ -37,6 +37,7 @@ key() { openssl genpkey $2 -out "$1.key"; }
 key ca-p384 "$P384";        cert ca-p384 ca-p384 'issuing CA P-384' root ext_ca sha384
 key ca-rsa3072 "$RSA3072";  cert ca-rsa3072 ca-rsa3072 'issuing CA RSA-3072' root ext_ca sha384
 cert ca-p384-reissued ca-p384 'issuing CA P-384' root ext_ca sha384   # ca-p384's subject and key, another certificate
+cert ca-p384-reissued-expired ca-p384 'issuing CA P-384' root ext_ca sha384 20200101000000Z 20210101000000Z   # the same, valid only in 2020
 key ca-sibling "$P384";     cert ca-sibling ca-sibling 'issuing CA P-384' root ext_ca sha384   # ca-p384's subject, another key
 key ca-other "$P384";       cert ca-other ca-other 'issuing CA other' root ext_ca sha384
 key ca-expired "$P384";     cert ca-expired ca-expired 'issuing CA expired' root ext_ca sha384 20200101000000Z 20210101000000Z
@@ -44,6 +45,9 @@ key ca-rsa2048 "$RSA2048";  cert ca-rsa2048 ca-rsa2048 'issuing CA RSA-2048' roo
 key not-ca "$P384";         cert not-ca not-ca 'not a CA' root ext_not_ca sha384
 key ca-no-bc "$P384";       cert ca-no-bc ca-no-bc 'CA without basicConstraints' root ext_ca_no_bc sha384
 key ca-no-certsign "$P384"; cert ca-no-certsign ca-no-certsign 'CA without keyCertSign' root ext_ca_no_certsign sha384
+key ca-eku-server "$P384";  cert ca-eku-server ca-eku-server 'issuing CA with EKU serverAuth' root ext_ca_eku_server sha384
+key ca-eku-any "$P384";     cert ca-eku-any ca-eku-any 'issuing CA with EKU anyExtendedKeyUsage' root ext_ca_eku_any sha384
+key ca-eku-tsa "$P384";     cert ca-eku-tsa ca-eku-tsa 'issuing CA with EKU serverAuth and timeStamping' root ext_ca_eku_tsa sha384
 key subca "$P384";          cert subca subca 'sub-CA under the P-384 CA' ca-p384 ext_subca sha384
 
 # The leaves. Every P-384 leaf shares the key leaf-p384.key (each certificate has its own
@@ -69,6 +73,9 @@ cert leaf-under-weak-ca     leaf-p384    'TSA under the RSA-2048 CA'  ca-rsa2048
 cert leaf-under-not-ca      leaf-p384    'TSA under a non-CA'         not-ca         ext_tsa             sha384  # rejected
 cert leaf-under-no-bc       leaf-p384    'TSA under a CA without basicConstraints' ca-no-bc ext_tsa      sha384  # rejected
 cert leaf-under-no-certsign leaf-p384    'TSA under a CA without keyCertSign' ca-no-certsign ext_tsa     sha384  # rejected
+cert leaf-under-eku-server  leaf-p384    'TSA under the serverAuth-EKU CA' ca-eku-server ext_tsa    sha384  # rejected
+cert leaf-under-eku-any     leaf-p384    'TSA under the anyExtendedKeyUsage CA' ca-eku-any ext_tsa   sha384  # valid
+cert leaf-under-eku-tsa     leaf-p384    'TSA under the timeStamping-EKU CA' ca-eku-tsa  ext_tsa     sha384  # valid
 cert leaf-two-level         leaf-p384    'TSA two levels down'        subca          ext_tsa             sha384  # rejected
 
 for f in ./*.pem; do

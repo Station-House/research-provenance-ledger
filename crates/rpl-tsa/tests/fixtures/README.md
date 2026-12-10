@@ -71,6 +71,7 @@ crates/rpl-tsa/tests/fixtures/chain/gen.sh
 | `ca-p384.cer` | Pinned issuing CA, P-384 (`ecdsa-with-SHA384`) |
 | `ca-rsa3072.cer` | Pinned issuing CA, RSA-3072 |
 | `ca-p384-reissued.cer` | `ca-p384`'s subject and key in another certificate (a token matching two authorities) |
+| `ca-p384-reissued-expired.cer` | The same, valid only in 2020 (two authorities are refused before the validity filter) |
 | `ca-sibling.cer` | `ca-p384`'s subject with another key (the pinned CA's sibling) |
 | `ca-other.cer` | Another CA, never pinned |
 | `ca-expired.cer` | A CA valid only in 2020 |
@@ -78,6 +79,9 @@ crates/rpl-tsa/tests/fixtures/chain/gen.sh
 | `not-ca.cer` | `basicConstraints` `cA` false (with `keyCertSign`) |
 | `ca-no-bc.cer` | No `basicConstraints` |
 | `ca-no-certsign.cer` | `cA` true, key usage without `keyCertSign` |
+| `ca-eku-server.cer` | A CA whose extended key usage is `serverAuth` only (not a timestamping CA) |
+| `ca-eku-any.cer` | A CA whose extended key usage is `anyExtendedKeyUsage` (non-critical) |
+| `ca-eku-tsa.cer` | A CA whose extended key usage is `serverAuth` and `timeStamping` (critical) |
 | `subca.cer` | A CA issued by `ca-p384` (a two-level chain) |
 | `leaf-p384.{cer,pk8}` | Valid: P-384 leaf, critical `timeStamping` EKU, by `ca-p384` |
 | `leaf-rsa3072.{cer,pk8}` | Valid: RSA-3072 leaf by `ca-rsa3072` (`sha256WithRSAEncryption`) |
@@ -90,11 +94,14 @@ crates/rpl-tsa/tests/fixtures/chain/gen.sh
 | `leaf-expired.cer` | Rejected: valid only in 2020 |
 | `leaf-sibling.cer`, `leaf-other.cer` | Rejected: issued by `ca-sibling`; by `ca-other` |
 | `leaf-under-expired-ca.cer`, `leaf-under-weak-ca.cer`, `leaf-under-not-ca.cer`, `leaf-under-no-bc.cer`, `leaf-under-no-certsign.cer` | Rejected: issued by the CA of that name |
+| `leaf-under-eku-server.cer` | Rejected: issued by `ca-eku-server` |
+| `leaf-under-eku-any.cer`, `leaf-under-eku-tsa.cer` | Valid: issued by `ca-eku-any`; by `ca-eku-tsa` |
 | `leaf-two-level.cer` | Rejected under `ca-p384`: issued by `subca` |
 
 Every P-384 leaf shares `leaf-p384`'s key, and the tests sign with it as whichever certificate
-the case needs. A leaf whose signature doesn't verify is `leaf-p384` with one bit flipped, built
-in `tests/ca_pins.rs`.
+the case needs. A leaf whose signature doesn't verify is `leaf-p384` with one bit flipped, and a
+leaf whose outer `signatureAlgorithm` differs from its `tbsCertificate.signature` is `leaf-sha512`
+or `leaf-p384` with that field rewritten, both built in `tests/ca_pins.rs`.
 
 ## `public/`: real public authorities
 

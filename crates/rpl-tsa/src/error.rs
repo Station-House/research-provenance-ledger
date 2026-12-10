@@ -232,6 +232,11 @@ pub enum IssuerError {
     /// Its key usage, present, doesn't include `keyCertSign`, or is malformed or repeated.
     #[error("its key usage doesn't allow keyCertSign")]
     KeyUsage,
+    /// Its extended key usage, present, contains neither `id-kp-timeStamping` nor
+    /// `anyExtendedKeyUsage`, or is malformed or repeated (defence in depth: the pin is of a CA
+    /// that may issue timestamping certificates). Its absence and its criticality don't matter.
+    #[error("its extended key usage {0}")]
+    ExtendedKeyUsage(&'static str),
     /// Its key isn't allowed (D51: RSA-3072 or larger, or P-384).
     #[error("its key is not allowed: {0}")]
     Key(Disallowed),

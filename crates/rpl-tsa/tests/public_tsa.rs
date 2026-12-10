@@ -13,8 +13,8 @@ mod common;
 use common::{fixture, imprint};
 use rpl_tsa::{
     Disallowed, HashAlgorithm, IssuerError, PinKind, SignatureAlgorithm, TsaError, attestations,
-    attestations_with_pin_kind, token_from_response, verify_response, verify_token,
-    verify_token_with_pin_kind,
+    attestations_with_pin_kind, token_from_response, verify_response,
+    verify_response_with_pin_kind, verify_token, verify_token_with_pin_kind,
 };
 
 fn h(s: &str) -> [u8; 32] {
@@ -370,9 +370,28 @@ fn sample_request_is_the_sample_imprint() {
 fn real_tokens_verify_under_issuing_ca_pins() {
     let pins = ca_pinned();
     for (file, imprint, name, leaf, gen_time_ms) in ca_table() {
-        let token = token_from_response(&fixture(&format!("{file}.tsr"))).unwrap();
+        let response = fixture(&format!("{file}.tsr"));
+        let token = token_from_response(&response).unwrap();
         let a = verify_token_with_pin_kind(&token, &imprint, &pins, PinKind::IssuingCa, None, &[])
             .unwrap_or_else(|e| panic!("{file}: {e}"));
+        // The response, verified whole under the same pins: the same attestation. Under
+        // signing-certificate pins (`verify_response`'s kind) its leaf isn't pinned.
+        assert_eq!(
+            verify_response_with_pin_kind(&response, &imprint, &pins, PinKind::IssuingCa, None),
+            Ok(a.clone()),
+            "{file}"
+        );
+        assert_eq!(
+            verify_response_with_pin_kind(
+                &response,
+                &imprint,
+                &pins,
+                PinKind::SigningCertificate,
+                None
+            ),
+            verify_response(&response, &imprint, &pins, None),
+            "{file}"
+        );
         assert_eq!(a.authority_name, name, "{file}");
         assert_eq!(pins[a.authority_index].0, name, "{file}");
         assert_eq!(a.cert_sha256, leaf, "{file}: the leaf the SignerInfo names");
@@ -437,36 +456,35 @@ fn other_public_authorities_fail_under_the_six_ca_pins() {
             "{name}"
         );
     }
-    // Pinned by their own CAs, Apple's RSA-2048 leaf and SSL.com's P-256 leaf still fail D51.
-    let apple = [(
-        "apple",
-        h("66285e2e374d00a8ba3d8d3d04393a48bd16554b284bc88dabec85b479adcd6b"),
-    )];
-    let sslcom = [(
-        "sslcom",
-        h("a06cee4e0f3f70e5307db186eab839d5bcce91bb65c9077099dce31c16bfa5ad"),
-    )];
-    for (name, pins) in [("apple", apple), ("sslcom", sslcom)] {
-        let got = verify_token_with_pin_kind(
+    // Pinned by their own issuing CAs, both still fail D51, at different checks. Apple's
+    // issuing CA ("Apple Timestamp Certification Authority") has an RSA-2048 key itself, so
+    // Apple fails on the CA's key; SSL.com's ("SSL.com Timestamping Issuing RSA CA 2") is
+    // RSA-4096 and passes, so SSL.com fails on its P-256 leaf.
+    let apple_ca = h("66285e2e374d00a8ba3d8d3d04393a48bd16554b284bc88dabec85b479adcd6b");
+    let sslcom_ca = h("a06cee4e0f3f70e5307db186eab839d5bcce91bb65c9077099dce31c16bfa5ad");
+    let verify_under = |name: &str, ca: [u8; 32]| {
+        verify_token_with_pin_kind(
             &token_from_response(&response(name)).unwrap(),
             &imprint(),
-            &pins,
+            &[(name, ca)],
             PinKind::IssuingCa,
             None,
             &[],
-        );
-        assert!(
-            matches!(
-                got,
-                Err(TsaError::Disallowed(_)
-                    | TsaError::Issuer {
-                        error: IssuerError::Key(_),
-                        ..
-                    })
-            ),
-            "{name}: {got:?}"
-        );
-    }
+        )
+    };
+    assert_eq!(
+        verify_under("apple", apple_ca),
+        Err(TsaError::Issuer {
+            cert_sha256: apple_ca,
+            error: IssuerError::Key(Disallowed::RsaModulusTooSmall { bits: 2048 }),
+        })
+    );
+    assert_eq!(
+        verify_under("sslcom", sslcom_ca),
+        Err(TsaError::Disallowed(Disallowed::Curve {
+            curve: "1.2.840.10045.3.1.7".into(),
+        }))
+    );
 }
 
 #[test]
