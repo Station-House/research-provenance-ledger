@@ -15,8 +15,9 @@
                 // DEPLOY_ENV selects config.dev.json in build.rs; RPL_GENESIS_FILE, if set in
                 // the calling shell, selects the genesis (see build.rs). Stable Rust, so no
                 // --panic-unwind (it needs nightly): a panic aborts the isolate, and the
-                // Durable Objects recover from their storage.
-                "command": "cargo install -q --locked worker-build@0.8.5 && DEPLOY_ENV=dev worker-build --release"
+                // Durable Objects recover from their storage. worker-build 0.8.5 is installed
+                // only if it isn't already.
+                "command": "(worker-build --version 2>/dev/null | grep -qx 0.8.5 || cargo install -q --locked worker-build@0.8.5) && DEPLOY_ENV=dev worker-build --release"
             },
             "workers_dev": false,
             // Local only: these ids name Miniflare's simulated namespace and bucket.

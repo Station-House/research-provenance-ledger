@@ -8,7 +8,8 @@
 # 4. stops wrangler and removes the temporary state, whatever the outcome.
 #
 # Environment: PORT (default 8787). Needs Rust (with the wasm32-unknown-unknown target), Node
-# and npm; installs the crate's pinned wrangler (npm ci) and worker-build if missing.
+# and npm; installs the crate's pinned wrangler (npm ci) and worker-build if missing. Wrangler's
+# telemetry is off (WRANGLER_SEND_METRICS=false).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -42,8 +43,10 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 export RPL_GENESIS_FILE=.dev/genesis.bin
+export WRANGLER_SEND_METRICS=false
 set -m
-npx wrangler -e dev dev --port "$port" --persist-to "$state/state" >"$log" 2>&1 &
+npx wrangler -e dev dev --port "$port" --persist-to "$state/state" --no-live-reload \
+    >"$log" 2>&1 &
 wrangler_pid=$!
 set +m
 
@@ -53,7 +56,7 @@ for _ in $(seq 1 300); do
         echo "wrangler dev exited"
         exit 1
     fi
-    code="$(curl -s -o /dev/null -w '%{http_code}' "$base/checkpoint" || true)"
+    code="$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' "$base/checkpoint" || true)"
     if [ "$code" = "200" ] || [ "$code" = "404" ]; then
         echo "wrangler dev is ready"
         break

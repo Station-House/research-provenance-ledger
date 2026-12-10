@@ -5,16 +5,22 @@ on:
     branches: [main]
   pull_request:
 
+# Read-only token: these jobs only check the tree.
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Third-party actions are pinned to a commit; the tag or branch is in the comment.
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Format
         run: cargo fmt --all --check
       # Every workspace crate: rpl-sig, rpl-tlog, rpl-ops and rpl-log-worker (built natively
@@ -32,7 +38,7 @@ jobs:
       - name: Clippy (wasm32), the sequencer Worker
         run: cargo clippy --target wasm32-unknown-unknown -p rpl-log-worker -- -D warnings
       - name: Install worker-build
-        run: cargo install worker-build@0.8.5 --locked
+        run: worker-build --version 2>/dev/null | grep -qx '0.8.5' || cargo install worker-build@0.8.5 --locked
       # The Worker's own build, against the committed build-only dev genesis. Stable Rust, so
       # no --panic-unwind (see crates/rpl-log-worker/README.md).
       - name: Worker build (worker-build, dev environment)
@@ -46,15 +52,17 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Third-party actions are pinned to a commit; the tag or branch is in the comment.
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
       - name: Install worker-build
-        run: cargo install worker-build@0.8.5 --locked
+        run: worker-build --version 2>/dev/null | grep -qx '0.8.5' || cargo install worker-build@0.8.5 --locked
       - name: Install wrangler (pinned by package-lock.json)
         working-directory: crates/rpl-log-worker
         run: npm ci --no-fund --no-audit
