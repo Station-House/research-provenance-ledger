@@ -1,0 +1,15 @@
+{
+    "name": "dev",
+    "origin": "rpl-dev.example/log",
+    "logging_level": "info",
+    "p_mmd_millis": 60000,
+    "p_batch_millis": 1000,
+    "max_sequence_skips": 0,
+    "sequence_skip_threshold_millis": null,
+    "max_entry_size": 65535,
+    "num_batchers": 0,
+    "max_batch_entries": 256,
+    "batch_timeout_millis": 100,
+    "clean_interval_secs": 60,
+    "location_hint": null
+}

@@ -1,1 +1,5 @@
 /target
+# Local development secrets and state (rpl-ops dev-setup defaults to the current directory).
+.dev.vars
+.dev.vars.*
+.dev/

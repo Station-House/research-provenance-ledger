@@ -5,7 +5,7 @@ use std::{cell::RefCell, collections::BTreeMap, ops::Range};
 
 use thiserror::Error;
 use tlog_core::{
-    EMPTY_HASH, HASH_SIZE, HashReader, Proof, TlogError, consistency_proof, inclusion_proof,
+    EMPTY_HASH, HASH_SIZE, Hash, HashReader, Proof, TlogError, consistency_proof, inclusion_proof,
     record_hash, stored_hash_count, stored_hash_index, verify_consistency_proof,
 };
 use tlog_tiles::{PathElem, Tile, TileHashReader, TileReader, TlogTile, TlogTileRecorder};
@@ -226,6 +226,29 @@ pub fn entry_tiles(range: Range<u64>, size: u64) -> Result<Vec<TilePath>, TileEr
     Ok(paths)
 }
 
+/// The hash tiles holding the leaf hashes of entries `range` of a tree of `size`, and those
+/// needed to verify them against a checkpoint of `size` (for [`TileSet::leaf_hashes`]).
+///
+/// # Errors
+///
+/// [`TileError::InvalidRange`] if `range` is empty (`range.start >= range.end`) or
+/// `range.end > size`, or [`TileError::Tlog`] on an invalid tree size.
+pub fn leaf_hash_tiles(range: Range<u64>, size: u64) -> Result<Vec<TilePath>, TileError> {
+    if range.is_empty() || range.end > size {
+        return Err(TileError::InvalidRange);
+    }
+    stored_hash_count(size)?;
+    // Every leaf of a level-0 tile maps to the same hash tile and parent chain, so one
+    // representative per touched tile records the same tiles (as in `entry_tiles`), in
+    // O(range / 256) rather than O(range).
+    let first_tile = range.start >> TlogTile::HEIGHT;
+    let last_tile = (range.end - 1) >> TlogTile::HEIGHT;
+    let rep_indexes: Vec<u64> = (first_tile..=last_tile)
+        .map(|n| stored_hash_index(0, (n << TlogTile::HEIGHT).max(range.start)))
+        .collect();
+    record_hash_tiles(size, |reader| reader.read_hashes(&rep_indexes))
+}
+
 /// Fetched tiles, from which proofs and entries are computed.
 #[derive(Clone, Debug, Default)]
 pub struct TileSet {
@@ -309,6 +332,28 @@ impl TileSet {
         let tile_reader = TileSetReader::new(self);
         let hash_reader = TileHashReader::new(cp.size, cp.root, &tile_reader);
         inclusion_proof(cp.size, index, &hash_reader).map_err(|err| tile_reader.map_error(err))
+    }
+
+    /// The leaf hashes of entries `range` of `cp`, read from the hash tiles
+    /// ([`leaf_hash_tiles`]) and checked against `cp.root`.
+    ///
+    /// # Errors
+    ///
+    /// [`TileError::MissingTile`] if a needed hash tile isn't in the set,
+    /// [`TileError::InconsistentRoot`] if the tiles don't hash to `cp.root`,
+    /// [`TileError::InvalidRange`] if `range` is empty (`range.start >= range.end`) or
+    /// `range.end > cp.size`, or [`TileError::Tlog`].
+    pub fn leaf_hashes(&self, cp: &Checkpoint, range: Range<u64>) -> Result<Vec<Hash>, TileError> {
+        if range.is_empty() || range.end > cp.size {
+            return Err(TileError::InvalidRange);
+        }
+        stored_hash_count(cp.size)?;
+        let indexes: Vec<u64> = range.map(|i| stored_hash_index(0, i)).collect();
+        let tile_reader = TileSetReader::new(self);
+        let hash_reader = TileHashReader::new(cp.size, cp.root, &tile_reader);
+        hash_reader
+            .read_hashes(&indexes)
+            .map_err(|err| tile_reader.map_error(err))
     }
 
     /// Entries `range` of `cp`, each checked against `cp.root` through the hash tiles.
