@@ -6,8 +6,9 @@ The Research Provenance Ledger's **seal publisher** for the timestamp-authority 
 1. reads the checkpoint mirror's head `H` (and rewrites the mirror's readers' copy of it if a
    crash left it missing or stale) and the log's checkpoint `S`, and checks that `S` extends `H`
    (a consistency proof from the log's tiles);
-2. scans every entry of `S` from leaf 0 with `rpl-tlog`'s `SealScanner` (any alarm stops the
-   run) and finds the latest counted seal;
+2. scans every entry of `S` with `rpl-tlog`'s `SealScanner` (any alarm stops the run) and finds
+   the latest counted seal: from leaf 0, or, with a saved scan state (`--state`), resumed from
+   the last run's scan, reading only the entries after it (below);
 3. mirrors `S` first if the mirror doesn't yet cover that seal's record (a run that stopped
    after appending a record is completed here);
 4. stops (`idle`) unless some entry at or above the latest counted seal's size isn't itself a
@@ -18,13 +19,43 @@ The Research Provenance Ledger's **seal publisher** for the timestamp-authority 
 6. posts them to the sequencer's `POST /seal` with `SEAL_TOKEN` (a refusal is reported, never
    retried, except the one floor recovery below) and checks the receipt;
 7. polls (bounded) for a checkpoint `M` covering the record, checks that `M` extends `H` and
-   `S`, rescans every entry of `M` from leaf 0, and requires the record to be exactly the one
-   requested and to **count**;
+   `S`, scans `M` by resuming the scan of `S` (the same verdicts as a scan from leaf 0, reading
+   only the entries after `S`), and requires the record to be exactly the one requested and to
+   **count**;
 8. only then mirrors `M`.
 
 The crate documentation (`src/lib.rs`) has the full safety argument: the mirror never receives a
 fork or a checkpoint whose seal record didn't count, a second run without new entries does
 nothing, and a crash at any step is safe and completed by the next run.
+
+### Resuming the scan from saved state
+
+A seal scan must read every entry of the log, from the genesis, to know which seal records count
+(SPEC §7.2, D59). Without saved state each run reads the whole log once (the scan of `M` resumes
+the run's own scan of `S`), so the cost grows with the log. `seal_once_with_state` (the CLI's
+`seal-once --state <file>`) keeps the scan's progress between runs in a `ScanStateStore`
+(`rpl-tlog`'s `SealScanState`, `rpl-seal-scan-state/v1`: the log's binding, the verifier's
+versions, the checkpoint scanned, the floor and each counted seal's size and leaf index), so a
+run reads only the entries appended since the last, plus the bundle holding the latest seal
+record, which it re-verifies:
+
+- the resumed scan has **exactly the verdicts of a scan from leaf 0** (`rpl-tlog` checks this at
+  every split point of its test logs): a verdict depends only on the floor and the counted sizes,
+  which the state carries, and the log's own roots, proven against the new checkpoint;
+- the state is saved at the end of a run that hit no safety stop, for the newest checkpoint the
+  run scanned and proved consistent (`M` after a seal, else `S`); **never after an alarm** (a log
+  with an alarm is scanned in full every run); a failed save is a warning;
+- no state, a load failure, an undecodable state, a state of another log or another verifier
+  (`rpl-tlog` or `rpl-tsa` upgraded), or a latest seal that doesn't re-verify: a scan from leaf 0,
+  reported on stderr (`scan state: not used (...); full scan`), never an alarm (the store is the
+  publisher's own);
+- a log checkpoint that doesn't extend the saved head (a fork, or a rollback below it) is a
+  **safety stop** (exit 4), never a fallback: the saved head is a checkpoint the log signed and an
+  earlier run verified.
+
+The state file is trusted like the configuration: whoever can rewrite it can make a resumed scan
+count what a full scan wouldn't. Keep it where only the publisher writes. `check-mirror` never
+reads it and always scans from leaf 0: it is the audit.
 
 ### A seal lost after the sequencer's floor moved
 
@@ -65,6 +96,7 @@ I/O through traits:
 | `Clock` | `now_ms()` and `sleep_ms(ms)` (the core's timeouts and polling) |
 | `Entropy` | random bytes for the RFC 3161 nonces (`OsEntropy` uses `getrandom`, on wasm32 too) |
 | `Mirror` | `head()`, `history()` and an atomic, compare-and-swap `publish(update)` that re-checks the consistency proof (`mirror::check_update`) |
+| `ScanStateStore` (optional) | `load()` and an atomic `save(bytes)` of the saved seal scan state, and `event(…)` to log what a run did with it (`NoScanState`: none; `FileScanState`: one file) |
 
 The library depends on no runtime, network stack or filesystem and builds for
 `wasm32-unknown-unknown` (`cargo build --target wasm32-unknown-unknown -p rpl-publisher --lib`).
@@ -76,9 +108,15 @@ R2; none of that is built here.
 ## The CLI (`native`)
 
 ```sh
-cargo run -p rpl-publisher --features native -- seal-once --config publisher.toml
+cargo run -p rpl-publisher --features native -- seal-once --config publisher.toml [--state <file>]
 cargo run -p rpl-publisher --features native -- check-mirror --config publisher.toml
 ```
+
+With `--state <file>`, `seal-once` keeps its seal scan's progress in that file (written to a
+temporary file, synced and renamed over it, then the directory synced; its directory must
+exist), and prints what it did with it on stderr (`scan state: resumed at size …`,
+`scan state: saved at size …`, or `scan state: not used (…); full scan`). Without it, every run
+scans from leaf 0, as before.
 
 One run per invocation: the host's scheduler runs `seal-once` every `P_seal`. There is no daemon
 loop. `check-mirror` re-verifies every mirrored checkpoint against the log (each note opens under
@@ -98,7 +136,7 @@ to the largest entry; it reads only and creates nothing.
 | 1 | Usage or configuration error (including a missing `SEAL_TOKEN`, and any option out of range, for both commands) | fix the configuration |
 | 2 | Transient: the network, an authority (each one's failure is printed), too few valid tokens, the log unavailable (`429`, `5xx`), polling exhausted, no checkpoint past the seal floor in time | nothing; the next run retries |
 | 3 | The sequencer refused the seal (a `4xx`: `409`, `422`, `401`, …) or the nudge | a lone `409` is expected (a concurrent run); a `409` after a floor recovery, repeated `409`s, or any `422` need an operator |
-| 4 | **Safety alarm**: a fork or rollback against the mirror, tiles that don't match a signed root, a scan alarm, a seal record that doesn't count (with the reason) or isn't the one requested, a bad receipt, a head copy that matches no mirrored entry (or exists with no entries: `seal-once` refuses to overwrite it, `check-mirror` reports it) | page a person; nothing was mirrored after the alarm (a run's step-4 catch-up may have mirrored a fully verified `S` before it), and every later run stops the same way until it is resolved |
+| 4 | **Safety alarm**: a fork or rollback against the mirror or the saved scan state, tiles that don't match a signed root, a scan alarm, a seal record that doesn't count (with the reason) or isn't the one requested, a bad receipt, a head copy that matches no mirrored entry (or exists with no entries: `seal-once` refuses to overwrite it, `check-mirror` reports it) | page a person; nothing was mirrored after the alarm (a run's step-4 catch-up may have mirrored a fully verified `S` before it), and every later run stops the same way until it is resolved |
 | 5 | The mirror couldn't be opened (a missing directory), read or written, refused the update, or is locked by another run; `check-mirror`: also a head copy that is missing or an earlier entry (an interrupted publish) | check the mirror's storage; a stale head copy is repaired by the next `seal-once` |
 
 ### Configuration
@@ -214,6 +252,13 @@ detect a rewrite of what they pinned, nothing more.
   the requested record; bad receipts; an uncounted record's reason; a scan alarm; a corrupt tile;
   a catch-up and a seal in one run; entries between `size(S)` and the record; an empty log; a
   failing entropy source.
+- `tests/scan_state.rs`: `seal_once_with_state` step by step against `seal_once` on an identical
+  log: the same outcomes and mirror, the saved state always that of a scan from leaf 0 of the
+  newest head, and resumed runs never reading an entry bundle below the saved head and the latest
+  seal (counted on the mock's tile fetches); a fork, a rollback and a tampered saved root stop
+  (safety); nothing saved after an alarm; an undecodable state, a load failure, another log's or
+  another verifier's state, and a latest seal that doesn't re-verify mean a full scan; a failed
+  save is reported, not fatal.
 - `tests/check_mirror.rs`: an entry without a seal, out-of-order entries, a head that isn't the
   largest, a forked entry, a stale, missing or foreign head copy, options out of range.
 - `tests/dir_mirror.rs`: the layout, atomic publishing, immutability, an interrupted publish, every
@@ -230,4 +275,7 @@ detect a rewrite of what they pinned, nothing more.
   re-verifies, and a second run is a no-op; then, with the Worker's TEST-ONLY hook, a seal is lost
   on the idle log and one `seal-once` recovers with a nudge; then a deleted head copy fails
   `check-mirror` (exit 5) and is repaired by an idle run; then a foreign head copy (one byte
-  changed) is exit 4 for both commands and is left in place.
+  changed) is exit 4 for both commands and is left in place; then `seal-once --state`: a first
+  run saves the state, a second resumes from it and seals only the new entries, a state of
+  another log is discarded for a full scan, and a tampered saved root is exit 4 (the file left
+  as it was).

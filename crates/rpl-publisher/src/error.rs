@@ -20,8 +20,8 @@ pub enum ErrorClass {
     /// not retried beyond the one floor recovery ([`crate::seal_once`]). A `409` is expected now
     /// and then (a concurrent run); a repeated one, or a `422`, needs an operator. Exit code 3.
     Refused,
-    /// **A safety alarm**: the log served something inconsistent with the mirror or with
-    /// itself, a seal record didn't count, the log's scan raised an alarm, or the mirror's
+    /// **A safety alarm**: the log served something inconsistent with the mirror, with the
+    /// publisher's saved scan state or with itself, a seal record didn't count, the log's scan raised an alarm, or the mirror's
     /// readers' copy of the head is something no publish wrote. Nothing was mirrored after it
     /// (a step-4 catch-up of [`crate::seal_once`], fully verified, may have been mirrored before
     /// it); a person must look before anything else is published. Exit code 4.
@@ -141,6 +141,19 @@ pub enum PublishError {
         /// The newer.
         new: Box<Checkpoint>,
     },
+    /// The log's checkpoint doesn't extend the head of the publisher's saved scan state
+    /// ([`crate::ScanStateStore`]): a checkpoint the log signed earlier and the run verified
+    /// (a fork, or a rollback below it). Never a reason to fall back to a full scan.
+    #[error(
+        "the log's checkpoint (size {}) doesn't extend the saved scan's head (size {}): a fork or a rollback",
+        .served.size, .saved.size
+    )]
+    ScanStateFork {
+        /// The saved scan's head.
+        saved: Box<Checkpoint>,
+        /// What the log served.
+        served: Box<Checkpoint>,
+    },
     /// The log's tiles are inconsistent with its signed checkpoint, or malformed.
     #[error("tiles: {0}")]
     Tiles(TileError),
@@ -227,6 +240,7 @@ impl PublishError {
             | Self::BadMirrorHead(_)
             | Self::Rollback { .. }
             | Self::Inconsistent { .. }
+            | Self::ScanStateFork { .. }
             | Self::Tiles(_)
             | Self::Scan(_)
             | Self::ScanFailed(_)

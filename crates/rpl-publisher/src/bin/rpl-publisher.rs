@@ -1,9 +1,14 @@
 //! `rpl-publisher`: the seal publisher's native CLI (the `native` feature).
 //!
 //! ```text
-//! rpl-publisher seal-once --config <file.toml>
+//! rpl-publisher seal-once --config <file.toml> [--state <file>]
 //! rpl-publisher check-mirror --config <file.toml>
 //! ```
+//!
+//! With `--state`, `seal-once` keeps its seal scan's progress in that file between runs, so a
+//! run reads only the entries appended since the last (a missing, undecodable or foreign file
+//! means a scan from leaf 0; a log that doesn't extend the saved head is a safety stop, exit 4).
+//! `check-mirror` always scans from leaf 0 and takes no state.
 //!
 //! One run per invocation; the host's scheduler (cron, a systemd timer, a CI schedule) runs it
 //! every `P_seal`. The configuration format and the exit codes are in the crate's README:
@@ -19,15 +24,16 @@ use std::{
 };
 
 use rpl_publisher::{
-    AuthorityEndpoint, DirMirror, ErrorClass, LogConfig, Options, OsEntropy, PublishError,
-    PublisherConfig, SealOutcome, SealSummary, SecretToken, TokenError, check_mirror,
+    AuthorityEndpoint, DirMirror, ErrorClass, FileScanState, LogConfig, Options, OsEntropy,
+    PublishError, PublisherConfig, ScanStateEvent, SealOutcome, SealSummary, SecretToken,
+    TokenError, check_mirror,
     native::{ReqwestHttp, TokioClock},
-    seal_once,
+    seal_once, seal_once_with_state,
 };
 use serde::Deserialize;
 
 const USAGE: &str = "usage:
-  rpl-publisher seal-once --config <file.toml>
+  rpl-publisher seal-once --config <file.toml> [--state <file>]
   rpl-publisher check-mirror --config <file.toml>";
 
 /// The configuration file (TOML). Relative paths are relative to the file's directory.
@@ -88,21 +94,47 @@ impl FileOptions {
 }
 
 enum Command {
-    SealOnce,
+    /// With the saved scan state's file, if any.
+    SealOnce(Option<PathBuf>),
     CheckMirror,
 }
 
-fn parse_args() -> Result<(Command, PathBuf), String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let (cmd, rest) = args.split_first().ok_or("no command")?;
-    let cmd = match cmd.as_str() {
-        "seal-once" => Command::SealOnce,
-        "check-mirror" => Command::CheckMirror,
+fn parse_args(args: &[String]) -> Result<(Command, PathBuf), String> {
+    let (cmd, mut rest) = args.split_first().ok_or("no command")?;
+    let seal_once = match cmd.as_str() {
+        "seal-once" => true,
+        "check-mirror" => false,
         other => return Err(format!("unknown command {other:?}")),
     };
-    match rest {
-        [flag, path] if flag == "--config" => Ok((cmd, PathBuf::from(path))),
-        _ => Err("expected --config <file.toml>".into()),
+    let (mut config, mut state) = (None, None);
+    while let [flag, value, more @ ..] = rest {
+        let slot = match flag.as_str() {
+            "--config" => &mut config,
+            "--state" if seal_once => &mut state,
+            other => return Err(format!("unexpected argument {other:?}")),
+        };
+        if slot.replace(PathBuf::from(value)).is_some() {
+            return Err(format!("{flag} given twice"));
+        }
+        rest = more;
+    }
+    if !rest.is_empty() {
+        return Err(format!("{} needs a value", rest[0]));
+    }
+    let config = config.ok_or("expected --config <file.toml>")?;
+    let cmd = if seal_once {
+        Command::SealOnce(state)
+    } else {
+        Command::CheckMirror
+    };
+    Ok((cmd, config))
+}
+
+/// Prints what a run did with its saved scan state, on stderr (stdout is the outcome).
+fn report_state(event: &ScanStateEvent) {
+    match event {
+        ScanStateEvent::SaveFailed { .. } => eprintln!("warning: {event}"),
+        _ => eprintln!("{event}"),
     }
 }
 
@@ -264,7 +296,7 @@ async fn run(cmd: Command, loaded: Loaded) -> ExitCode {
         }
     };
     match cmd {
-        Command::SealOnce => {
+        Command::SealOnce(state) => {
             let Ok(token) = std::env::var(&file.seal_token_env) else {
                 eprintln!(
                     "the environment variable {} is not set",
@@ -300,7 +332,15 @@ async fn run(cmd: Command, loaded: Loaded) -> ExitCode {
                 Ok(m) => m,
                 Err(e) => return mirror_failure(&e),
             };
-            match seal_once(&config, &http, &mirror, &TokioClock, &OsEntropy).await {
+            let result = match state {
+                Some(path) => {
+                    let store = FileScanState::new(path, report_state);
+                    seal_once_with_state(&config, &http, &mirror, &store, &TokioClock, &OsEntropy)
+                        .await
+                }
+                None => seal_once(&config, &http, &mirror, &TokioClock, &OsEntropy).await,
+            };
+            match result {
                 Ok(outcome) => {
                     report(&outcome);
                     ExitCode::SUCCESS
@@ -334,7 +374,8 @@ async fn run(cmd: Command, loaded: Loaded) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let (cmd, path) = match parse_args() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (cmd, path) = match parse_args(&args) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("{e}\n{USAGE}");
@@ -366,6 +407,40 @@ mod tests {
     use rpl_publisher::{AuthorityFailure, HttpError};
 
     use super::*;
+
+    fn args(a: &[&str]) -> Result<(Command, PathBuf), String> {
+        parse_args(&a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn arguments() {
+        let (cmd, config) = args(&["seal-once", "--config", "c.toml"]).unwrap();
+        assert!(matches!(cmd, Command::SealOnce(None)));
+        assert_eq!(config, PathBuf::from("c.toml"));
+        for a in [
+            &["seal-once", "--config", "c.toml", "--state", "s"][..],
+            &["seal-once", "--state", "s", "--config", "c.toml"][..],
+        ] {
+            let (cmd, config) = args(a).unwrap();
+            assert!(matches!(cmd, Command::SealOnce(Some(p)) if p == Path::new("s")));
+            assert_eq!(config, PathBuf::from("c.toml"));
+        }
+        assert!(matches!(
+            args(&["check-mirror", "--config", "c.toml"]).unwrap().0,
+            Command::CheckMirror
+        ));
+        // check-mirror never reads a saved state.
+        assert!(args(&["check-mirror", "--config", "c.toml", "--state", "s"]).is_err());
+        assert!(args(&["seal-once"]).is_err());
+        assert!(args(&["seal-once", "--state", "s"]).is_err());
+        assert!(args(&["seal-once", "--config"]).is_err());
+        assert!(args(&["seal-once", "--config", "a", "--config", "b"]).is_err());
+        assert!(args(&["seal-once", "--config", "a", "--state", "s", "--state", "t"]).is_err());
+        assert!(args(&["seal-once", "--config", "a", "--bogus", "x"]).is_err());
+        assert!(args(&["seal-once", "--config", "a", "extra"]).is_err());
+        assert!(args(&["frobnicate", "--config", "a"]).is_err());
+        assert!(args(&[]).is_err());
+    }
 
     /// m2: every failing authority and its reason is printed.
     #[test]

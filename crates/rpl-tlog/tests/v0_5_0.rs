@@ -13,7 +13,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt::Write as _};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -966,7 +966,7 @@ fn the_encoding() {
         full.scan.counted_at().len(),
     );
     for (s, i) in full.scan.counted_at() {
-        expected.push_str(&format!("{s} {i}\n"));
+        writeln!(expected, "{s} {i}").unwrap();
     }
     assert_eq!(String::from_utf8(state.to_bytes()).unwrap(), expected);
     assert!(state.to_bytes().starts_with(SCAN_STATE_MAGIC));
@@ -1113,7 +1113,11 @@ fn inconsistent_states_are_refused() {
             );
         }
     }
-    // An empty head with the empty root and nothing counted is fine.
+}
+
+#[test]
+fn an_empty_head_with_the_empty_root_parses() {
+    let (lines, _) = clean_lines();
     let empty = edited(&lines, |l| {
         l[6] = "0\n".into();
         l[7] = format!("{}\n", BASE64_STANDARD.encode(EMPTY_HASH.0));
@@ -1124,28 +1128,32 @@ fn inconsistent_states_are_refused() {
     assert_eq!(SealScanState::from_bytes(&empty).unwrap().head().size, 0);
 }
 
-#[test]
-fn non_canonical_encodings_are_refused() {
+/// The lines and bytes of the clean log's full scan's state.
+fn clean_lines() -> (Vec<String>, Vec<u8>) {
     let w = clean_log();
     let state = full_scan(&w).scan.state().unwrap();
-    let lines = lines_of(&state);
-    let bytes = state.to_bytes();
-    let n = lines.len();
-    let root = lines[7].trim_end().to_owned();
-    // A non-canonical base64 of the same root: the last character's unused bits set.
-    let noncanonical_root = {
-        let mut r = root.clone().into_bytes();
-        let last = r.len() - 2; // before the padding '='
-        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let pos = alphabet.iter().position(|&c| c == r[last]).unwrap();
-        r[last] = alphabet[pos ^ 1];
-        format!("{}\n", String::from_utf8(r).unwrap())
-    };
+    (lines_of(&state), state.to_bytes())
+}
+
+fn check_refused(cases: Vec<(Vec<u8>, &str)>) {
+    for (bytes, why) in cases {
+        assert_eq!(
+            refused(&bytes),
+            why,
+            "{:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+}
+
+#[test]
+fn non_canonical_headers_are_refused() {
+    let (lines, bytes) = clean_lines();
     let ctx = lines[2].trim_end();
-    let cases: Vec<(Vec<u8>, &str)> = vec![
+    let b64 = |b: &[u8]| format!("{}\n", BASE64_STANDARD.encode(b));
+    check_refused(vec![
         (Vec::new(), "magic"),
         (b"rpl-seal-scan-state/v2\n".to_vec(), "magic"),
-        (bytes[..bytes.len() - 1].to_vec(), "counted seal"),
         (bytes[..SCAN_STATE_MAGIC.len()].to_vec(), "verifier"),
         (edited(&lines, |l| l[1] = "\n".into()), "verifier"),
         (edited(&lines, |l| l[1] = format!(" {}", l[1])), "verifier"),
@@ -1164,21 +1172,29 @@ fn non_canonical_encodings_are_refused() {
             edited(&lines, |l| l[2] = format!("{}\n", &ctx[..ctx.len() - 1])),
             "context prefix",
         ),
-        (
-            edited(&lines, |l| {
-                l[2] = format!("{}\n", BASE64_STANDARD.encode(b"no-slash"))
-            }),
-            "binding",
-        ),
-        (
-            edited(&lines, |l| {
-                l[3] = format!("{}\n", BASE64_STANDARD.encode(b"a\0b"))
-            }),
-            "binding",
-        ),
+        (edited(&lines, |l| l[2] = b64(b"no-slash")), "binding"),
+        (edited(&lines, |l| l[3] = b64(b"a\0b")), "binding"),
         (edited(&lines, |l| l[4] = "bad origin\n".into()), "binding"),
         (edited(&lines, |l| l[4] = "\n".into()), "binding"),
         (edited(&lines, |l| l[5] = "AAAA\n".into()), "genesis pin"),
+    ]);
+}
+
+#[test]
+fn non_canonical_numbers_are_refused() {
+    let (lines, bytes) = clean_lines();
+    let n = lines.len();
+    // A non-canonical base64 of the same root: an unused bit of the last character flipped.
+    let noncanonical_root = {
+        let mut r = lines[7].trim_end().to_owned().into_bytes();
+        let last = r.len() - 2; // before the padding '='
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let pos = alphabet.iter().position(|&c| c == r[last]).unwrap();
+        r[last] = alphabet[pos ^ 1];
+        format!("{}\n", String::from_utf8(r).unwrap())
+    };
+    let cap = 1 + lines[10..].concat().len() / 4;
+    check_refused(vec![
         (edited(&lines, |l| l[6] = format!("0{}", l[6])), "head size"),
         (edited(&lines, |l| l[6] = format!("+{}", l[6])), "head size"),
         (
@@ -1186,7 +1202,7 @@ fn non_canonical_encodings_are_refused() {
             "head size",
         ),
         (
-            edited(&lines, |l| l[7] = noncanonical_root.clone()),
+            edited(&lines, |l| l[7].clone_from(&noncanonical_root)),
             "head root",
         ),
         (edited(&lines, |l| l[8] = format!("0{}", l[8])), "floor"),
@@ -1201,12 +1217,7 @@ fn non_canonical_encodings_are_refused() {
             "count",
         ),
         // More than the rest can hold.
-        (
-            edited(&lines, |l| {
-                l[9] = format!("{}\n", 1 + (l[10..].concat().len() / 4))
-            }),
-            "count",
-        ),
+        (edited(&lines, |l| l[9] = format!("{cap}\n")), "count"),
         // One more than there are lines: refused by the cap here.
         (
             edited(&lines, |l| l[9] = format!("{}\n", n - 10 + 1)),
@@ -1245,15 +1256,9 @@ fn non_canonical_encodings_are_refused() {
             edited(&lines, |l| l[10] = l[10].replace('\n', "\r\n")),
             "counted seal",
         ),
-    ];
-    for (bytes, why) in cases {
-        assert_eq!(
-            refused(&bytes),
-            why,
-            "{:?}",
-            String::from_utf8_lossy(&bytes)
-        );
-    }
+        // The last line without its newline.
+        (bytes[..bytes.len() - 1].to_vec(), "counted seal"),
+    ]);
 }
 
 #[test]
