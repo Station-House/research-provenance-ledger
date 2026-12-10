@@ -18,7 +18,12 @@
 //! - **Every abnormal outcome**: anything but `ok`, except `canceled` and
 //!   `responseStreamDisconnected` on a request (a client that went away). So `exception`,
 //!   `exceededCpu`, `exceededMemory`, `scriptNotFound`, `unknown` and any outcome added later
-//!   page.
+//!   page. A trace with an event but no outcome counts as `unknown`; only an explicit `ok` can
+//!   be a clean run.
+//!
+//! The items of a batch are taken in the order they started (`eventTimestamp`; an item without
+//! one counts as the latest), so a clean publisher run clears only the alerts before it: a
+//! later item of the same script that alerts cancels it.
 //!
 //! # Kinds
 //!
@@ -37,11 +42,21 @@ use crate::trace::{EventKind, TraceItem, ms};
 /// The tags that page at any log level.
 pub const ALERT_TAGS: [&str; 3] = ["ALERT", "SAFETY STOP", "STOPPED"];
 
+/// The seal publisher's kinds that are **critical**: never rate-capped ([`crate::dedup`]). Its
+/// safety latch, set (`SAFETY STOP`) or found set (`STOPPED`), stops all sealing.
+pub const CRITICAL_KINDS: [&str; 2] = ["SAFETY STOP", "STOPPED"];
+
 /// The most characters of a line (or an exception's message) an alert carries.
 pub const MAX_LINE_CHARS: usize = 600;
 
 /// The most characters of a kind.
 pub const MAX_KIND_CHARS: usize = 96;
+
+/// The most characters of a script name an alert carries.
+pub const MAX_SCRIPT_CHARS: usize = 64;
+
+/// Appended to an alert's line when the runtime dropped some of the invocation's logs.
+const TRUNCATED: &str = " [logs truncated]";
 
 /// A token of this many or more base64 or hex characters (a hash, a key, a root) is elided from
 /// a kind.
@@ -94,6 +109,10 @@ pub struct Alert {
     pub at_ms: Option<u64>,
     /// How many times this (script, kind) occurred in the batch.
     pub count: u64,
+    /// Whether it is critical, so never rate-capped: one of [`CRITICAL_KINDS`] from the seal
+    /// publisher (the one script whose latch they name).
+    #[serde(default)]
+    pub critical: bool,
 }
 
 /// What a batch of tail events shows.
@@ -102,10 +121,11 @@ pub struct Observation {
     /// The alerts, one per (script, kind), in first-occurrence order.
     pub alerts: Vec<Alert>,
     /// The scripts with a **clean** publisher run in the batch: a Cron Trigger invocation with
-    /// outcome `ok`, no exception, no warning or error line and no truncated logs. A clean run
-    /// clears the publisher's active alerts ([`crate::dedup`]): every publisher alert condition
-    /// is checked again by every run that gets that far, and a run that doesn't get that far
-    /// logs a warning or an error.
+    /// outcome `ok`, no exception, no warning or error line and no truncated logs, and no later
+    /// item of the same script in the batch that alerts. A clean run clears the publisher's
+    /// active alerts ([`crate::dedup`]): every publisher alert condition is checked again by
+    /// every run that gets that far, and a run that doesn't get that far logs a warning or an
+    /// error.
     pub clean_runs: Vec<String>,
 }
 
@@ -133,26 +153,34 @@ impl Observation {
 #[must_use]
 pub fn observe(items: &[TraceItem], producers: &Producers) -> Observation {
     let mut obs = Observation::default();
-    for item in items {
-        let script = item
-            .script_name
-            .clone()
-            .unwrap_or_else(|| "(unknown script)".to_owned());
+    // In the order the invocations started; without a start time, last (fail loud: its alerts
+    // then cancel an earlier clean run rather than the other way round).
+    let mut order: Vec<&TraceItem> = items.iter().collect();
+    order.sort_by(|a, b| {
+        let t = |i: &TraceItem| i.event_timestamp.unwrap_or(f64::INFINITY);
+        t(a).total_cmp(&t(b))
+    });
+    for item in order {
+        let script = clip(
+            item.script_name.as_deref().unwrap_or("(unknown script)"),
+            MAX_SCRIPT_CHARS,
+        );
         let kind = item.kind();
         let context = context(&kind, item.entrypoint.as_deref());
-        let truncated = if item.truncated {
-            " [logs truncated]"
-        } else {
-            ""
-        };
+        let truncated = if item.truncated { TRUNCATED } else { "" };
+        let line_chars = MAX_LINE_CHARS - truncated.chars().count();
         let alert = |kind: String, text: &str, at_ms: Option<u64>| Alert {
+            critical: !producers.publisher.is_empty()
+                && script == producers.publisher
+                && CRITICAL_KINDS.contains(&kind.as_str()),
             script: script.clone(),
             context: context.clone(),
             kind,
-            text: format!("{}{truncated}", clip(text, MAX_LINE_CHARS)),
+            text: format!("{}{truncated}", clip(text, line_chars)),
             at_ms: at_ms.or_else(|| item.started_ms()),
             count: 1,
         };
+        let before = obs.alerts.iter().map(|a| a.count).sum::<u64>();
         // Whether the invocation logged a warning or an error, alerted, or lost logs.
         let mut noisy = item.truncated;
         for line in &item.logs {
@@ -182,7 +210,12 @@ pub fn observe(items: &[TraceItem], producers: &Producers) -> Observation {
                 e.timestamp.and_then(ms),
             ));
         }
-        let outcome = item.outcome.as_deref().unwrap_or("ok");
+        // No outcome on a real invocation's trace is not a success.
+        let outcome = item.outcome.as_deref().unwrap_or(if item.event.is_some() {
+            "unknown"
+        } else {
+            "ok"
+        });
         if abnormal(outcome, &kind) {
             let o = clip(outcome, 32);
             obs.push(alert(
@@ -191,7 +224,11 @@ pub fn observe(items: &[TraceItem], producers: &Producers) -> Observation {
                 None,
             ));
         }
-        let clean = !noisy && item.exceptions.is_empty() && outcome == "ok";
+        // A later alert of the script cancels an earlier clean run in the same batch.
+        if obs.alerts.iter().map(|a| a.count).sum::<u64>() > before {
+            obs.clean_runs.retain(|s| s != &script);
+        }
+        let clean = !noisy && item.exceptions.is_empty() && item.outcome.as_deref() == Some("ok");
         if clean
             && kind == EventKind::Scheduled
             && !producers.publisher.is_empty()
@@ -255,8 +292,12 @@ pub fn kind_of(text: &str) -> String {
         Some("SAFETY STOP") => "SAFETY STOP".to_owned(),
         Some("STOPPED") => "STOPPED".to_owned(),
         Some(t) => {
-            let rest = unprefixed(text)[t.len()..].trim_start_matches(':');
-            clip(&format!("{t}: {}", head(rest)), MAX_KIND_CHARS)
+            let rest = head(unprefixed(text)[t.len()..].trim_start_matches(':'));
+            if rest.is_empty() {
+                t.to_owned()
+            } else {
+                clip(&format!("{t}: {rest}"), MAX_KIND_CHARS)
+            }
         }
         None => {
             let h = head(unprefixed(text));
@@ -629,6 +670,95 @@ mod tests {
         assert_eq!(obs.alerts[0].context, "GET /checkpoint");
     }
 
+    /// Review m2: a trace without an outcome is never a clean run, and pages as `unknown` when
+    /// it has an event; an empty item (no event) stays benign.
+    #[test]
+    fn a_missing_outcome_never_clears() {
+        let mut item = run("rpl-publisher", "ok", vec![]);
+        item.outcome = None;
+        let obs = observe(&[item], &producers());
+        assert_eq!(obs.clean_runs, Vec::<String>::new());
+        let kinds: Vec<_> = obs.alerts.iter().map(|a| a.kind.as_str()).collect();
+        assert_eq!(kinds, ["outcome unknown"]);
+        assert!(observe(&[TraceItem::default()], &producers()).is_empty());
+    }
+
+    /// Review m5: in a coalesced batch, a failing run after a clean one cancels the clean run
+    /// (whatever the batch order); a clean run after a failing one still clears it.
+    #[test]
+    fn a_later_failing_run_cancels_an_earlier_clean_run() {
+        let at = |mut i: TraceItem, t: f64| {
+            i.event_timestamp = Some(t);
+            i
+        };
+        let clean = run("rpl-publisher", "ok", vec![]);
+        let failing = run(
+            "rpl-publisher",
+            "ok",
+            vec![line(
+                "error",
+                "rpl-publisher-worker: ALERT: 3 consecutive failed runs",
+            )],
+        );
+        for batch in [
+            vec![at(clean.clone(), 1.0), at(failing.clone(), 2.0)],
+            vec![at(failing.clone(), 2.0), at(clean.clone(), 1.0)],
+        ] {
+            let obs = observe(&batch, &producers());
+            assert_eq!(obs.alerts.len(), 1);
+            assert_eq!(obs.clean_runs, Vec::<String>::new());
+        }
+        let obs = observe(
+            &[at(failing.clone(), 1.0), at(clean.clone(), 2.0)],
+            &producers(),
+        );
+        assert_eq!(obs.alerts.len(), 1);
+        assert_eq!(obs.clean_runs, ["rpl-publisher"]);
+        // A later alert of another script doesn't cancel it.
+        let mut other = at(failing, 3.0);
+        other.script_name = Some("rpl-log".into());
+        let obs = observe(&[at(clean, 2.0), other], &producers());
+        assert_eq!(obs.clean_runs, ["rpl-publisher"]);
+    }
+
+    /// Only the seal publisher's latch kinds are critical.
+    #[test]
+    fn critical_alerts() {
+        let p = "rpl-publisher-worker: ";
+        let crit = |script: &str, text: &str| {
+            observe(
+                &[run(script, "ok", vec![line("error", text)])],
+                &producers(),
+            )
+            .alerts[0]
+                .critical
+        };
+        assert!(crit("rpl-publisher", &format!("{p}SAFETY STOP: x")));
+        assert!(crit("rpl-publisher", &format!("{p}STOPPED: x")));
+        assert!(!crit("rpl-publisher", &format!("{p}ALERT: x")));
+        assert!(!crit("rpl-log", "production: SAFETY STOP: x"));
+        assert!(
+            !observe(
+                &[run(
+                    "rpl-publisher",
+                    "ok",
+                    vec![line("error", "STOPPED: x")]
+                )],
+                &Producers::default()
+            )
+            .alerts[0]
+                .critical
+        );
+    }
+
+    /// Review nit 3: a bare tag is its own kind, with no trailing `: `.
+    #[test]
+    fn a_bare_tag() {
+        assert_eq!(kind_of("ALERT"), "ALERT");
+        assert_eq!(kind_of("rpl-publisher-worker: ALERT:  "), "ALERT");
+        assert_eq!(kind_of("ALERT: (x)"), "ALERT");
+    }
+
     #[test]
     fn lines_are_clipped() {
         let long = format!("ALERT: {}", "x".repeat(5_000));
@@ -638,6 +768,18 @@ mod tests {
         );
         assert_eq!(obs.alerts[0].text.chars().count(), MAX_LINE_CHARS);
         assert!(obs.alerts[0].kind.chars().count() <= MAX_KIND_CHARS);
+        // Review nit 2: with the truncation mark, still at most MAX_LINE_CHARS.
+        let mut item = run("rpl-publisher", "ok", vec![line("error", &long)]);
+        item.truncated = true;
+        let obs = observe(&[item], &producers());
+        assert_eq!(obs.alerts[0].text.chars().count(), MAX_LINE_CHARS);
+        assert!(obs.alerts[0].text.ends_with("… [logs truncated]"));
+        // Review M3: the script name is bounded too.
+        let obs = observe(
+            &[run(&"s".repeat(500), "ok", vec![line("error", "ALERT: x")])],
+            &producers(),
+        );
+        assert_eq!(obs.alerts[0].script.chars().count(), MAX_SCRIPT_CHARS);
         assert_eq!(clip("héllo", 3), "hé…");
         assert_eq!(clip("abc", 3), "abc");
     }

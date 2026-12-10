@@ -152,6 +152,14 @@ pub fn redact(text: &str, url: &str) -> String {
     out
 }
 
+/// At most `MAX_ERROR_BODY` (200) characters of an error body (Slack's answer) for a log line,
+/// with the webhook's URL and its path redacted **before** it is cut, so a cut can never leave
+/// a prefix of the secret that no longer matches.
+#[must_use]
+pub fn error_body(text: &str, url: &str) -> String {
+    classify::clip(&redact(text.trim(), url), MAX_ERROR_BODY)
+}
+
 /// **TEST-ONLY** (`test-only-hooks`, the `dev` environment's build only): `POST /__test/tail`
 /// runs a JSON array of recorded trace items through [`handle`], as the `tail` handler does.
 ///
@@ -193,5 +201,21 @@ mod tests {
         );
         assert_eq!(redact("x", ""), "x");
         assert_eq!(redact("a / b", "https://h/"), "a / b");
+    }
+
+    /// Review m1: redacted before it is cut, so a URL straddling the cut leaves no prefix.
+    #[test]
+    fn an_error_body_is_redacted_before_it_is_cut() {
+        let url = "https://hooks.slack.com/services/T0/B0/secret";
+        for pad in 150..MAX_ERROR_BODY {
+            let body = format!("{} {url} tail", "e".repeat(pad));
+            let out = error_body(&body, url);
+            assert!(out.chars().count() <= MAX_ERROR_BODY);
+            assert!(!out.contains("/services/"), "{pad}: {out}");
+            assert!(!out.contains("T0/B0"), "{pad}: {out}");
+        }
+        let path = "/services/T0/B0/secret";
+        let out = error_body(&format!("{}{path}", "e".repeat(185)), url);
+        assert!(!out.contains("/services/T0"), "{out}");
     }
 }

@@ -5,7 +5,7 @@
 //! State is kept per **(script, kind)** ([`crate::classify`]), in one Durable Object per
 //! deployment (`src/lib.rs`), which serialises every update:
 //!
-//! - **First occurrence** (no record, or the last notice for it failed): a `FIRING` notice.
+//! - **First occurrence** (no record, or no notice for it ever delivered): a `FIRING` notice.
 //! - **Repeats** are counted, and posted as one `STILL FIRING` notice (with the count since the
 //!   last notice) at most once per [`ALERT_REPEAT_HOURS`]. A publisher alert repeating every
 //!   trigger (`P_seal` = 10 min) therefore posts once, then every 6 hours, instead of 36 times.
@@ -15,18 +15,25 @@
 //!   condition behind another request's error is gone), so its records, and any record never
 //!   cleared, **expire silently** after [`ALERT_QUIET_HOURS`] without an occurrence; a later
 //!   occurrence is a new `FIRING`.
-//! - **Rate cap**: at most [`MAX_POSTS_PER_HOUR`] Slack messages per hour (one message per tail
-//!   batch, however many notices it holds). Over the cap, the batch's notices are counted as
-//!   suppressed, their records are marked unposted (so the next occurrence posts again), and
-//!   the next message says how many were suppressed. At most [`MAX_RECORDS`] records are kept;
-//!   a new kind beyond that evicts the least recently seen one.
+//! - **Rate cap**, **per script**: at most [`MAX_POSTS_PER_HOUR`] Slack messages an hour carry a
+//!   given script's notices (one message per tail batch, however many notices it holds), so a
+//!   noisy sequencer (Internet-facing) can never use up the seal publisher's budget. Over a
+//!   script's cap, its notices are counted as suppressed, their records are marked unposted
+//!   (so the next occurrence posts again), and the next message says how many were suppressed.
+//!   A **critical** alert ([`crate::classify::Alert::critical`]: the seal publisher's
+//!   `SAFETY STOP` and `STOPPED`) is never capped: it is bounded by the rule above anyway (one
+//!   notice per [`ALERT_REPEAT_HOURS`] while the latch is set). At most [`MAX_RECORDS`] records
+//!   are kept; a new kind beyond that evicts the least recently seen one.
 //!
-//! A failed post ([`unposted`]) marks the batch's `FIRING` and `STILL FIRING` records unposted,
-//! so the next occurrence (normally the next trigger) posts again: a retry driven by the
-//! producer's own schedule, never a loop. A `CLEARED` notice that fails to post is lost (the
+//! A failed post ([`post_failed`]) puts every `FIRING` and `STILL FIRING` record back as it was
+//! before the notice ([`unposted`]: its previous `last_posted_ms`, its count), and the
+//! suppressed count back too, so the next occurrence (normally the next trigger) posts again,
+//! as `FIRING` if no notice was ever delivered and as `STILL FIRING` otherwise, and a clean run
+//! after a delivered `FIRING` still posts `CLEARED`: a retry driven by the producer's own
+//! schedule, never a loop. A `CLEARED` notice that fails to post (or is capped) is lost (the
 //! Worker's own log says so).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -38,7 +45,8 @@ pub const ALERT_REPEAT_HOURS: u64 = 6;
 /// Hours without an occurrence after which a record expires silently.
 pub const ALERT_QUIET_HOURS: u64 = 24;
 
-/// The most Slack messages per rolling hour window.
+/// The most Slack messages carrying one script's notices per hour window (critical alerts
+/// excepted).
 pub const MAX_POSTS_PER_HOUR: u32 = 20;
 
 /// The most records kept.
@@ -67,17 +75,28 @@ pub struct Record {
     pub since_post: u64,
     /// Occurrences since the record was created.
     pub total: u64,
+    /// Whether it is critical (never rate-capped): [`crate::classify::Alert::critical`].
+    #[serde(default)]
+    pub critical: bool,
+}
+
+/// One script's rate-cap window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Window {
+    /// When the window started (its first message).
+    pub start_ms: u64,
+    /// Messages carrying the script's notices posted in it.
+    pub posts: u32,
 }
 
 /// The de-duplication state.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct State {
     /// The records, by `script` U+001F `kind`.
     pub records: BTreeMap<String, Record>,
-    /// The start of the rate cap's current window.
-    pub window_start_ms: u64,
-    /// Messages posted in it.
-    pub posts_in_window: u32,
+    /// The rate cap's current window per script (expired windows are dropped).
+    pub windows: BTreeMap<String, Window>,
     /// Notices suppressed by the cap since the last message.
     pub suppressed: u64,
 }
@@ -105,6 +124,9 @@ pub struct Notice {
     pub count: u64,
     /// When the line was logged, if the event says (`Firing`, `StillFiring`).
     pub at_ms: Option<u64>,
+    /// The record's `last_posted_ms` before this notice (`None` for `Firing`, the previous
+    /// notice's time for `StillFiring`): what [`unposted`] restores if it isn't delivered.
+    pub prev_posted_ms: Option<u64>,
 }
 
 /// A message to post: its notices and the count suppressed before it.
@@ -129,6 +151,9 @@ pub fn apply(state: &mut State, obs: &Observation, now_ms: u64) -> Option<Messag
     state
         .records
         .retain(|_, r| now_ms.saturating_sub(r.last_seen_ms) < quiet);
+    state
+        .windows
+        .retain(|_, w| now_ms.saturating_sub(w.start_ms) < HOUR_MS);
     let mut notices = Vec::new();
     for a in &obs.alerts {
         let k = key(&a.script, &a.kind);
@@ -152,7 +177,9 @@ pub fn apply(state: &mut State, obs: &Observation, now_ms: u64) -> Option<Messag
             last_posted_ms: None,
             since_post: 0,
             total: 0,
+            critical: false,
         });
+        r.critical = a.critical;
         r.context.clone_from(&a.context);
         r.text.clone_from(&a.text);
         r.last_seen_ms = now_ms;
@@ -165,6 +192,7 @@ pub fn apply(state: &mut State, obs: &Observation, now_ms: u64) -> Option<Messag
         };
         if let Some(what) = what {
             let count = r.since_post;
+            let prev_posted_ms = r.last_posted_ms;
             r.last_posted_ms = Some(now_ms);
             r.since_post = 0;
             notices.push(Notice {
@@ -172,6 +200,7 @@ pub fn apply(state: &mut State, obs: &Observation, now_ms: u64) -> Option<Messag
                 record: r.clone(),
                 count,
                 at_ms: a.at_ms,
+                prev_posted_ms,
             });
         }
     }
@@ -187,28 +216,46 @@ pub fn apply(state: &mut State, obs: &Observation, now_ms: u64) -> Option<Messag
                 && r.last_posted_ms.is_some()
             {
                 let count = r.total;
+                let prev_posted_ms = r.last_posted_ms;
                 notices.push(Notice {
                     what: NoticeKind::Cleared,
                     record: r,
                     count,
                     at_ms: None,
+                    prev_posted_ms,
                 });
             }
         }
     }
+    rate_cap(state, notices, now_ms)
+}
+
+/// The rate cap, per script: the message of the `notices` the cap lets through, if any, with
+/// the suppressed count; critical notices are never capped. Capped notices are [`unposted`]
+/// and counted as suppressed.
+fn rate_cap(state: &mut State, notices: Vec<Notice>, now_ms: u64) -> Option<Message> {
+    let (notices, capped): (Vec<Notice>, Vec<Notice>) = notices.into_iter().partition(|n| {
+        n.record.critical
+            || state
+                .windows
+                .get(&n.record.script)
+                .is_none_or(|w| w.posts < MAX_POSTS_PER_HOUR)
+    });
+    if !capped.is_empty() {
+        state.suppressed = state.suppressed.saturating_add(capped.len() as u64);
+        unposted(state, &capped);
+    }
     if notices.is_empty() {
         return None;
     }
-    if now_ms.saturating_sub(state.window_start_ms) >= HOUR_MS {
-        state.window_start_ms = now_ms;
-        state.posts_in_window = 0;
+    let scripts: BTreeSet<&str> = notices.iter().map(|n| n.record.script.as_str()).collect();
+    for s in scripts {
+        let w = state.windows.entry(s.to_owned()).or_insert(Window {
+            start_ms: now_ms,
+            posts: 0,
+        });
+        w.posts = w.posts.saturating_add(1);
     }
-    if state.posts_in_window >= MAX_POSTS_PER_HOUR {
-        state.suppressed = state.suppressed.saturating_add(notices.len() as u64);
-        unposted(state, &notices);
-        return None;
-    }
-    state.posts_in_window += 1;
     let suppressed = core::mem::take(&mut state.suppressed);
     Some(Message {
         notices,
@@ -216,8 +263,12 @@ pub fn apply(state: &mut State, obs: &Observation, now_ms: u64) -> Option<Messag
     })
 }
 
-/// Marks a message's `FIRING` and `STILL FIRING` records unposted (its post failed or was
-/// suppressed), so their next occurrence posts again.
+/// Puts the `FIRING` and `STILL FIRING` records of undelivered notices (a failed post, or the
+/// rate cap) back as they were before them: `last_posted_ms` to the notice's
+/// [`Notice::prev_posted_ms`] and its count back into `since_post`. So the next occurrence posts
+/// again (`FIRING` if no notice was ever delivered, else `STILL FIRING`, since the previous
+/// notice is still [`ALERT_REPEAT_HOURS`] old), and a clean run after a delivered `FIRING` still
+/// posts `CLEARED`.
 pub fn unposted(state: &mut State, notices: &[Notice]) {
     for n in notices {
         if n.what == NoticeKind::Cleared {
@@ -227,10 +278,17 @@ pub fn unposted(state: &mut State, notices: &[Notice]) {
             .records
             .get_mut(&key(&n.record.script, &n.record.kind))
         {
-            r.last_posted_ms = None;
+            r.last_posted_ms = n.prev_posted_ms;
             r.since_post = r.since_post.saturating_add(n.count);
         }
     }
+}
+
+/// A message's post failed: its notices are [`unposted`], and the count of notices the cap
+/// suppressed before it, which it was to report, is put back for the next message.
+pub fn post_failed(state: &mut State, message: &Message) {
+    unposted(state, &message.notices);
+    state.suppressed = state.suppressed.saturating_add(message.suppressed);
 }
 
 #[cfg(test)]
@@ -248,6 +306,14 @@ mod tests {
             text: format!("{kind} (line)"),
             at_ms: Some(7),
             count: 1,
+            critical: false,
+        }
+    }
+
+    fn critical(script: &str, kind: &str) -> Alert {
+        Alert {
+            critical: true,
+            ..alert(script, kind)
         }
     }
 
@@ -407,6 +473,145 @@ mod tests {
             vec![(NoticeKind::Firing, "kind 29".into(), 2)]
         );
         assert_eq!(s.suppressed, 0);
+    }
+
+    /// Review M1: a `STILL FIRING` that fails to post keeps the earlier, delivered `FIRING`'s
+    /// time, so (a) the next occurrence is `STILL FIRING` again (not a new `FIRING`), with the
+    /// counts of both, and (b) a clean run instead still posts `CLEARED`.
+    #[test]
+    fn a_failed_still_firing_keeps_the_delivered_firing() {
+        let a = alert("rpl-publisher", "ALERT: x");
+        let six = ALERT_REPEAT_HOURS * HOUR_MS;
+        let start = |s: &mut State| {
+            let m = apply(s, &obs(std::slice::from_ref(&a), &[]), 0).unwrap();
+            assert_eq!(m.notices[0].what, NoticeKind::Firing);
+            for i in 1..36 {
+                assert!(apply(s, &obs(std::slice::from_ref(&a), &[]), i * 10 * MIN).is_none());
+            }
+            let m = apply(s, &obs(std::slice::from_ref(&a), &[]), six).unwrap();
+            assert_eq!(
+                whats(Some(&m)),
+                vec![(NoticeKind::StillFiring, a.kind.clone(), 36)]
+            );
+            assert_eq!(m.notices[0].prev_posted_ms, Some(0));
+            post_failed(s, &m);
+            assert_eq!(s.records[&key(&a.script, &a.kind)].last_posted_ms, Some(0));
+        };
+        // (a) The next occurrence.
+        let mut s = State::default();
+        start(&mut s);
+        let m = apply(&mut s, &obs(std::slice::from_ref(&a), &[]), six + 10 * MIN).unwrap();
+        assert_eq!(
+            whats(Some(&m)),
+            vec![(NoticeKind::StillFiring, a.kind.clone(), 37)]
+        );
+        assert_eq!(m.notices[0].record.first_ms, 0);
+        // (b) A clean run.
+        let mut s = State::default();
+        start(&mut s);
+        let m = apply(&mut s, &obs(&[], &["rpl-publisher"]), six + 10 * MIN).unwrap();
+        assert_eq!(
+            whats(Some(&m)),
+            vec![(NoticeKind::Cleared, a.kind.clone(), 37)]
+        );
+    }
+
+    /// Review M1: a `STILL FIRING` the rate cap suppresses behaves the same way.
+    #[test]
+    fn a_capped_still_firing_keeps_the_delivered_firing() {
+        let mut s = State::default();
+        let a = alert("rpl-log", "receipt batch");
+        let six = ALERT_REPEAT_HOURS * HOUR_MS;
+        assert!(apply(&mut s, &obs(std::slice::from_ref(&a), &[]), 0).is_some());
+        // Use up rpl-log's window just before the repeat is due.
+        for i in 0..u64::from(MAX_POSTS_PER_HOUR) {
+            let other = alert("rpl-log", &format!("other {i}"));
+            assert!(apply(&mut s, &obs(&[other], &[]), six - 10 * MIN + i).is_some());
+        }
+        assert!(apply(&mut s, &obs(std::slice::from_ref(&a), &[]), six).is_none());
+        assert_eq!(s.suppressed, 1);
+        assert_eq!(s.records[&key(&a.script, &a.kind)].last_posted_ms, Some(0));
+        let m = apply(&mut s, &obs(std::slice::from_ref(&a), &[]), six + HOUR_MS).unwrap();
+        assert_eq!(
+            whats(Some(&m)),
+            vec![(NoticeKind::StillFiring, a.kind.clone(), 2)]
+        );
+        assert_eq!(m.suppressed, 1);
+    }
+
+    /// Review M1: a failed post puts back the suppressed count it was to report.
+    #[test]
+    fn a_failed_post_keeps_the_suppressed_count() {
+        let mut s = State {
+            suppressed: 4,
+            ..State::default()
+        };
+        let m = apply(&mut s, &obs(&[alert("rpl-log", "x")], &[]), 0).unwrap();
+        assert_eq!((m.suppressed, s.suppressed), (4, 0));
+        post_failed(&mut s, &m);
+        assert_eq!(s.suppressed, 4);
+        let m = apply(&mut s, &obs(&[alert("rpl-log", "x")], &[]), MIN).unwrap();
+        assert_eq!(m.suppressed, 4);
+        assert_eq!(whats(Some(&m)), vec![(NoticeKind::Firing, "x".into(), 2)]);
+    }
+
+    /// Review M4: the cap is per script, and the publisher's critical alerts are never capped.
+    #[test]
+    fn a_noisy_sequencer_never_silences_the_publisher() {
+        let mut s = State::default();
+        for i in 0..30u64 {
+            let _ = apply(
+                &mut s,
+                &obs(&[alert("rpl-log", &format!("kind {i}"))], &[]),
+                i,
+            );
+        }
+        assert_eq!(s.windows["rpl-log"].posts, MAX_POSTS_PER_HOUR);
+        // The sequencer's own tagged line is capped (it isn't critical)...
+        assert!(apply(&mut s, &obs(&[alert("rpl-log", "SAFETY STOP")], &[]), 31).is_none());
+        // ...the publisher's SAFETY STOP posts, and so does its ordinary alert: its own budget.
+        let m = apply(
+            &mut s,
+            &obs(
+                &[
+                    alert("rpl-log", "kind 99"),
+                    critical("rpl-publisher", "SAFETY STOP"),
+                ],
+                &[],
+            ),
+            32,
+        )
+        .unwrap();
+        assert_eq!(
+            whats(Some(&m)),
+            vec![(NoticeKind::Firing, "SAFETY STOP".into(), 1)]
+        );
+        let m = apply(&mut s, &obs(&[alert("rpl-publisher", "ALERT: x")], &[]), 33).unwrap();
+        assert_eq!(
+            whats(Some(&m)),
+            vec![(NoticeKind::Firing, "ALERT: x".into(), 1)]
+        );
+        // A critical alert posts even over its own script's cap.
+        for i in 0..u64::from(MAX_POSTS_PER_HOUR) {
+            let _ = apply(
+                &mut s,
+                &obs(&[alert("rpl-publisher", &format!("p{i}"))], &[]),
+                40 + i,
+            );
+        }
+        assert_eq!(s.windows["rpl-publisher"].posts, MAX_POSTS_PER_HOUR);
+        let m = apply(
+            &mut s,
+            &obs(&[critical("rpl-publisher", "STOPPED")], &[]),
+            99,
+        )
+        .unwrap();
+        assert_eq!(
+            whats(Some(&m)),
+            vec![(NoticeKind::Firing, "STOPPED".into(), 1)]
+        );
+        // The windows roll over after an hour.
+        assert!(apply(&mut s, &obs(&[alert("rpl-log", "late")], &[]), HOUR_MS + 31).is_some());
     }
 
     #[test]

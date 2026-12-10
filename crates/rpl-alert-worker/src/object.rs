@@ -13,16 +13,24 @@ use worker::{
 };
 
 use crate::{
-    ENV_VAR, MAX_ERROR_BODY, SLACK_TIMEOUT_MS, STATE_KEY, WEBHOOK_PREFIX_VAR, WEBHOOK_SECRET,
-    classify::{self, Observation},
+    ENV_VAR, SLACK_TIMEOUT_MS, STATE_KEY, WEBHOOK_PREFIX_VAR, WEBHOOK_SECRET,
+    classify::Observation,
     dedup::{self, Message},
-    redact, slack, var,
+    error_body, redact, slack, var,
 };
 
 /// The de-duplication state, one object per deployment: applies each observation and posts the
 /// resulting message. The state is held in memory and written through to storage after every
 /// change; each observation is applied without an `await` in between, so concurrent
 /// observations never lose an update.
+///
+/// **Accepted edge case** (review nit 1): the object's input gate serialises storage
+/// operations, not the outgoing `fetch` to Slack. While one request awaits its post (up to
+/// [`SLACK_TIMEOUT_MS`]), another can apply its observation to the already updated state: for
+/// example a clean run posting `CLEARED` before (or although) the `FIRING` it clears has been
+/// delivered, or a failed post restoring a record another request updated meanwhile. With the
+/// publisher's trigger every 10 minutes and a post bounded by 10 s, this needs two batches of
+/// the same script within seconds; the worst outcome is one notice out of order or repeated.
 #[durable_object]
 pub struct AlertState {
     state: State,
@@ -73,7 +81,7 @@ impl DurableObject for AlertState {
             let snapshot = {
                 let mut cache = self.cache.borrow_mut();
                 let st = cache.get_or_insert_with(dedup::State::default);
-                dedup::unposted(st, &m.notices);
+                dedup::post_failed(st, &m);
                 st.clone()
             };
             self.save(&snapshot).await;
@@ -101,7 +109,7 @@ impl AlertState {
 async fn post(env: &Env, message: &Message) -> core::result::Result<(), String> {
     let url = env
         .secret(WEBHOOK_SECRET)
-        .map(|s| s.to_string())
+        .map(|s| s.to_string().trim().to_owned())
         .map_err(|_| format!("the secret {WEBHOOK_SECRET} is not set"))?;
     let prefix = var(env, WEBHOOK_PREFIX_VAR)
         .ok_or_else(|| format!("the variable {WEBHOOK_PREFIX_VAR} is not set"))?;
@@ -138,7 +146,7 @@ async fn post(env: &Env, message: &Message) -> core::result::Result<(), String> 
         let text = resp.text().await.unwrap_or_default();
         Err(format!(
             "Slack answered {status}: {}",
-            redact(classify::clip(text.trim(), MAX_ERROR_BODY))
+            error_body(&text, &url)
         ))
     });
     let timeout = pin!(Delay::from(Duration::from_millis(SLACK_TIMEOUT_MS)));
