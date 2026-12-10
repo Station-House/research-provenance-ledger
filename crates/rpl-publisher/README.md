@@ -3,8 +3,9 @@
 The Research Provenance Ledger's **seal publisher** for the timestamp-authority phase (SPEC
 §7.1 Seals, §7.2, §7.3, D57, D59). Every `P_seal` the host runs one `seal_once`, which:
 
-1. reads the checkpoint mirror's head `H` and the log's checkpoint `S`, and checks that `S`
-   extends `H` (a consistency proof from the log's tiles);
+1. reads the checkpoint mirror's head `H` (and rewrites the mirror's readers' copy of it if a
+   crash left it missing or stale) and the log's checkpoint `S`, and checks that `S` extends `H`
+   (a consistency proof from the log's tiles);
 2. scans every entry of `S` from leaf 0 with `rpl-tlog`'s `SealScanner` (any alarm stops the
    run) and finds the latest counted seal;
 3. mirrors `S` first if the mirror doesn't yet cover that seal's record (a run that stopped
@@ -15,7 +16,7 @@ The Research Provenance Ledger's **seal publisher** for the timestamp-authority 
    fresh nonce, each verified under that authority's own genesis pins, at least `P_k_tsa` of
    them, fitted to the record's size budget;
 6. posts them to the sequencer's `POST /seal` with `SEAL_TOKEN` (a refusal is reported, never
-   retried) and checks the receipt;
+   retried, except the one floor recovery below) and checks the receipt;
 7. polls (bounded) for a checkpoint `M` covering the record, checks that `M` extends `H` and
    `S`, rescans every entry of `M` from leaf 0, and requires the record to be exactly the one
    requested and to **count**;
@@ -24,6 +25,29 @@ The Research Provenance Ledger's **seal publisher** for the timestamp-authority 
 The crate documentation (`src/lib.rs`) has the full safety argument: the mirror never receives a
 fork or a checkpoint whose seal record didn't count, a second run without new entries does
 nothing, and a crash at any step is safe and completed by the next run.
+
+### A seal lost after the sequencer's floor moved
+
+The sequencer writes its seal floor before a record enters its pool; if the record is then lost
+and the log stays idle, every seal of that size is refused (`409`) while the entries it covered
+already have receipts. The sequencer's `409` for `size(S) ≤ floor` carries
+`rpl-seal-floor: <floor>`. On that refusal (and only when `size(S) ≤ floor`), `seal_once`
+recovers **in the same run, at most once, never in a loop**:
+
+1. it re-reads `GET /checkpoint`; if the log has grown past the floor, that checkpoint is `S'`;
+2. otherwise it posts `POST /seal/nudge` **once** (the sequencer appends one ordinary entry,
+   `rpl-seal-nudge/v1\n<floor>\n`, only while the log's size is at most the floor) and polls
+   `GET /checkpoint` (bounded by `poll_attempts`) for a size above the floor: `S'`;
+3. `S'` must extend `S`; steps 2 to 8 then run again with `S'` (it must extend `H` and pass the
+   scan; fresh tokens; the same verification of `M`), and the seal and the mirror complete in the
+   same run (`recovered:` in the CLI's output), within the entries' merge deadlines rather than a
+   `P_seal` later.
+
+A second refusal stops the run (exit 3); no checkpoint past the floor in time is transient (exit
+2), and the next run seals the larger tree. A nudge is not a seal record: it can't count, alarm
+or move the floor. If the "lost" record was in fact sequenced (a stale checkpoint read), the nudge
+only adds one ordinary entry after it, the run counts that record (catching the mirror up), and
+the next seal is for a larger size: no alarm.
 
 **Status: local development only. Nothing is deployed**, and nothing here calls a real
 timestamp authority in a test.
@@ -58,18 +82,23 @@ cargo run -p rpl-publisher --features native -- check-mirror --config publisher.
 One run per invocation: the host's scheduler runs `seal-once` every `P_seal`. There is no daemon
 loop. `check-mirror` re-verifies every mirrored checkpoint against the log (each note opens under
 the genesis, the log's checkpoint extends every one, the log's scan raises no alarm, and each
-covers a counted seal record); it reads only.
+covers a counted seal record), and checks that the head copy `<dir>/checkpoint` is byte-identical
+to the largest entry; it reads only and creates nothing.
+
+`mirror_dir` must exist: neither command creates it, so a mistyped or unmounted path is an error
+(exit 5), never a new, empty mirror. `seal-once` creates `checkpoints/` in it on the first run;
+`check-mirror` requires both.
 
 ### Exit codes
 
 | Code | Meaning | What to do |
 |---|---|---|
-| 0 | Success: sealed, caught up, or idle (`check-mirror`: the mirror verifies) | nothing |
-| 1 | Usage or configuration error (including a missing `SEAL_TOKEN`) | fix the configuration |
-| 2 | Transient: the network, an authority, too few valid tokens, the log unavailable, polling exhausted | nothing; the next run retries |
-| 3 | The sequencer refused the seal (`409`, `422`, …) | a lone `409` is expected (a concurrent run, or a seal lost after the floor moved, which clears once the log grows); repeated `409`s or any `422` need an operator |
-| 4 | **Safety alarm**: a fork or rollback against the mirror, tiles that don't match a signed root, a scan alarm, a seal record that doesn't count or isn't the one requested, a bad receipt | page a person; nothing was mirrored, and every later run stops the same way until it is resolved |
-| 5 | The mirror couldn't be read or written, or refused the update | check the mirror's storage |
+| 0 | Success: sealed (including after a floor recovery, printed as `recovered:`), caught up, or idle (a repaired head copy is printed as `repaired:`); `check-mirror`: the mirror verifies | nothing |
+| 1 | Usage or configuration error (including a missing `SEAL_TOKEN`, and any option out of range, for both commands) | fix the configuration |
+| 2 | Transient: the network, an authority (each one's failure is printed), too few valid tokens, the log unavailable (`429`, `5xx`), polling exhausted, no checkpoint past the seal floor in time | nothing; the next run retries |
+| 3 | The sequencer refused the seal (a `4xx`: `409`, `422`, `401`, …) or the nudge | a lone `409` is expected (a concurrent run); a `409` after a floor recovery, repeated `409`s, or any `422` need an operator |
+| 4 | **Safety alarm**: a fork or rollback against the mirror, tiles that don't match a signed root, a scan alarm, a seal record that doesn't count (with the reason) or isn't the one requested, a bad receipt; `check-mirror`: also a head copy that matches no mirrored entry | page a person; nothing was mirrored after the alarm (a run's step-4 catch-up may have mirrored a fully verified `S` before it), and every later run stops the same way until it is resolved |
+| 5 | The mirror couldn't be opened (a missing directory), read or written, refused the update, or is locked by another run; `check-mirror`: also a head copy that is missing or an earlier entry (an interrupted publish) | check the mirror's storage; a stale head copy is repaired by the next `seal-once` |
 
 ### Configuration
 
@@ -89,7 +118,7 @@ http_timeout_ms = 30000                # per request to the log
 poll_interval_ms = 1000                # between polls for the checkpoint covering the record
 poll_attempts = 60                     # the bound on those polls
 max_entry_size = 65535                 # the sequencer's max_entry_size: the record's budget
-tile_concurrency = 16                  # tile requests in flight
+tile_concurrency = 16                  # tile requests in flight (1 to 256)
 
 [[authority]]                          # one per authority to ask; at least P_k_tsa
 name = "..."                           # exactly as in the genesis's P_tsa_list
@@ -147,9 +176,17 @@ example authorities' tokens (37.1 KB measured) make a 54.4 KB record, which fits
 `<size>` is the tree size, zero-padded to 20 decimal digits; each file is the note exactly as the
 log served it. Entries are created with a no-overwrite hard link after an fsync, and the head copy
 is replaced by rename; the largest entry is authoritative, so a crash between the two leaves a
-readable head. Every entry extends every smaller one (proven from the log's tiles, and re-checked
-by the mirror before writing). Nothing else may be in `checkpoints/`. A Git working tree or a
-bucket sync can sit on top of the directory; run one publisher per directory at a time.
+readable head, and the next `seal-once` (even an idle one) rewrites the copy. Every entry extends
+every smaller one (proven from the log's tiles, and re-checked by the mirror before writing).
+Nothing else may be in `checkpoints/`. A Git working tree or a bucket sync can sit on top of the
+directory.
+
+**Concurrency.** Every write takes an exclusive advisory lock on `<dir>/.rpl-publisher.lock`
+(`flock` / `LockFileEx`, through the `fs4` crate) without waiting, and re-reads the head under it,
+so two overlapping runs can never both move the head: the second is refused (exit 5) and the head
+never regresses. Temporary files (`<dir>/.rpl-publisher-tmp-<random>`) are removed if a write
+fails, and any left by a crash are removed by the next writer under the lock. Neither file is part
+of the format; a sync should ignore both (for example in `.gitignore`).
 
 Under D49 an operator-hosted mirror is a residual (SPEC §7.3, §21): it lets returning clients
 detect a rewrite of what they pinned, nothing more.
@@ -160,12 +197,30 @@ detect a rewrite of what they pinned, nothing more.
   mock `Http`, with TEST-ONLY authorities (`rpl-tlog`'s fixture keys and token builder, included
   by path from `crates/rpl-tlog/tests/common/tsa.rs`; nothing of them ships): the happy path;
   idempotence; each authority failure (timeout, garbage, wrong nonce, wrong imprint, unpinned
-  certificate, HTTP error); fewer than `P_k_tsa`; the size budget; `409` and `422`; a lost seal
-  under the floor; a mirror head on another branch; a rollback; `M` inconsistent with the mirror;
-  a record that doesn't count; a bad checkpoint signature; a crash before mirroring; bounded
-  polling; configuration checks.
-- `tests/dir_mirror.rs`: the layout, atomic publishing, immutability, an interrupted publish, and
-  every refusal.
+  certificate, HTTP error); fewer than `P_k_tsa`; the size budget; `409` and `422`; a mirror head
+  on another branch; a rollback; `M` inconsistent with the mirror; a record that doesn't count; a
+  bad checkpoint signature; a crash before mirroring; bounded polling; configuration checks.
+- `tests/recovery.rs`: the floor recovery: an idle log nudged and sealed in one run; a log that
+  grew (no nudge); a nudge answered `409`; a second floor refusal (no loop); no checkpoint past the
+  floor in time; nudge refusals; no or a malformed floor header; the stale-checkpoint race (no
+  alarm); a fork between `S` and `S'`.
+- `tests/verification.rs`: `POST /seal`'s `503` receipt polling and its bound, `rpl-leaf-index`
+  checks, status classes, an oversize response; each way the entry at the receipt can fail to be
+  the requested record; bad receipts; an uncounted record's reason; a scan alarm; a corrupt tile;
+  a catch-up and a seal in one run; entries between `size(S)` and the record; an empty log; a
+  failing entropy source.
+- `tests/check_mirror.rs`: an entry without a seal, out-of-order entries, a head that isn't the
+  largest, a forked entry, a stale, missing or foreign head copy, options out of range.
+- `tests/dir_mirror.rs`: the layout, atomic publishing, immutability, an interrupted publish, every
+  refusal, the writers' lock (held lock, overlapping writers on threads), the head repair after a
+  crash through an idle `seal_once`, opening, and stale temporary files.
+- `tests/native_http.rs`: `ReqwestHttp` against loopback servers: redirects returned, never
+  followed (the token never reaches the target); the cap on an announced length and on a chunked
+  body; a timeout; transport errors without the URL.
+- `tests/cli.rs`: exit 5 for a missing mirror directory (nothing created) and exit 1 for options
+  out of range, for both commands, before any network request.
 - `tests/e2e.rs` (ignored; `crates/rpl-log-worker/scripts/e2e.sh` runs it): the CLI seals a
   `wrangler dev` sequencer with TEST-ONLY authorities served by the test on loopback, the mirror
-  re-verifies, and a second run is a no-op.
+  re-verifies, and a second run is a no-op; then, with the Worker's TEST-ONLY hook, a seal is lost
+  on the idle log and one `seal-once` recovers with a nudge; then a deleted head copy fails
+  `check-mirror` (exit 5) and is repaired by an idle run.

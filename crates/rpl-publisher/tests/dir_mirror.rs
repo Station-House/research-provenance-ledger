@@ -1,4 +1,5 @@
-//! `DirMirror`: the layout, atomic publishing, and every refusal.
+//! `DirMirror`: the layout, atomic publishing, every refusal, the writers' lock (M1), the head
+//! repair after a crash (M2), opening (M4) and temporary files (M6).
 
 #![cfg(feature = "native")]
 
@@ -6,10 +7,11 @@ mod common;
 
 use std::path::PathBuf;
 
-use common::World;
+use common::{MockClock, MockHttp, World, config, run};
 use rpl_publisher::{
-    DirMirror, DirMirrorError, HeadUpdate, Mirror, MirrorRefusal,
-    dir_mirror::{ENTRIES_DIR, HEAD_FILE, entry_name},
+    DirMirror, DirMirrorError, ErrorClass, HeadUpdate, Mirror, MirrorRefusal, PublishError,
+    SealOutcome, check_mirror,
+    dir_mirror::{ENTRIES_DIR, HEAD_FILE, LOCK_FILE, TMP_PREFIX, entry_name},
     mirror::note_checkpoint,
 };
 use rpl_tlog::{Checkpoint, ConsistencyProofs, Hash};
@@ -284,4 +286,273 @@ async fn a_malformed_directory_is_refused() {
         Err(DirMirrorError::Corrupt(_))
     ));
     assert_eq!(note_checkpoint(&note_a), Some(a));
+}
+
+/// Polls a future that is ready at once (`DirMirror`'s are).
+fn now<T>(fut: impl Future<Output = T>) -> T {
+    let mut fut = std::pin::pin!(fut);
+    match fut
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    {
+        std::task::Poll::Ready(v) => v,
+        std::task::Poll::Pending => panic!("DirMirror's futures are ready at once"),
+    }
+}
+
+/// M1: while another writer holds the lock, publishing and repairing are refused and change
+/// nothing; once it is released, they work.
+#[tokio::test]
+async fn a_held_lock_refuses_writers() {
+    let tmp = TempDir::new("locked");
+    let world = World::new();
+    world.add_entries(3);
+    let a = world.checkpoint();
+    let note_a = world.sign(&a);
+    let mirror = DirMirror::open(&tmp.0).unwrap();
+    put(&mirror, None, &a, &note_a, &[]).await.unwrap();
+    world.add_entries(2);
+    let b = world.checkpoint();
+    let note_b = world.sign(&b);
+    let good = proof(&world, &a, &b);
+    let before = listing(&tmp.0);
+
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(tmp.0.join(LOCK_FILE))
+        .unwrap();
+    fs4::FileExt::try_lock(&holder).unwrap();
+    assert!(matches!(
+        put(&mirror, Some(&a), &b, &note_b, &good).await,
+        Err(DirMirrorError::Locked(_))
+    ));
+    std::fs::remove_file(tmp.0.join(HEAD_FILE)).unwrap();
+    assert!(matches!(
+        mirror.repair_head(&note_a).await,
+        Err(DirMirrorError::Locked(_))
+    ));
+    assert_eq!(mirror.head_copy().unwrap(), None, "nothing repaired");
+    drop(holder);
+    assert!(mirror.repair_head(&note_a).await.unwrap());
+    assert_eq!(listing(&tmp.0), before, "nothing changed while locked");
+    put(&mirror, Some(&a), &b, &note_b, &good).await.unwrap();
+    assert_eq!(mirror.head().await.unwrap(), Some(note_b));
+}
+
+/// M1: overlapping writers over the same head, on threads: at most one succeeds, the head never
+/// regresses, and no second branch is mirrored.
+#[test]
+fn overlapping_writers_cannot_both_move_the_head() {
+    let tmp = TempDir::new("overlap");
+    let world = World::new();
+    world.add_entries(3);
+    let a = world.checkpoint();
+    let note_a = world.sign(&a);
+    let mirror = std::sync::Arc::new(DirMirror::open(&tmp.0).unwrap());
+    now(put(&mirror, None, &a, &note_a, &[])).unwrap();
+    // Eight candidate heads of increasing size, each with a valid proof from `a`.
+    let mut updates = Vec::new();
+    for _ in 0..8 {
+        world.add_entries(1);
+        let c = world.checkpoint();
+        updates.push((c.clone(), world.sign(&c), proof(&world, &a, &c)));
+    }
+    for _ in 0..20 {
+        let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = updates
+                .iter()
+                .map(|(c, note, prf)| {
+                    let mirror = std::sync::Arc::clone(&mirror);
+                    let a = a.clone();
+                    scope.spawn(move || {
+                        now(put(&mirror, Some(&a), c, note, prf)).map_err(|e| e.to_string())
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let ok = results.iter().filter(|r| r.is_ok()).count();
+        let history = now(mirror.history()).unwrap();
+        // The first round moves the head once; later rounds all find it moved.
+        assert!(ok <= 1, "{results:?}");
+        assert!(
+            history.len() <= 2,
+            "only one branch past a: {}",
+            history.len()
+        );
+        for r in results.iter().filter_map(|r| r.as_ref().err()) {
+            assert!(
+                r.contains("moved") || r.contains("lock"),
+                "a refusal, never a partial write: {r}"
+            );
+        }
+    }
+    let history = now(mirror.history()).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(mirror.head_copy().unwrap().as_ref(), history.last());
+    assert!(
+        listing(&tmp.0).iter().all(|l| !l.contains(TMP_PREFIX)),
+        "no temporary file left"
+    );
+}
+
+/// M2: a crash after the entry was linked but before the head copy was written, then an idle
+/// run: the run repairs the copy (reported), and `check_mirror` sees it stale before and clean
+/// after. The largest entry stays authoritative throughout.
+#[tokio::test]
+async fn an_idle_run_repairs_a_head_copy_left_by_a_crash() {
+    for crash in ["missing", "stale"] {
+        let world = World::new();
+        world.add_entries(2);
+        let cfg = config(&world);
+        let tmp = TempDir::new("repair");
+        let mirror = DirMirror::open(&tmp.0).unwrap();
+        run(&world, &cfg, &mirror).await.unwrap();
+        world.add_entries(1);
+        run(&world, &cfg, &mirror).await.unwrap();
+        let history = mirror.history().await.unwrap();
+        assert_eq!(history.len(), 2);
+        // The crash: the copy is missing (first publish) or the earlier entry.
+        match crash {
+            "missing" => std::fs::remove_file(tmp.0.join(HEAD_FILE)).unwrap(),
+            _ => std::fs::write(tmp.0.join(HEAD_FILE), &history[0]).unwrap(),
+        }
+        let err = check_mirror(
+            cfg.log(),
+            cfg.options(),
+            &MockHttp(&world),
+            &mirror,
+            &MockClock(&world),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, PublishError::StaleHeadCopy { .. }), "{err:?}");
+        assert_eq!(err.class(), ErrorClass::Mirror);
+        assert_eq!(mirror.head().await.unwrap().as_ref(), history.last());
+        // An idle run: nothing to seal, but the copy is repaired.
+        let posts = world.seal_posts.get();
+        match run(&world, &cfg, &mirror).await.unwrap() {
+            SealOutcome::Idle { head_repaired, .. } => assert!(head_repaired, "{crash}"),
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(world.seal_posts.get(), posts);
+        assert_eq!(mirror.head_copy().unwrap().as_ref(), history.last());
+        check_mirror(
+            cfg.log(),
+            cfg.options(),
+            &MockHttp(&world),
+            &mirror,
+            &MockClock(&world),
+        )
+        .await
+        .unwrap();
+        // The next idle run has nothing to repair.
+        match run(&world, &cfg, &mirror).await.unwrap() {
+            SealOutcome::Idle { head_repaired, .. } => assert!(!head_repaired),
+            o => panic!("{o:?}"),
+        }
+    }
+}
+
+/// `repair_head` refuses, changing nothing, if the head is no longer the verified note.
+#[tokio::test]
+async fn repair_refuses_a_moved_head() {
+    let tmp = TempDir::new("repairmoved");
+    let world = World::new();
+    world.add_entries(3);
+    let a = world.checkpoint();
+    let note_a = world.sign(&a);
+    let mirror = DirMirror::open(&tmp.0).unwrap();
+    put(&mirror, None, &a, &note_a, &[]).await.unwrap();
+    assert!(!mirror.repair_head(&note_a).await.unwrap(), "nothing to do");
+    world.add_entries(1);
+    let other = world.sign(&world.checkpoint());
+    assert!(matches!(
+        mirror.repair_head(&other).await,
+        Err(DirMirrorError::Refused(MirrorRefusal::HeadMoved { .. }))
+    ));
+    assert_eq!(mirror.head_copy().unwrap(), Some(note_a));
+}
+
+/// M3 with `DirMirror`: an oversize head copy reads as one that matches no entry (a safety
+/// alarm), not as an I/O error.
+#[tokio::test]
+async fn an_oversize_head_copy_is_a_safety_alarm() {
+    let tmp = TempDir::new("oversize");
+    let world = World::new();
+    world.add_entries(2);
+    let cfg = config(&world);
+    let mirror = DirMirror::open(&tmp.0).unwrap();
+    run(&world, &cfg, &mirror).await.unwrap();
+    std::fs::write(tmp.0.join(HEAD_FILE), vec![b'x'; (1 << 20) + 10]).unwrap();
+    let err = check_mirror(
+        cfg.log(),
+        cfg.options(),
+        &MockHttp(&world),
+        &mirror,
+        &MockClock(&world),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, PublishError::BadHeadCopy(_)), "{err:?}");
+    assert_eq!(err.class(), ErrorClass::Safety);
+}
+
+/// M4: `open_existing` creates nothing and refuses a missing mirror; `open` refuses a missing
+/// root (creating nothing) and creates only `checkpoints/` in an existing one.
+#[test]
+fn opening_never_creates_a_mirror_root() {
+    let tmp = TempDir::new("open");
+    let missing = tmp.0.join("typo");
+    assert!(matches!(
+        DirMirror::open_existing(&missing),
+        Err(DirMirrorError::NotADirectory(_))
+    ));
+    assert!(matches!(
+        DirMirror::open(&missing),
+        Err(DirMirrorError::NotADirectory(_))
+    ));
+    assert!(!missing.exists(), "nothing created");
+    // An existing root without checkpoints/: open_existing refuses, open creates it.
+    assert!(matches!(
+        DirMirror::open_existing(&tmp.0),
+        Err(DirMirrorError::NotADirectory(_))
+    ));
+    assert!(!tmp.0.join(ENTRIES_DIR).exists());
+    DirMirror::open(&tmp.0).unwrap();
+    assert!(tmp.0.join(ENTRIES_DIR).is_dir());
+    DirMirror::open_existing(&tmp.0).unwrap();
+    // A file is not a mirror.
+    let file = tmp.0.join("file");
+    std::fs::write(&file, b"x").unwrap();
+    assert!(matches!(
+        DirMirror::open(&file),
+        Err(DirMirrorError::NotADirectory(_))
+    ));
+}
+
+/// M6: temporary files left by a crashed writer (even with a name a reused PID would pick) are
+/// removed by the next writer under the lock, and never block it; a refused publish leaves none.
+#[tokio::test]
+async fn stale_temporary_files_never_wedge_the_mirror() {
+    let tmp = TempDir::new("tmpfiles");
+    let world = World::new();
+    world.add_entries(3);
+    let a = world.checkpoint();
+    let note_a = world.sign(&a);
+    let mirror = DirMirror::open(&tmp.0).unwrap();
+    for name in ["1-0", "1-1", "00ff"] {
+        std::fs::write(tmp.0.join(format!("{TMP_PREFIX}{name}")), b"partial").unwrap();
+    }
+    put(&mirror, None, &a, &note_a, &[]).await.unwrap();
+    assert!(
+        listing(&tmp.0).iter().all(|l| !l.contains(TMP_PREFIX)),
+        "{:?}",
+        listing(&tmp.0)
+    );
+    // A refusal writes no temporary file.
+    let refused = put(&mirror, None, &a, &note_a, &[]).await;
+    assert!(matches!(refused, Err(DirMirrorError::Refused(_))));
+    assert!(listing(&tmp.0).iter().all(|l| !l.contains(TMP_PREFIX)));
 }

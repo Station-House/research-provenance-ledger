@@ -26,7 +26,8 @@
 //!   authority's** genesis pins with the nonce sent; then [`fit_budget`].
 //! - [`seal_once`]: one run, returning a [`SealOutcome`] (`Idle`, `CaughtUp` or `Sealed`) or a
 //!   [`PublishError`] whose [`ErrorClass`] says how serious it is.
-//! - [`check_mirror`]: re-verifies every mirrored checkpoint against the log.
+//! - [`check_mirror`]: re-verifies every mirrored checkpoint against the log, and the mirror's
+//!   readers' copy of its head.
 //!
 //! # Safety argument
 //!
@@ -63,12 +64,19 @@
 //!   writes its durable floor first). If it did, the next run's scan counts it, the mirror's head
 //!   doesn't cover it, so the run mirrors the log's checkpoint (step 4 of [`seal_once`], after
 //!   the same consistency and scan checks) and returns [`SealOutcome::CaughtUp`]. If it didn't
-//!   (the floor moved and the record was lost), the next run seals again; a `409` for a size at or
-//!   below the floor is reported (exit code 3) until the log grows past it;
+//!   (the floor moved and the record was lost), the next run seals again and gets a `409` naming
+//!   the floor (`rpl-seal-floor`); it then recovers **in the same run**, once: the log's
+//!   checkpoint if it has grown past the floor, else one `POST /seal/nudge` (the sequencer
+//!   appends one ordinary entry, only while its size is at most the floor) and a bounded wait for
+//!   a checkpoint past the floor; that checkpoint `S'` must extend `S` and `H` and pass the scan,
+//!   and is sealed and mirrored with every check of steps 6 to 8. A nudge is not a seal record:
+//!   it can't count, alarm or move the floor, so even if the "lost" record was in fact
+//!   sequenced, a nudge only adds one ordinary entry, and the next seal is for a larger size;
 //! - while polling for `M`, or during verification: as above; nothing was mirrored;
 //! - inside [`Mirror::publish`]: `DirMirror` writes the immutable entry with a no-overwrite
-//!   link and then renames the head copy; the largest entry is authoritative, so a crash between
-//!   the two leaves a head the next run reads and extends.
+//!   link and then renames the head copy, under an exclusive lock; the largest entry is
+//!   authoritative, so a crash between the two leaves a head the next run reads and extends, and
+//!   the next run (even an idle one) rewrites the head copy ([`Mirror::repair_head`]).
 //!
 //! A run that hits a safety stop ([`ErrorClass::Safety`]) mirrors nothing, and every later run
 //! hits it again: a fork, an alarm or an uncounted record needs a person.
@@ -94,7 +102,7 @@ pub use error::{ErrorClass, PublishError};
 pub use io::{Clock, Entropy, Http, HttpError, HttpResponse, OsEntropy};
 pub use log::MAX_CHECKPOINT_NOTE_LEN;
 pub use mirror::{HeadUpdate, Mirror, MirrorRefusal};
-pub use seal::{MirrorReport, SealOutcome, SealSummary, check_mirror, seal_once};
+pub use seal::{FloorRecovery, MirrorReport, SealOutcome, SealSummary, check_mirror, seal_once};
 pub use tokens::{
     AuthorityFailure, DroppedTokens, FetchedToken, TokenError, TokenSet, fetch_tokens, fit_budget,
 };

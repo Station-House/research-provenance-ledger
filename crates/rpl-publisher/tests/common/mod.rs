@@ -22,10 +22,12 @@ use rpl_publisher::{
     mirror::note_checkpoint,
 };
 use rpl_tlog::{
-    BatchTree, BootstrapPhase, Checkpoint, ConsistencyProofs, Genesis, GenesisParams, LogBinding,
-    LogSigner, ReceiptWire, SealRequest, WitnessPolicy,
+    BatchTree, BootstrapPhase, Checkpoint, ConsistencyProofs, Genesis, GenesisParams, Hash,
+    LogBinding, LogSigner, ReceiptWire, SealRequest, WitnessPolicy,
     memlog::MemLog,
+    record_hash,
     rpl_sig::{Algorithm, SigningKey},
+    seal::seal_nudge_entry,
 };
 
 pub const ORIGIN: &str = "example.org/rpl-publisher-test";
@@ -86,7 +88,8 @@ pub enum TsaMode {
     Status(u16),
 }
 
-/// The in-memory sequencer's state.
+/// The in-memory sequencer's state, with knobs for each failure a test injects.
+#[allow(clippy::struct_excessive_bools)] // Independent test knobs, not a state machine.
 pub struct LogState {
     pub log: MemLog,
     /// What `GET /checkpoint` serves: the size of the published tree.
@@ -107,6 +110,54 @@ pub struct LogState {
     pub fork_after_seal: bool,
     /// Serve a checkpoint note with a corrupted signature.
     pub corrupt_checkpoint: bool,
+    /// Drop the next seal's record after moving the floor (a crash before its round): answer
+    /// `503` without an index, append nothing.
+    pub lose_next_seal: bool,
+    /// On a floor refusal, also append an ordinary entry (a concurrent submitter).
+    pub grow_on_floor_refusal: bool,
+    /// On a floor refusal, replace the history with a fork (entry 1 rewritten) one entry longer.
+    pub fork_on_floor_refusal: bool,
+    /// On a floor refusal, raise the floor to this (a second lost seal in between).
+    pub raise_floor_on_refusal: Option<u64>,
+    /// Omit the `rpl-seal-floor` header on a floor refusal, or send this instead.
+    pub floor_header: FloorHeader,
+    /// Answer `POST /seal/nudge` with this status instead.
+    pub nudge_status: Option<u16>,
+    /// After a nudge, answer this many polls of `GET /checkpoint` with the tree before it.
+    pub nudge_hold_polls: u32,
+    /// Answer `POST /seal` with `503` and `rpl-leaf-index` (the receipt from `GET /receipt`).
+    pub seal_503: bool,
+    /// Override the `rpl-leaf-index` header on `POST /seal`.
+    pub seal_index_header: Option<String>,
+    /// `GET /receipt/<i>` answers `503` this many times first.
+    pub receipt_503s: u32,
+    /// Receipts by index (`GET /receipt/<i>`).
+    pub receipts: BTreeMap<u64, Vec<u8>>,
+    /// Instead of the record, append this entry (and give its receipt).
+    pub append_instead: Option<Vec<u8>>,
+    /// Give the receipt of another entry's hash.
+    pub receipt_for_other_entry: bool,
+    /// Give a (validly signed) receipt for index 0.
+    pub receipt_at_zero: bool,
+    /// Corrupt the receipt's signature.
+    pub corrupt_receipt: bool,
+    /// Sign a record over the request's checkpoint but with only its first `k` tokens.
+    pub record_with_fewer_tokens: Option<usize>,
+    /// Append this many ordinary entries before the record (they land between `size(S)` and
+    /// the record's index).
+    pub entries_before_record: usize,
+}
+
+/// What the floor refusal's `rpl-seal-floor` header says.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum FloorHeader {
+    /// The floor.
+    #[default]
+    Floor,
+    /// No header.
+    Absent,
+    /// This value.
+    Value(&'static str),
 }
 
 pub struct World {
@@ -116,6 +167,12 @@ pub struct World {
     pub state: RefCell<LogState>,
     pub tsa: RefCell<BTreeMap<String, TsaMode>>,
     pub seal_posts: Cell<u32>,
+    pub nudge_posts: Cell<u32>,
+    pub receipt_gets: Cell<u32>,
+    /// Ignore the response size cap (an `Http` breaking its contract).
+    pub ignore_caps: Cell<bool>,
+    /// Answer `POST /seal` with a body this large.
+    pub oversize_seal_body: Cell<bool>,
     pub tsa_posts: Cell<u32>,
     pub checkpoint_gets: Cell<u32>,
     pub now: Cell<u64>,
@@ -158,9 +215,30 @@ impl World {
                 foreign_seal_signer: false,
                 fork_after_seal: false,
                 corrupt_checkpoint: false,
+                lose_next_seal: false,
+                grow_on_floor_refusal: false,
+                fork_on_floor_refusal: false,
+                raise_floor_on_refusal: None,
+                floor_header: FloorHeader::Floor,
+                nudge_status: None,
+                nudge_hold_polls: 0,
+                seal_503: false,
+                seal_index_header: None,
+                receipt_503s: 0,
+                receipts: BTreeMap::new(),
+                append_instead: None,
+                receipt_for_other_entry: false,
+                receipt_at_zero: false,
+                corrupt_receipt: false,
+                record_with_fewer_tokens: None,
+                entries_before_record: 0,
             }),
             tsa: RefCell::new(tsa),
             seal_posts: Cell::new(0),
+            nudge_posts: Cell::new(0),
+            receipt_gets: Cell::new(0),
+            ignore_caps: Cell::new(false),
+            oversize_seal_body: Cell::new(false),
             tsa_posts: Cell::new(0),
             checkpoint_gets: Cell::new(0),
             now: Cell::new(START_MS),
@@ -181,6 +259,52 @@ impl World {
         let tiles = st.log.tiles_for(size);
         st.tiles.extend(tiles);
         st.published = size;
+    }
+
+    /// Appends `entry` and writes its tiles, but leaves `GET /checkpoint` on the tree before
+    /// (a stale checkpoint read).
+    pub fn append_unpublished(&self, entry: &[u8]) -> u64 {
+        let mut st = self.state.borrow_mut();
+        let index = st.log.append(entry);
+        let size = st.log.size();
+        let tiles = st.log.tiles_for(size);
+        st.tiles.extend(tiles);
+        index
+    }
+
+    /// A seal record over the tree of size `size`, signed by the log key, with TEST-ONLY tokens
+    /// by `a`, `b` and `c`.
+    pub fn record_over(&self, size: u64) -> Vec<u8> {
+        let cp = self.state.borrow().log.checkpoint_at(size);
+        let imprint = rpl_tlog::rpl_tsa::checkpoint_imprint(&cp.origin, cp.size, &cp.root.0);
+        let secs = self.now.get() / 1000;
+        SealRequest {
+            checkpoint: cp,
+            tokens: ["a", "b", "c"]
+                .iter()
+                .map(|c| tsa::token(c, &imprint, secs))
+                .collect(),
+        }
+        .sign(&self.signer)
+        .unwrap()
+        .as_bytes()
+        .to_vec()
+    }
+
+    /// A wire receipt for the entry with hash `leaf` at `index`, signed by the log key.
+    fn receipt(&self, index: u64, leaf: Hash) -> Vec<u8> {
+        let now = self.now.get();
+        let tree = BatchTree::new(&[leaf]).unwrap();
+        let batch = tree.batch(ORIGIN, index, now, now + P_MMD_MS);
+        let note = batch.sign(&self.signer).unwrap();
+        ReceiptWire {
+            leaf_index: index,
+            entry_hash: leaf,
+            proof: tree.proof(0).unwrap(),
+            batch_note: note,
+        }
+        .to_bytes()
+        .unwrap()
     }
 
     /// Appends ordinary entries and publishes.
@@ -249,14 +373,24 @@ impl World {
         }
     }
 
-    fn post_seal(&self, headers: &[(&str, &str)], body: &[u8]) -> HttpResponse {
-        self.seal_posts.set(self.seal_posts.get() + 1);
+    fn authorized(headers: &[(&str, &str)]) -> bool {
         let auth = format!("Bearer {SEAL_TOKEN}");
-        if !headers
+        headers
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && *v == auth)
-        {
+    }
+
+    fn post_seal(&self, headers: &[(&str, &str)], body: &[u8]) -> HttpResponse {
+        self.seal_posts.set(self.seal_posts.get() + 1);
+        if !Self::authorized(headers) {
             return status(401);
+        }
+        if self.oversize_seal_body.get() {
+            return HttpResponse {
+                status: 409,
+                headers: Vec::new(),
+                body: vec![b'x'; rpl_tlog::receipt::MAX_RECEIPT_WIRE_LEN + 1],
+            };
         }
         if let Some(s) = self.state.borrow().seal_status {
             return HttpResponse {
@@ -271,7 +405,7 @@ impl World {
         let policy = self.policy();
         let mut st = self.state.borrow_mut();
         if request.checkpoint.size <= st.floor {
-            return status(409);
+            return Self::floor_refusal(&mut st);
         }
         let head = st.log.checkpoint_at(st.published);
         let proof = if request.checkpoint.size >= head.size {
@@ -290,10 +424,34 @@ impl World {
         } else {
             &self.signer
         };
-        let record = request.sign(signer).unwrap();
+        let sealed_record = match st.record_with_fewer_tokens {
+            Some(k) => SealRequest {
+                checkpoint: request.checkpoint.clone(),
+                tokens: request.tokens[..k].to_vec(),
+            }
+            .sign(signer),
+            None => request.sign(signer),
+        }
+        .unwrap();
         st.floor = request.checkpoint.size;
+        if st.lose_next_seal {
+            st.lose_next_seal = false;
+            return HttpResponse {
+                status: 503,
+                headers: Vec::new(),
+                body: b"the seal floor moved but the append failed\n".to_vec(),
+            };
+        }
         st.held = Some((st.published, st.hold_polls));
-        let index = st.log.append(record.as_bytes());
+        for _ in 0..st.entries_before_record {
+            let i = st.log.size();
+            st.log.append(format!("racing entry {i}").as_bytes());
+        }
+        let entry = st
+            .append_instead
+            .clone()
+            .unwrap_or_else(|| sealed_record.as_bytes().to_vec());
+        let index = st.log.append(&entry);
         if st.fork_after_seal {
             // A fork: the same entries but entry 1 rewritten.
             let mut fork = MemLog::new(ORIGIN);
@@ -311,23 +469,128 @@ impl World {
         let tiles = st.log.tiles_for(size);
         st.tiles.extend(tiles);
         st.published = size;
-        let leaf = record.leaf_hash();
-        let now = self.now.get();
-        let tree = BatchTree::new(&[leaf]).unwrap();
-        let batch = tree.batch(ORIGIN, index, now, now + P_MMD_MS);
-        let note = batch.sign(&self.signer).unwrap();
-        let wire = ReceiptWire {
-            leaf_index: index,
-            entry_hash: leaf,
-            proof: tree.proof(0).unwrap(),
-            batch_note: note,
+        self.answer_seal(&mut st, index, &entry)
+    }
+
+    /// The `POST /seal` answer for the record appended at `index`, with the receipt knobs.
+    fn answer_seal(&self, st: &mut LogState, index: u64, entry: &[u8]) -> HttpResponse {
+        let leaf = if st.receipt_for_other_entry {
+            record_hash(b"another entry")
+        } else {
+            record_hash(entry)
+        };
+        let at = if st.receipt_at_zero { 0 } else { index };
+        let mut wire = self.receipt(at, leaf);
+        if st.corrupt_receipt {
+            let n = wire.len();
+            wire[n - 100] ^= 0x01;
         }
-        .to_bytes()
-        .unwrap();
+        st.receipts.insert(index, wire.clone());
+        let header = st
+            .seal_index_header
+            .clone()
+            .unwrap_or_else(|| index.to_string());
+        if st.seal_503 {
+            return HttpResponse {
+                status: 503,
+                headers: vec![("rpl-leaf-index".into(), header)],
+                body: b"receipt not yet available\n".to_vec(),
+            };
+        }
+        HttpResponse {
+            status: 200,
+            headers: vec![("rpl-leaf-index".into(), header)],
+            body: wire,
+        }
+    }
+
+    /// The sequencer's `409` for `size(S) ≤ floor`, with the knobs that act on it.
+    fn floor_refusal(st: &mut LogState) -> HttpResponse {
+        let floor = st.floor;
+        if st.grow_on_floor_refusal {
+            let i = st.log.size();
+            st.log.append(format!("concurrent entry {i}").as_bytes());
+            let size = st.log.size();
+            let tiles = st.log.tiles_for(size);
+            st.tiles.extend(tiles);
+            st.published = size;
+        }
+        if st.fork_on_floor_refusal {
+            let mut fork = MemLog::new(ORIGIN);
+            for (i, entry) in all_entries(&st.log).iter().enumerate() {
+                fork.append(if i == 1 { b"rewritten entry 1" } else { entry });
+            }
+            fork.append(b"after the fork");
+            st.log = fork;
+            st.notes.clear();
+            let size = st.log.size();
+            let tiles = st.log.tiles_for(size);
+            st.tiles.extend(tiles);
+            st.published = size;
+        }
+        if let Some(f) = st.raise_floor_on_refusal.take() {
+            st.floor = f;
+        }
+        let headers = match &st.floor_header {
+            FloorHeader::Floor => vec![("rpl-seal-floor".into(), floor.to_string())],
+            FloorHeader::Absent => Vec::new(),
+            FloorHeader::Value(v) => vec![("rpl-seal-floor".into(), (*v).to_owned())],
+        };
+        HttpResponse {
+            status: 409,
+            headers,
+            body: b"seal sizes must strictly increase\n".to_vec(),
+        }
+    }
+
+    fn post_nudge(&self, headers: &[(&str, &str)], body: &[u8]) -> HttpResponse {
+        self.nudge_posts.set(self.nudge_posts.get() + 1);
+        assert!(body.is_empty(), "a nudge has no body");
+        if !Self::authorized(headers) {
+            return status(401);
+        }
+        if let Some(s) = self.state.borrow().nudge_status {
+            return HttpResponse {
+                status: s,
+                headers: Vec::new(),
+                body: format!("nudge refused with {s}\n").into_bytes(),
+            };
+        }
+        let mut st = self.state.borrow_mut();
+        if st.published > st.floor {
+            return HttpResponse {
+                status: 409,
+                headers: Vec::new(),
+                body: b"no nudge needed\n".to_vec(),
+            };
+        }
+        let entry = seal_nudge_entry(st.floor);
+        let before = st.published;
+        let index = st.log.append(&entry);
+        let size = st.log.size();
+        let tiles = st.log.tiles_for(size);
+        st.tiles.extend(tiles);
+        st.published = size;
+        st.held = Some((before, st.nudge_hold_polls));
+        drop(st);
+        let wire = self.receipt(index, record_hash(&entry));
         HttpResponse {
             status: 200,
             headers: vec![("rpl-leaf-index".into(), index.to_string())],
             body: wire,
+        }
+    }
+
+    fn get_receipt(&self, index: &str) -> HttpResponse {
+        self.receipt_gets.set(self.receipt_gets.get() + 1);
+        let mut st = self.state.borrow_mut();
+        if st.receipt_503s > 0 {
+            st.receipt_503s -= 1;
+            return status(503);
+        }
+        match index.parse::<u64>().ok().and_then(|i| st.receipts.get(&i)) {
+            Some(w) => ok(w.clone()),
+            None => status(404),
         }
     }
 
@@ -457,10 +720,12 @@ impl Http for MockHttp<'_> {
             self.0.get_checkpoint()
         } else if path.starts_with("tile/") {
             self.0.get_tile(path)
+        } else if let Some(i) = path.strip_prefix("receipt/") {
+            self.0.get_receipt(i)
         } else {
             status(404)
         };
-        core::future::ready(if resp.body.len() > max_len {
+        core::future::ready(if resp.body.len() > max_len && !self.0.ignore_caps.get() {
             Err(HttpError::TooLarge { max: max_len })
         } else {
             Ok(resp)
@@ -478,6 +743,9 @@ impl Http for MockHttp<'_> {
         let resp = if url == format!("{LOG_URL}/seal") {
             assert_eq!(content_type, "application/octet-stream");
             self.0.post_seal(headers, body)
+        } else if url == format!("{LOG_URL}/seal/nudge") {
+            assert_eq!(content_type, "application/octet-stream");
+            self.0.post_nudge(headers, body)
         } else {
             assert_eq!(content_type, "application/timestamp-query");
             let name = url
@@ -490,7 +758,7 @@ impl Http for MockHttp<'_> {
             };
             r
         };
-        if resp.body.len() > max_len {
+        if resp.body.len() > max_len && !self.0.ignore_caps.get() {
             return Err(HttpError::TooLarge { max: max_len });
         }
         Ok(resp)
@@ -526,6 +794,15 @@ impl Entropy for CountingEntropy<'_> {
     }
 }
 
+/// A readers' copy of the head that differs from the head.
+#[derive(Clone, Debug)]
+pub enum PublishedCopy {
+    /// No copy.
+    Missing,
+    /// These bytes.
+    Bytes(Vec<u8>),
+}
+
 /// An in-memory mirror implementing the contract with [`check_update`].
 #[derive(Default)]
 pub struct MemMirror {
@@ -533,13 +810,26 @@ pub struct MemMirror {
     pub publishes: Cell<u32>,
     /// Fail the next publishes (a storage error), this many times.
     pub fail_next: Cell<u32>,
+    /// Serve this as the readers' copy of the head instead of the head.
+    pub published: RefCell<Option<PublishedCopy>>,
+    /// Serve this as the head instead of the last note.
+    pub head_override: RefCell<Option<Vec<u8>>>,
 }
 
 impl Mirror for MemMirror {
     type Error = String;
 
     fn head(&self) -> impl Future<Output = Result<Option<Vec<u8>>, String>> {
-        core::future::ready(Ok(self.notes.borrow().last().cloned()))
+        let over = self.head_override.borrow().clone();
+        core::future::ready(Ok(over.or_else(|| self.notes.borrow().last().cloned())))
+    }
+
+    fn published_head(&self) -> impl Future<Output = Result<Option<Vec<u8>>, String>> {
+        core::future::ready(Ok(match self.published.borrow().clone() {
+            Some(PublishedCopy::Missing) => None,
+            Some(PublishedCopy::Bytes(b)) => Some(b),
+            None => self.notes.borrow().last().cloned(),
+        }))
     }
 
     fn history(&self) -> impl Future<Output = Result<Vec<Vec<u8>>, String>> {
@@ -610,10 +900,10 @@ pub fn config(world: &World) -> PublisherConfig {
 }
 
 /// Runs `seal_once` against the world.
-pub async fn run(
+pub async fn run<M: Mirror>(
     world: &World,
     config: &PublisherConfig,
-    mirror: &MemMirror,
+    mirror: &M,
 ) -> Result<rpl_publisher::SealOutcome, rpl_publisher::PublishError> {
     rpl_publisher::seal_once(
         config,

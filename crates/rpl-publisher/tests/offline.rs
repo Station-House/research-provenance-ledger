@@ -96,7 +96,9 @@ async fn a_second_run_without_new_entries_does_nothing() {
                 log,
                 mirrored: m,
                 last_seal,
+                head_repaired,
             } => {
+                assert!(!head_repaired);
                 assert_eq!(log, mirrored, "only the seal record since S");
                 assert_eq!(m, Some(mirrored.clone()));
                 assert_eq!(last_seal, Some(seal.clone()));
@@ -361,35 +363,22 @@ async fn a_refused_seal_is_reported_once_and_nothing_is_mirrored() {
         let mirror = MemMirror::default();
         let err = run(&world, &config(&world), &mirror).await.unwrap_err();
         match &err {
-            PublishError::SealRefused { status, message } => {
+            PublishError::SealRefused {
+                status,
+                message,
+                floor,
+            } => {
                 assert_eq!(*status, code);
                 assert_eq!(message, &format!("refused with {code}"));
+                assert_eq!(*floor, None, "no rpl-seal-floor header: no recovery");
             }
             other => panic!("{other:?}"),
         }
         assert_eq!(err.class(), ErrorClass::Refused);
         assert_eq!(world.seal_posts.get(), 1, "no retry");
+        assert_eq!(world.nudge_posts.get(), 0, "no nudge");
         assert_eq!(mirror.publishes.get(), 0);
     }
-}
-
-#[tokio::test]
-async fn a_lost_seal_is_refused_by_the_floor_until_the_log_grows() {
-    let world = World::new();
-    world.add_entries(2);
-    // The sequencer's floor moved for this size but the record was lost (SPEC §7.2).
-    let size = world.checkpoint().size;
-    world.state.borrow_mut().floor = size;
-    let mirror = MemMirror::default();
-    let err = run(&world, &config(&world), &mirror).await.unwrap_err();
-    assert!(
-        matches!(err, PublishError::SealRefused { status: 409, .. }),
-        "{err:?}"
-    );
-    // The log grows: a later, larger seal.
-    world.add_entries(1);
-    let (seal, _, _) = sealed(run(&world, &config(&world), &mirror).await.unwrap());
-    assert_eq!(seal.checkpoint.size, size + 1);
 }
 
 #[tokio::test]

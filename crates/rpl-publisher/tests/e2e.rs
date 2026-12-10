@@ -12,6 +12,11 @@
 //! The dev genesis must pin the TEST-ONLY fixture authorities (`rpl-ops dev-setup
 //! --test-only-tsa-dir`, as the script runs it). Nothing here contacts a real authority: every
 //! authority URL is this test's own loopback server.
+//!
+//! The floor recovery uses the Worker's **TEST-ONLY** hook (`config.dev.json`'s
+//! `test_only_hooks`, on only with a TEST-ONLY genesis): a `POST /seal` with
+//! `rpl-test-only-drop-seal-record: 1` moves the seal floor and drops the record, leaving the idle
+//! log stuck at the floor, as a crash before the record's round would.
 
 #![cfg(feature = "native")]
 
@@ -33,7 +38,7 @@ use rpl_publisher::{
     DirMirror, LogConfig, Mirror, Options, check_mirror,
     native::{ReqwestHttp, TokioClock},
 };
-use rpl_tlog::{Genesis, WitnessPolicy};
+use rpl_tlog::{Checkpoint, CosignedCheckpoint, Genesis, SealRequest, WitnessPolicy};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -238,7 +243,9 @@ async fn publisher_end_to_end() {
             .unwrap()
             .as_nanos()
     )));
-    std::fs::create_dir_all(&tmp.0).unwrap();
+    // The mirror's root must exist (a mistyped path is never a new mirror); the first run
+    // creates checkpoints/ in it.
+    std::fs::create_dir_all(tmp.0.join("mirror")).unwrap();
     let config = write_config(&tmp.0, &base, genesis.origin(), &genesis_path, tsa_port);
     let config = config.to_str().unwrap();
 
@@ -261,6 +268,9 @@ async fn publisher_end_to_end() {
         .unwrap()
         .parse()
         .unwrap();
+    // A 503 means sequenced but its receipt not yet readable: wait until the checkpoint covers
+    // the entry, so the seal below includes it.
+    covering(&client, &base, &policy, entry_index).await;
 
     // 1. A real seal: tokens from the local authorities, POST /seal, the record counted, the
     //    checkpoint mirrored.
@@ -323,5 +333,174 @@ async fn publisher_end_to_end() {
     let out = cli(&["seal-once"]).await;
     assert_eq!(out.status.code(), Some(1));
 
+    // 6. A seal lost on the idle log (TEST-ONLY hook), then one run recovers: refused at the
+    //    floor, one nudge, a seal of the larger tree, mirrored.
+    recover_from_a_lost_seal(&client, &base, &policy, config, &mirror, &requests).await;
+
+    // 7. A crash between the mirror's entry and its head copy: repaired by an idle run.
+    repair_after_a_crash(&tmp.0.join("mirror"), config).await;
+
     server.abort();
+}
+
+/// A crash between the mirror's entry and its head copy: `check-mirror` reports the stale copy
+/// (exit 5); an idle run repairs it; `check-mirror` passes again.
+async fn repair_after_a_crash(mirror_dir: &Path, config: &str) {
+    std::fs::remove_file(mirror_dir.join("checkpoint")).unwrap();
+    let out = cli(&["check-mirror", "--config", config]).await;
+    let text = show("check-mirror (head copy missing)", &out);
+    assert_eq!(out.status.code(), Some(5), "{text}");
+    let out = cli(&["seal-once", "--config", config]).await;
+    let text = show("seal-once (repair)", &out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("repaired: "), "{text}");
+    assert!(text.contains("idle: "), "{text}");
+    let out = cli(&["check-mirror", "--config", config]).await;
+    let text = show("check-mirror (repaired)", &out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+}
+
+/// Polls `GET /checkpoint` until it covers `index`.
+async fn covering(
+    client: &reqwest::Client,
+    base: &str,
+    policy: &WitnessPolicy,
+    index: u64,
+) -> CosignedCheckpoint {
+    for _ in 0..120 {
+        let cp = checkpoint(client, base, policy).await;
+        if cp.checkpoint().size > index {
+            return cp;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("no checkpoint covers {index}");
+}
+
+async fn checkpoint(
+    client: &reqwest::Client,
+    base: &str,
+    policy: &WitnessPolicy,
+) -> CosignedCheckpoint {
+    let note = client
+        .get(format!("{base}/checkpoint"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    policy.open(&note).expect("the checkpoint opens")
+}
+
+/// **TEST-ONLY.** A seal of `cp` whose record the Worker drops after moving its floor.
+async fn lose_seal(client: &reqwest::Client, base: &str, cp: &Checkpoint) {
+    let imprint = rpl_tlog::rpl_tsa::checkpoint_imprint(&cp.origin, cp.size, &cp.root.0);
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let body = SealRequest {
+        checkpoint: cp.clone(),
+        tokens: ["a", "b", "c"]
+            .iter()
+            .map(|c| tsa::token(c, &imprint, secs))
+            .collect(),
+    }
+    .to_bytes()
+    .unwrap();
+    let resp = client
+        .post(format!("{base}/seal"))
+        .header("authorization", format!("Bearer {}", env("SEAL_TOKEN")))
+        .header("rpl-test-only-drop-seal-record", "1")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        503,
+        "the TEST-ONLY hook dropped the record (is config.dev.json's test_only_hooks on?)"
+    );
+}
+
+async fn recover_from_a_lost_seal(
+    client: &reqwest::Client,
+    base: &str,
+    policy: &WitnessPolicy,
+    config: &str,
+    mirror: &DirMirror,
+    requests: &AtomicU32,
+) {
+    // A new entry to seal, then a seal of the whole (idle) log lost after the floor moved.
+    let resp = client
+        .post(format!("{base}/add-entry"))
+        .header("authorization", format!("Bearer {}", env("SUBMIT_TOKEN")))
+        .body(format!("publisher e2e lost seal {}", std::process::id()))
+        .send()
+        .await
+        .unwrap();
+    let entry_index: u64 = resp.headers()["rpl-leaf-index"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let stuck = covering(client, base, policy, entry_index)
+        .await
+        .checkpoint()
+        .clone();
+    lose_seal(client, base, &stuck).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        checkpoint(client, base, policy).await.checkpoint().size,
+        stuck.size,
+        "the log is idle at the floor"
+    );
+
+    let asked = requests.load(Ordering::SeqCst);
+    let out = cli(&["seal-once", "--config", config]).await;
+    let text = show("seal-once (stuck at the floor)", &out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains(&format!(
+            "recovered: the seal of size {} was refused at the sequencer's seal floor {}; \
+             nudged the idle log (nudge at {})",
+            stuck.size, stuck.size, stuck.size
+        )),
+        "{text}"
+    );
+    assert!(text.contains("sealed: "), "{text}");
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        asked + 8,
+        "tokens for S (refused), then for S'"
+    );
+    // The mirror covers the recovery's seal, which includes the entry.
+    let log = LogConfig::new(
+        base,
+        policy.origin(),
+        &std::fs::read(env("RPL_PUBLISHER_GENESIS")).unwrap(),
+    )
+    .unwrap();
+    let http = ReqwestHttp::new(Duration::from_secs(60)).unwrap();
+    let report = check_mirror(&log, &Options::default(), &http, mirror, &TokioClock)
+        .await
+        .unwrap();
+    let last = report.seals.last().unwrap();
+    assert_eq!(
+        last.checkpoint.size,
+        stuck.size + 1,
+        "S' includes the nudge"
+    );
+    assert!(last.checkpoint.size > entry_index);
+    let head = policy.open(&mirror.head().await.unwrap().unwrap()).unwrap();
+    assert!(head.checkpoint().size > last.leaf_index);
+    // And the next run is idle.
+    let out = cli(&["seal-once", "--config", config]).await;
+    let text = show("seal-once (after the recovery)", &out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).starts_with("idle: "),
+        "{text}"
+    );
 }

@@ -5,6 +5,7 @@ use core::fmt;
 
 use rpl_tlog::{BootstrapPhase, Genesis, WitnessPolicy, api::MAX_ENTRY_LEN, rpl_sig::Algorithm};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 /// Why a configuration was refused.
 #[non_exhaustive]
@@ -78,9 +79,58 @@ fn is_loopback(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "[::1]")
 }
 
-/// Checks a URL's shape: `http://` or `https://`, a non-empty host, no user info, query,
-/// fragment, whitespace or control characters. Returns the scheme, the host (without port), and
-/// the URL without a trailing `/`.
+/// Whether `port` is a TCP port: 1 to 5 decimal digits, at most 65 535.
+fn is_port(port: &str) -> bool {
+    (1..=5).contains(&port.len())
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
+}
+
+/// Splits a URL authority into its host and checks it: a bracketed IPv6 literal (`[` hex digits,
+/// `:` and `.` `]`) or a name (ASCII letters, digits, `-` and `.`), optionally followed by
+/// `:<port>`. Anything else is refused, so a malformed authority is a configuration error rather
+/// than a transport error later.
+fn authority_host(authority: &str) -> Option<&str> {
+    let (host, port) = if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        let inner = &authority[1..end];
+        if inner.is_empty()
+            || !inner
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return None;
+        }
+        let rest = &authority[end + 1..];
+        let port = if rest.is_empty() {
+            None
+        } else {
+            Some(rest.strip_prefix(':')?)
+        };
+        (&authority[..=end], port)
+    } else {
+        let (host, port) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        {
+            return None;
+        }
+        (host, port)
+    };
+    if port.is_some_and(|p| !is_port(p)) {
+        return None;
+    }
+    Some(host)
+}
+
+/// Checks a URL's shape: `http://` or `https://`, a well-formed host with an optional port, no
+/// user info, query, fragment, whitespace or control characters. Returns the scheme, the host
+/// (without port), and the URL without a trailing `/`.
 fn check_url(url: &str) -> Result<(&'static str, &str, String), ConfigError> {
     let bad = |reason| ConfigError::Url {
         url: url.to_owned(),
@@ -100,16 +150,10 @@ fn check_url(url: &str) -> Result<(&'static str, &str, String), ConfigError> {
         return Err(bad("not http:// or https://"));
     };
     let authority = rest.split('/').next().unwrap_or_default();
-    let host = if authority.starts_with('[') {
-        authority
-            .find(']')
-            .map_or(authority, |end| &authority[..=end])
-    } else {
-        authority.split(':').next().unwrap_or_default()
-    };
-    if host.is_empty() {
+    if authority.is_empty() {
         return Err(bad("no host"));
     }
+    let host = authority_host(authority).ok_or_else(|| bad("a malformed host or port"))?;
     Ok((scheme, host, url.trim_end_matches('/').to_owned()))
 }
 
@@ -190,10 +234,16 @@ pub struct AuthorityEndpoint {
     pub url: String,
 }
 
-/// The operator's bearer credential for `POST /seal`. Its `Debug` output is redacted, and it has
-/// no `Display`.
-#[derive(Clone, PartialEq, Eq)]
-pub struct SecretToken(String);
+/// The operator's bearer credential for `POST /seal` (and `POST /seal/nudge`). Its `Debug` output
+/// is redacted, it has no `Display`, and its buffer is wiped when it is dropped.
+#[derive(PartialEq, Eq)]
+pub struct SecretToken(Zeroizing<String>);
+
+impl Clone for SecretToken {
+    fn clone(&self) -> Self {
+        Self(Zeroizing::new(self.0.as_str().to_owned()))
+    }
+}
 
 impl SecretToken {
     /// Wraps a token: non-empty visible ASCII (it's sent as a header value).
@@ -202,6 +252,7 @@ impl SecretToken {
     ///
     /// [`ConfigError::SealToken`].
     pub fn new(token: String) -> Result<Self, ConfigError> {
+        let token = Zeroizing::new(token);
         if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(ConfigError::SealToken);
         }
@@ -252,7 +303,14 @@ impl Default for Options {
 }
 
 impl Options {
-    fn check(&self) -> Result<(), ConfigError> {
+    /// Checks every bound: positive timeouts and polls, `max_entry_size` 1 to 65 535,
+    /// `tile_concurrency` 1 to 256. [`PublisherConfig::new`] and [`crate::check_mirror`] call it,
+    /// so no run starts with an option out of range.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Option`], naming the first option out of range.
+    pub fn check(&self) -> Result<(), ConfigError> {
         if self.tsa_timeout_ms == 0 {
             return Err(ConfigError::Option("tsa_timeout_ms"));
         }
@@ -364,15 +422,37 @@ mod tests {
         );
         assert_eq!(check_url("http://[::1]:8803").unwrap().1, "[::1]");
         assert_eq!(check_url("http://localhost:8803/").unwrap().1, "localhost");
+        assert_eq!(check_url("http://[::1]").unwrap().1, "[::1]");
+        assert_eq!(
+            check_url("https://log.example:443/x").unwrap().1,
+            "log.example"
+        );
+        assert_eq!(check_url("http://127.0.0.1:65535").unwrap().1, "127.0.0.1");
         for bad in [
             "ftp://x",
             "https://",
+            "https:///path",
             "https://a b",
             "https://u@host",
             "https://host/?q",
             "https://host/#f",
             "https://hö.st",
             "log.example",
+            // Malformed authority tails (n2).
+            "http://[::1]garbage",
+            "http://[::1]:",
+            "http://[::1]:notaport",
+            "http://[::1",
+            "http://[]:80",
+            "http://[::1%25lo0]",
+            "http://localhost:notaport",
+            "http://localhost:",
+            "http://localhost:65536",
+            "http://localhost:123456",
+            "http://localhost:80:80",
+            "http://:80",
+            "http://local_host",
+            "http://localhost\\x",
         ] {
             assert!(check_url(bad).is_err(), "{bad}");
         }
@@ -386,6 +466,8 @@ mod tests {
         assert!(SecretToken::new(String::new()).is_err());
         assert!(SecretToken::new("a b".into()).is_err());
         assert!(SecretToken::new("a\nb".into()).is_err());
+        assert_eq!(t.clone(), t);
+        assert_eq!(t.expose(), "s3cr3t");
     }
 
     #[test]

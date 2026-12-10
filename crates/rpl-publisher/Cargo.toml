@@ -16,7 +16,7 @@ default = []
 # the `rpl-publisher` CLI. The library without it has no runtime, network or filesystem
 # dependency, so it builds for wasm32 (a Worker host supplies its own `Http`, `Clock` and
 # `Mirror`).
-native = ["dep:reqwest", "dep:serde", "dep:tokio", "dep:toml"]
+native = ["dep:fs4", "dep:reqwest", "dep:serde", "dep:tokio", "dep:toml"]
 
 [[bin]]
 name = "rpl-publisher"
@@ -28,12 +28,17 @@ required-features = ["native"]
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 # Fresh RFC 3161 request nonces from the OS (or the Workers runtime on wasm32).
 getrandom = "0.4"
-rpl-tlog = { path = "../rpl-tlog", version = "0.4.1" }
+rpl-tlog = { path = "../rpl-tlog", version = "0.4.2" }
 signed_note.workspace = true
 thiserror.workspace = true
 tlog_checkpoint.workspace = true
+# Wipes the seal token (and the `Authorization` value built from it) from memory on drop.
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 
 # Native host only (the `native` feature).
+# `DirMirror`'s writers' lock: `flock`/`LockFileEx` without `unsafe` or libc (rustix), MSRV 1.75
+# (`std::fs::File::try_lock` needs Rust 1.89, above the workspace's 1.88).
+fs4 = { version = "1.1", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
 serde = { workspace = true, optional = true }
 tokio = { version = "1", features = ["rt", "time"], optional = true }

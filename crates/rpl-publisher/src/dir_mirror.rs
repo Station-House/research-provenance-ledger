@@ -14,27 +14,43 @@
 //! - An entry is written once and never modified or deleted. Every entry extends every smaller
 //!   one (the publisher proves it from the log's tiles, and [`check_update`] checks the proof
 //!   again before anything is written).
-//! - `checkpoint` equals the largest entry after every completed publish. The **largest entry
-//!   is authoritative**: after a crash between writing an entry and replacing `checkpoint`, the
-//!   head is that entry, and the next publish rewrites `checkpoint`.
+//! - `checkpoint` is byte-identical to the largest entry after every completed publish. The
+//!   **largest entry is authoritative**: after a crash between writing an entry and replacing
+//!   `checkpoint`, the head is that entry, and the next run rewrites `checkpoint`
+//!   ([`Mirror::repair_head`], which `seal_once` calls on every run, idle or not).
 //! - Nothing else may be in `checkpoints/`: any other name is refused as corruption.
 //!
 //! A reader verifies each note under the log's genesis policy and the consistency between
-//! consecutive entries (`rpl-publisher check-mirror` does both against the log).
+//! consecutive entries (`rpl-publisher check-mirror` does both against the log, and checks that
+//! `checkpoint` is the largest entry).
 //!
-//! # Atomicity
+//! The directory also holds two kinds of bookkeeping files, which are not part of the format (a
+//! sync on top of the directory should ignore them, for example in `.gitignore`):
+//! `.rpl-publisher.lock` (empty; the writers' lock, never deleted) and, only while a write is in
+//! progress or after a crash, `.rpl-publisher-tmp-*` (removed by the next writer).
 //!
-//! Every file is written to a temporary file in `<dir>`, flushed to disk, then linked into place:
-//! an entry with a hard link, which fails if the name exists (never overwriting), and the head
-//! with a rename (replacing it). The directory is flushed after each. One publisher at a time per
-//! directory: the head's compare-and-swap ([`check_update`]) refuses a stale writer, and the
-//! host's scheduler must not run two publishers over one directory at once.
+//! # Atomicity and concurrency
+//!
+//! Every write ([`Mirror::publish`], [`Mirror::repair_head`]) runs under an exclusive advisory
+//! lock on `<dir>/.rpl-publisher.lock` (`flock` on Unix, `LockFileEx` on Windows, through the
+//! `fs4` crate), taken without waiting: a second writer is refused with
+//! [`DirMirrorError::Locked`], never queued. Under the lock the writer re-reads the head from the
+//! entries, so the compare-and-swap ([`check_update`]) compares against the true current head, and
+//! two overlapping runs can't both pass it: the head never regresses and no fork is mirrored.
+//! Readers ([`Mirror::head`], [`Mirror::history`]) take no lock: entries appear atomically (a hard
+//! link) and never change.
+//!
+//! Every file is written to a temporary file in `<dir>` with an unpredictable name, flushed to
+//! disk, then linked into place: an entry with a hard link, which fails if the name exists (never
+//! overwriting), and the head with a rename (replacing it). The directory is flushed after each.
+//! A temporary file is removed if anything fails before it is linked; one left by a crash is
+//! removed by the next writer, under the lock.
 
 use std::{
+    fmt::Write as _,
     fs, io,
-    io::Write as _,
+    io::{Read as _, Write as _},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use thiserror::Error;
@@ -46,6 +62,12 @@ pub const HEAD_FILE: &str = "checkpoint";
 
 /// The entries' directory.
 pub const ENTRIES_DIR: &str = "checkpoints";
+
+/// The writers' lock file, in the mirror's root (not part of the format).
+pub const LOCK_FILE: &str = ".rpl-publisher.lock";
+
+/// The prefix of the writers' temporary files, in the mirror's root (not part of the format).
+pub const TMP_PREFIX: &str = ".rpl-publisher-tmp-";
 
 /// The largest note read back from the mirror (as the publisher's own read cap).
 const MAX_NOTE_LEN: u64 = crate::log::MAX_CHECKPOINT_NOTE_LEN as u64;
@@ -68,6 +90,12 @@ pub enum DirMirrorError {
     /// The directory isn't a well-formed mirror.
     #[error("corrupt mirror: {0}")]
     Corrupt(String),
+    /// Another writer holds the mirror's lock (an overlapping run): nothing was written.
+    #[error("another publisher is writing to {0} (its lock is held); nothing written")]
+    Locked(PathBuf),
+    /// The mirror's directory (or its `checkpoints/`) doesn't exist or isn't a directory.
+    #[error("{0} is not an existing mirror directory")]
+    NotADirectory(PathBuf),
 }
 
 fn io_err(path: &Path) -> impl FnOnce(io::Error) -> DirMirrorError + '_ {
@@ -89,18 +117,71 @@ pub struct DirMirror {
     dir: PathBuf,
 }
 
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// The writers' lock, held until dropped (closing the file releases it).
+struct WriteLock {
+    _file: fs::File,
+}
+
+/// A temporary file, removed on drop unless it was renamed into place ([`TempFile::renamed`]).
+struct TempFile {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFile {
+    /// The file was renamed away: nothing to remove.
+    fn renamed(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn is_dir(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_dir())
+}
 
 impl DirMirror {
-    /// A mirror rooted at `dir`, created (with `checkpoints/`) if missing.
+    /// A mirror rooted at `dir`, which must exist; `checkpoints/` is created in it if missing
+    /// (the first run). The root itself is never created, so a mistyped or unmounted path is an
+    /// error rather than a new, empty mirror.
     ///
     /// # Errors
     ///
-    /// [`DirMirrorError::Io`].
+    /// [`DirMirrorError::NotADirectory`] or [`DirMirrorError::Io`].
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, DirMirrorError> {
         let dir = dir.into();
+        if !is_dir(&dir) {
+            return Err(DirMirrorError::NotADirectory(dir));
+        }
         let entries = dir.join(ENTRIES_DIR);
-        fs::create_dir_all(&entries).map_err(io_err(&entries))?;
+        if !is_dir(&entries) {
+            fs::create_dir(&entries).map_err(io_err(&entries))?;
+        }
+        Ok(Self { dir })
+    }
+
+    /// An existing mirror rooted at `dir`, for reading (`check-mirror`): `dir` and
+    /// `dir/checkpoints` must both exist and be directories. Creates nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`DirMirrorError::NotADirectory`].
+    pub fn open_existing(dir: impl Into<PathBuf>) -> Result<Self, DirMirrorError> {
+        let dir = dir.into();
+        if !is_dir(&dir) {
+            return Err(DirMirrorError::NotADirectory(dir));
+        }
+        let entries = dir.join(ENTRIES_DIR);
+        if !is_dir(&entries) {
+            return Err(DirMirrorError::NotADirectory(entries));
+        }
         Ok(Self { dir })
     }
 
@@ -111,17 +192,25 @@ impl DirMirror {
     }
 
     /// The head copy (`checkpoint`), if present: normally the largest entry's note, but stale
-    /// after a publish interrupted between the entry and the head copy.
+    /// or missing after a publish interrupted between the entry and the head copy. At most one
+    /// byte more than the largest note is read, so an oversize file reads as one that matches no
+    /// entry.
     ///
     /// # Errors
     ///
-    /// [`DirMirrorError`].
+    /// [`DirMirrorError::Io`].
     pub fn head_copy(&self) -> Result<Option<Vec<u8>>, DirMirrorError> {
         let path = self.dir.join(HEAD_FILE);
-        if !path.exists() {
-            return Ok(None);
-        }
-        Self::read_capped(&path).map(Some)
+        let file = match fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_err(&path)(e)),
+        };
+        let mut bytes = Vec::new();
+        file.take(MAX_NOTE_LEN + 1)
+            .read_to_end(&mut bytes)
+            .map_err(io_err(&path))?;
+        Ok(Some(bytes))
     }
 
     fn read_capped(path: &Path) -> Result<Vec<u8>, DirMirrorError> {
@@ -184,20 +273,61 @@ impl DirMirror {
         Ok(None)
     }
 
-    /// Writes `bytes` to a new temporary file in the mirror's root, flushed to disk.
-    fn temp_file(&self, bytes: &[u8]) -> Result<PathBuf, DirMirrorError> {
-        let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = self
-            .dir
-            .join(format!(".rpl-publisher-tmp-{}-{n}", std::process::id()));
+    /// Takes the writers' lock without waiting, then removes any temporary file a crashed
+    /// writer left (only a lock holder writes them, so every one found under the lock is stale).
+    fn lock(&self) -> Result<WriteLock, DirMirrorError> {
+        let path = self.dir.join(LOCK_FILE);
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(io_err(&path))?;
+        match fs4::FileExt::try_lock(&file) {
+            Ok(()) => {}
+            Err(fs4::TryLockError::WouldBlock) => {
+                return Err(DirMirrorError::Locked(self.dir.clone()));
+            }
+            Err(fs4::TryLockError::Error(e)) => return Err(io_err(&path)(e)),
+        }
+        let lock = WriteLock { _file: file };
+        for item in fs::read_dir(&self.dir).map_err(io_err(&self.dir))? {
+            let item = item.map_err(io_err(&self.dir))?;
+            if item
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(TMP_PREFIX))
+            {
+                let stale = item.path();
+                fs::remove_file(&stale).map_err(io_err(&stale))?;
+            }
+        }
+        Ok(lock)
+    }
+
+    /// Writes `bytes` to a new temporary file in the mirror's root with an unpredictable name,
+    /// flushed to disk; removed again (on drop) if anything fails before it is linked.
+    fn temp_file(&self, bytes: &[u8]) -> Result<TempFile, DirMirrorError> {
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|e| DirMirrorError::Io {
+            path: self.dir.clone(),
+            error: io::Error::other(format!("no randomness for a temporary name: {e}")),
+        })?;
+        let name = nonce.iter().fold(String::new(), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        });
+        let path = self.dir.join(format!("{TMP_PREFIX}{name}"));
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)
             .map_err(io_err(&path))?;
-        f.write_all(bytes).map_err(io_err(&path))?;
-        f.sync_all().map_err(io_err(&path))?;
-        Ok(path)
+        let tmp = TempFile { path, armed: true };
+        f.write_all(bytes).map_err(io_err(&tmp.path))?;
+        f.sync_all().map_err(io_err(&tmp.path))?;
+        Ok(tmp)
     }
 
     /// Flushes a directory's entries to disk (Unix; elsewhere a no-op).
@@ -217,8 +347,8 @@ impl DirMirror {
         let entries = self.dir.join(ENTRIES_DIR);
         let path = entries.join(entry_name(size));
         let tmp = self.temp_file(note)?;
-        let linked = fs::hard_link(&tmp, &path);
-        let _ = fs::remove_file(&tmp);
+        let linked = fs::hard_link(&tmp.path, &path);
+        drop(tmp);
         match linked {
             Ok(()) => Self::sync_dir(&entries),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -232,14 +362,14 @@ impl DirMirror {
     fn write_head(&self, note: &[u8]) -> Result<(), DirMirrorError> {
         let path = self.dir.join(HEAD_FILE);
         let tmp = self.temp_file(note)?;
-        if let Err(e) = fs::rename(&tmp, &path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(io_err(&path)(e));
-        }
+        fs::rename(&tmp.path, &path).map_err(io_err(&path))?;
+        tmp.renamed();
         Self::sync_dir(&self.dir)
     }
 
     fn publish_sync(&self, update: &HeadUpdate<'_>) -> Result<(), DirMirrorError> {
+        let _lock = self.lock()?;
+        // Re-read under the lock: the compare-and-swap is against the true current head.
         let current_note = self.largest()?;
         let current = match &current_note {
             Some(note) => Some(note_checkpoint(note).ok_or_else(|| {
@@ -252,7 +382,8 @@ impl DirMirror {
         let head_note = if self.sizes()?.contains(&size) {
             // Only the head's own size can already be present (the update extends the head, and
             // the head is the largest entry). The entry is immutable: keep it, even if this
-            // note's signature lines differ (Azul's grease lines change on every checkpoint).
+            // note's signature lines differ (the log's hedged composite signatures differ each
+            // time a checkpoint is signed).
             let existing = self.entry(size)?;
             if note_checkpoint(&existing).as_ref() != Some(update.checkpoint) {
                 return Err(MirrorRefusal::SizeTaken(size).into());
@@ -263,6 +394,25 @@ impl DirMirror {
             update.note.to_vec()
         };
         self.write_head(&head_note)
+    }
+
+    /// [`Mirror::repair_head`]: under the lock, the head (the largest entry) must still be
+    /// exactly `verified`; the head copy is rewritten if it is missing or differs.
+    fn repair_head_sync(&self, verified: &[u8]) -> Result<bool, DirMirrorError> {
+        let _lock = self.lock()?;
+        let current = self.largest()?;
+        if current.as_deref() != Some(verified) {
+            return Err(MirrorRefusal::HeadMoved {
+                expected: note_checkpoint(verified).map(|c| c.size),
+                found: current.as_deref().and_then(note_checkpoint).map(|c| c.size),
+            }
+            .into());
+        }
+        if self.head_copy()?.as_deref() == Some(verified) {
+            return Ok(false);
+        }
+        self.write_head(verified)?;
+        Ok(true)
     }
 }
 
@@ -283,5 +433,13 @@ impl Mirror for DirMirror {
 
     fn publish(&self, update: &HeadUpdate<'_>) -> impl Future<Output = Result<(), Self::Error>> {
         core::future::ready(self.publish_sync(update))
+    }
+
+    fn published_head(&self) -> impl Future<Output = Result<Option<Vec<u8>>, Self::Error>> {
+        core::future::ready(self.head_copy())
+    }
+
+    fn repair_head(&self, verified: &[u8]) -> impl Future<Output = Result<bool, Self::Error>> {
+        core::future::ready(self.repair_head_sync(verified))
     }
 }

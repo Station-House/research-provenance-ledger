@@ -4,12 +4,14 @@ use futures_util::future::join_all;
 use rpl_tlog::{
     Checkpoint, CosignedCheckpoint, Hash, LeafIndex, Receipt, SealScanner, TileError,
     WitnessPolicy,
-    api::SEAL_PATH,
+    api::{SEAL_FLOOR_HEADER, SEAL_NUDGE_PATH, SEAL_PATH},
     receipt::MAX_RECEIPT_WIRE_LEN,
     seal::ScanError,
     tiles::{TilePath, TileSet, consistency_tiles, entry_tiles},
     verify_extends,
 };
+
+use zeroize::Zeroizing;
 
 use crate::{
     config::{LogConfig, Options, SecretToken},
@@ -141,7 +143,9 @@ impl<'a, H: Http, C: Clock> LogClient<'a, H, C> {
         let mut missing: Vec<TilePath> = paths.into_iter().filter(|p| !set.contains(p)).collect();
         missing.sort();
         missing.dedup();
-        for chunk in missing.chunks(self.options.tile_concurrency) {
+        // `Options::check` keeps it at 1 or more; `max(1)` keeps a library caller that skipped
+        // the check from panicking.
+        for chunk in missing.chunks(self.options.tile_concurrency.max(1)) {
             let fetched = join_all(
                 chunk
                     .iter()
@@ -244,27 +248,24 @@ impl<'a, H: Http, C: Clock> LogClient<'a, H, C> {
         set.entries(cp, range).map_err(tile_error)
     }
 
-    /// `POST /seal` with the operator's bearer token. Returns the seal record's receipt, opened
-    /// under the genesis policy: from the `200` body, or, after a `503` naming the record's
-    /// index, from `GET /receipt/<index>` (bounded polling).
-    ///
-    /// Never retried: `409`, `422` and any other refusal is [`PublishError::SealRefused`], and a
-    /// `503` without an index is [`PublishError::LogStatus`].
-    pub(crate) async fn post_seal(
+    /// `POST <path>` with the operator's bearer token and `body`: the response, its body
+    /// capped at [`MAX_RECEIPT_WIRE_LEN`] (checked here too, whatever the [`Http`] does).
+    async fn post_operator(
         &self,
-        request: &[u8],
+        path: &str,
+        body: &[u8],
         token: &SecretToken,
-    ) -> Result<Receipt, PublishError> {
-        let what = || format!("POST /{SEAL_PATH}");
-        let auth = format!("Bearer {}", token.expose());
+    ) -> Result<HttpResponse, PublishError> {
+        let what = || format!("POST /{path}");
+        let auth = Zeroizing::new(format!("Bearer {}", token.expose()));
         let resp = with_timeout(
             self.clock,
             self.options.http_timeout_ms,
             self.http.post(
-                &self.url(SEAL_PATH),
+                &self.url(path),
                 "application/octet-stream",
                 &[("authorization", auth.as_str())],
-                request,
+                body,
                 MAX_RECEIPT_WIRE_LEN,
             ),
         )
@@ -277,6 +278,32 @@ impl<'a, H: Http, C: Clock> LogClient<'a, H, C> {
             what: what(),
             error,
         })?;
+        if resp.body.len() > MAX_RECEIPT_WIRE_LEN {
+            return Err(PublishError::Http {
+                what: what(),
+                error: crate::io::HttpError::TooLarge {
+                    max: MAX_RECEIPT_WIRE_LEN,
+                },
+            });
+        }
+        Ok(resp)
+    }
+
+    /// `POST /seal` with the operator's bearer token. Returns the seal record's receipt, opened
+    /// under the genesis policy: from the `200` body, or, after a `503` naming the record's
+    /// index, from `GET /receipt/<index>` (bounded polling).
+    ///
+    /// Never retried here. A `4xx` other than `429` (`409`, `422`, `401`, …) is
+    /// [`PublishError::SealRefused`], carrying the floor from the `rpl-seal-floor` header on a
+    /// `409` that has one; a `429`, a `5xx` or a `503` without an index is
+    /// [`PublishError::LogStatus`] (transient).
+    pub(crate) async fn post_seal(
+        &self,
+        request: &[u8],
+        token: &SecretToken,
+    ) -> Result<Receipt, PublishError> {
+        let what = || format!("POST /{SEAL_PATH}");
+        let resp = self.post_operator(SEAL_PATH, request, token).await?;
         let header_index = match resp.header(LEAF_INDEX_HEADER) {
             None => None,
             Some(v) => Some(parse_index(v).ok_or_else(|| {
@@ -294,10 +321,22 @@ impl<'a, H: Http, C: Clock> LogClient<'a, H, C> {
                     });
                 }
             },
+            status @ (429 | 500..=599) => {
+                return Err(PublishError::LogStatus {
+                    what: what(),
+                    status,
+                });
+            }
             status => {
+                // A malformed floor header is ignored: never act on a floor the log didn't
+                // state canonically.
+                let floor = (status == 409)
+                    .then(|| resp.header(SEAL_FLOOR_HEADER).and_then(parse_index))
+                    .flatten();
                 return Err(PublishError::SealRefused {
                     status,
                     message: message(&resp.body),
+                    floor,
                 });
             }
         };
@@ -308,6 +347,41 @@ impl<'a, H: Http, C: Clock> LogClient<'a, H, C> {
             ));
         }
         Ok(receipt)
+    }
+
+    /// `POST /seal/nudge` with the operator's bearer token (an empty body). Returns the nudge's
+    /// leaf index if it was appended (`200`, whose receipt must open under the genesis policy,
+    /// or `503` naming the index), or `None` on a `409` (the log is already past the floor, or
+    /// another seal or nudge holds the gate: either way the caller polls for a checkpoint above
+    /// the floor). Never retried.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError::NudgeRefused`] for another `4xx` but `429`; [`PublishError::LogStatus`]
+    /// for a `429`, a `5xx` or a `503` without an index.
+    pub(crate) async fn post_nudge(
+        &self,
+        token: &SecretToken,
+    ) -> Result<Option<LeafIndex>, PublishError> {
+        let what = || format!("POST /{SEAL_NUDGE_PATH}");
+        let resp = self.post_operator(SEAL_NUDGE_PATH, &[], token).await?;
+        let header_index = resp.header(LEAF_INDEX_HEADER).and_then(parse_index);
+        match (resp.status, header_index) {
+            (200, _) => {
+                let receipt = Receipt::from_wire(&resp.body, self.policy())?;
+                Ok(Some(receipt.leaf_index()))
+            }
+            (503, Some(index)) => Ok(Some(index)),
+            (409, _) => Ok(None),
+            (status @ (429 | 500..=599), _) => Err(PublishError::LogStatus {
+                what: what(),
+                status,
+            }),
+            (status, _) => Err(PublishError::NudgeRefused {
+                status,
+                message: message(&resp.body),
+            }),
+        }
     }
 
     /// `GET /receipt/<index>`, polling while it is `503`, at most [`Options::poll_attempts`]
@@ -336,25 +410,42 @@ impl<'a, H: Http, C: Clock> LogClient<'a, H, C> {
         })
     }
 
-    /// Polls `GET /checkpoint` until it covers `index` (`size > index`), at most
-    /// [`Options::poll_attempts`] times. Every checkpoint read must open under the policy.
-    pub(crate) async fn covering(
-        &self,
-        index: LeafIndex,
-    ) -> Result<CosignedCheckpoint, PublishError> {
+    /// Polls `GET /checkpoint` until its size is above `n`, at most [`Options::poll_attempts`]
+    /// times (`None` if it never is). Every checkpoint read must open under the policy.
+    async fn size_above(&self, n: u64) -> Result<Option<CosignedCheckpoint>, PublishError> {
         for attempt in 0..self.options.poll_attempts {
             if attempt > 0 {
                 self.clock.sleep_ms(self.options.poll_interval_ms).await;
             }
             let cp = self.checkpoint().await?;
-            if cp.checkpoint().size > index {
-                return Ok(cp);
+            if cp.checkpoint().size > n {
+                return Ok(Some(cp));
             }
         }
-        Err(PublishError::NotCovered {
-            index,
-            attempts: self.options.poll_attempts,
-        })
+        Ok(None)
+    }
+
+    /// Polls `GET /checkpoint` (bounded) until it covers `index` (`size > index`).
+    pub(crate) async fn covering(
+        &self,
+        index: LeafIndex,
+    ) -> Result<CosignedCheckpoint, PublishError> {
+        self.size_above(index)
+            .await?
+            .ok_or(PublishError::NotCovered {
+                index,
+                attempts: self.options.poll_attempts,
+            })
+    }
+
+    /// Polls `GET /checkpoint` (bounded) until its size is above the seal floor `floor`.
+    pub(crate) async fn past_floor(&self, floor: u64) -> Result<CosignedCheckpoint, PublishError> {
+        self.size_above(floor)
+            .await?
+            .ok_or(PublishError::FloorNotPassed {
+                floor,
+                attempts: self.options.poll_attempts,
+            })
     }
 }
 

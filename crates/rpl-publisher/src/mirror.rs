@@ -15,9 +15,16 @@
 //! - a note whose text isn't the update's checkpoint;
 //! - a different checkpoint at a size the mirror already holds.
 //!
-//! The immutable entry for the new size must be durable before the head moves to it. A mirror
-//! need not verify signatures (the publisher opens every note under the genesis policy before
-//! publishing it and when reading the head back).
+//! The compare and swap must hold against concurrent writers too: two overlapping publishes over
+//! the same `previous` must not both succeed (a lock, or a conditional write). The immutable
+//! entry for the new size must be durable before the head moves to it. A mirror need not verify
+//! signatures (the publisher opens every note under the genesis policy before publishing it and
+//! when reading the head back).
+//!
+//! A mirror that keeps a separate copy of the head for readers (`DirMirror`'s `checkpoint` file)
+//! exposes it through [`Mirror::published_head`] and brings it back in line with the
+//! authoritative head in [`Mirror::repair_head`], after a publish interrupted between the entry
+//! and the copy. The defaults suit a mirror whose head has no separate copy.
 //!
 //! `DirMirror` (the `native` feature) is the reference implementation; its layout is the
 //! mirror format.
@@ -90,6 +97,33 @@ pub trait Mirror {
     ///
     /// A storage error or a [`MirrorRefusal`].
     async fn publish(&self, update: &HeadUpdate<'_>) -> Result<(), Self::Error>;
+
+    /// The head as readers of the mirror see it, if the mirror keeps a copy separate from its
+    /// entries (`DirMirror`: the `checkpoint` file), or `None` if there is none. It should be
+    /// byte-identical to [`Mirror::head`]; [`crate::check_mirror`] checks that it is. The default
+    /// is [`Mirror::head`] itself.
+    ///
+    /// # Errors
+    ///
+    /// A storage error.
+    async fn published_head(&self) -> Result<Option<Vec<u8>>, Self::Error> {
+        self.head().await
+    }
+
+    /// Makes the readers' copy of the head ([`Mirror::published_head`]) byte-identical to
+    /// `verified`, the head the publisher read from [`Mirror::head`] and opened under the genesis
+    /// policy, if it is missing or differs (a publish interrupted between the entry and the copy).
+    /// Must be atomic like [`Mirror::publish`], and refuse, changing nothing, if the head is no
+    /// longer exactly `verified`. Returns whether anything was rewritten. The default does
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// A storage error or a [`MirrorRefusal::HeadMoved`].
+    async fn repair_head(&self, verified: &[u8]) -> Result<bool, Self::Error> {
+        let _ = verified;
+        Ok(false)
+    }
 }
 
 /// The checkpoint a signed note states, **without** verifying any signature: for a mirror's own

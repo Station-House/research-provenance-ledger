@@ -4,11 +4,11 @@ use rpl_tlog::{
     Checkpoint, CosignedCheckpoint, Hash, LeafIndex, Receipt, SealAttestedCheckpoint, SealRecord,
     SealRequest, SealScanner, checkpoint_time, latest_time, record_hash,
     seal::{is_reserved_entry, token_hash},
-    tiles::TileSet,
+    tiles::{TileSet, inclusion_tiles},
 };
 
 use crate::{
-    config::{LogConfig, PublisherConfig},
+    config::{LogConfig, Options, PublisherConfig},
     error::PublishError,
     io::{Clock, Entropy, Http},
     log::LogClient,
@@ -47,12 +47,28 @@ impl SealSummary {
     }
 }
 
+/// How a run got past the sequencer's seal floor after its first seal request was refused at
+/// it ([`seal_once`]'s recovery).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FloorRecovery {
+    /// The floor the sequencer named (`rpl-seal-floor`).
+    pub floor: u64,
+    /// The checkpoint whose seal was refused (`size ≤ floor`).
+    pub refused: Checkpoint,
+    /// Whether this run posted a nudge (the log was still at or below the floor).
+    pub nudged: bool,
+    /// The nudge's leaf index, if the sequencer appended it for this run (`None`: no nudge, or
+    /// the sequencer answered `409` because the log had meanwhile grown past the floor).
+    pub nudge_index: Option<LeafIndex>,
+}
+
 /// What a run did.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SealOutcome {
     /// Nothing to do: every entry but seal records is under the latest counted seal, and the
-    /// mirror's head covers that seal's record. Nothing was sent or written.
+    /// mirror's head covers that seal's record. Nothing was sent, and nothing written but, if
+    /// `head_repaired`, the mirror's readers' copy of its head.
     Idle {
         /// The log's checkpoint.
         log: Checkpoint,
@@ -60,6 +76,11 @@ pub enum SealOutcome {
         mirrored: Option<Checkpoint>,
         /// The latest counted seal.
         last_seal: Option<SealSummary>,
+        /// Whether the mirror's readers' copy of its head was missing or stale (a publish
+        /// interrupted between the entry and the copy) and was rewritten from the head
+        /// ([`Mirror::repair_head`]). Every run repairs it first; only an idle run reports it,
+        /// since any other run rewrites the copy anyway when it mirrors.
+        head_repaired: bool,
     },
     /// No new entries to seal, but the mirror's head didn't cover the latest counted seal
     /// record (an earlier run stopped after appending it): the log's checkpoint, which covers
@@ -80,6 +101,9 @@ pub enum SealOutcome {
         tokens: TokenSet,
         /// A checkpoint mirrored first to catch up with an earlier counted seal, if any.
         caught_up: Option<Checkpoint>,
+        /// Set if the first seal request was refused at the sequencer's floor and the run
+        /// recovered (re-reading the log, or nudging it, and sealing the larger tree).
+        recovered: Option<FloorRecovery>,
     },
 }
 
@@ -111,6 +135,11 @@ fn no_alarms(scan: &SealScanner<'_>) -> Result<(), PublishError> {
     }
 }
 
+/// A mirror error, as a [`PublishError`].
+fn mirror_err(e: impl core::fmt::Display) -> PublishError {
+    PublishError::Mirror(e.to_string())
+}
+
 /// Mirrors `new` over `head` with `proof` (from `head` to `new`).
 async fn publish<M: Mirror>(
     mirror: &M,
@@ -126,12 +155,14 @@ async fn publish<M: Mirror>(
             consistency: proof,
         })
         .await
-        .map_err(|e| PublishError::Mirror(e.to_string()))
+        .map_err(mirror_err)
 }
 
 /// One publisher run (SPEC §7.1 Seals, §7.2, D57, D59). Each run:
 ///
-/// 1. reads the mirror's head `H` and opens it under the genesis policy;
+/// 1. reads the mirror's head `H`, opens it under the genesis policy, and has the mirror bring
+///    its readers' copy of the head in line with it ([`Mirror::repair_head`]: after a publish
+///    interrupted between the entry and the copy, even on an idle log);
 /// 2. `GET /checkpoint` and opens it: `S`; checks that `S` extends `H` (`size(S) ≥ size(H)`, a
 ///    consistency proof from `S`'s tiles), else stops with a safety error;
 /// 3. scans every entry of `S` from leaf 0 ([`SealScanner`]; any alarm stops the run) and finds
@@ -142,16 +173,30 @@ async fn publish<M: Mirror>(
 /// 5. **skips** sealing unless some entry at an index `≥ s` is not a seal record (the first
 ///    run seals the genesis): sealing a tree whose only new entries are seal records would make
 ///    a seal record per run forever, and those entries need no seal (a record is final once a
-///    mirrored checkpoint covers it);
+///    mirrored checkpoint covers it). A seal nudge is an ordinary entry here;
 /// 6. fetches the tokens ([`fetch_tokens`]; fewer than `P_k_tsa` sends nothing) and posts
 ///    `S` and the tokens to `POST /seal` with `SEAL_TOKEN`; a refusal (`409`, `422`, …) stops
-///    the run, never retried; checks the receipt (it opens under the genesis, and its index `i'`
-///    is at least `size(S)`);
+///    the run, except a floor refusal (below); checks the receipt (it opens under the genesis,
+///    and its index `i'` is at least `size(S)`);
 /// 7. polls `GET /checkpoint` (bounded) until it covers `i'`: `M`; checks that `M` extends `H`
 ///    and `S`; scans every entry of `M` from leaf 0 (no alarm allowed), and requires the entry
 ///    at `i'` to hash to the receipt's entry hash, to be a seal record of exactly `S` with the
 ///    tokens sent, and to be **counted**;
 /// 8. only then mirrors `M` over `H`.
+///
+/// **Floor recovery** (at most once per run, never a loop). If `POST /seal` answers `409` with
+/// `rpl-seal-floor: f` and `size(S) ≤ f` (an earlier seal moved the sequencer's floor and its
+/// record was lost), the run:
+///
+/// 1. re-reads `GET /checkpoint`; if its size is above `f`, that checkpoint is `S'`;
+/// 2. otherwise (the log is idle at the floor) posts `POST /seal/nudge` **once** (the sequencer
+///    appends `rpl-seal-nudge/v1\n<f>\n` only while its size is at most `f`), then polls
+///    `GET /checkpoint` (bounded) for a size above `f`: `S'` (none: [`PublishError::FloorNotPassed`],
+///    transient);
+/// 3. checks that `S'` extends `S`, then repeats steps 2 to 8 with `S'` in place of `S`
+///    (`S'` must extend `H` and pass the scan; fresh tokens over `S'`; the same verification of
+///    `M`), within this run, so the entries `S` covered are sealed before their merge deadlines
+///    rather than a `P_seal` later. A second refusal stops the run ([`PublishError::SealRefused`]).
 ///
 /// The scan is redone from leaf 0 on every run (no scanner state is kept between runs): the
 /// cost is reading every entry bundle of the log (about `size / 256` requests and the log's
@@ -159,7 +204,8 @@ async fn publish<M: Mirror>(
 ///
 /// # Errors
 ///
-/// [`PublishError`]; whatever the error, nothing was mirrored after it.
+/// [`PublishError`]; whatever the error, nothing was mirrored after it (a catch-up at step 4
+/// may have been mirrored before it, fully verified).
 pub async fn seal_once<H: Http, M: Mirror, C: Clock, E: Entropy>(
     config: &PublisherConfig,
     http: &H,
@@ -167,92 +213,205 @@ pub async fn seal_once<H: Http, M: Mirror, C: Clock, E: Entropy>(
     clock: &C,
     entropy: &E,
 ) -> Result<SealOutcome, PublishError> {
-    let log = LogClient::new(config.log(), config.options(), http, clock);
-    let mut tiles = TileSet::default();
-
-    // 1–2: the mirror's head and the log's checkpoint, which must extend it.
-    let mut head = mirror_head(config.log(), mirror).await?;
-    let s = log.checkpoint().await?;
-    let s_cp = s.checkpoint().clone();
-    let proof_h_s = match &head {
-        Some(h) => log.prove_extends(h.checkpoint(), &s_cp, &mut tiles).await?,
-        None => Vec::new(),
+    // 1: the mirror's head, and its readers' copy brought in line with it.
+    let head = mirror_head(config.log(), mirror).await?;
+    let head_repaired = match &head {
+        Some(h) => mirror.repair_head(h.note()).await.map_err(mirror_err)?,
+        None => false,
     };
+    let mut run = Run {
+        config,
+        http,
+        mirror,
+        clock,
+        entropy,
+        log: LogClient::new(config.log(), config.options(), http, clock),
+        tiles: TileSet::default(),
+        head,
+        caught_up: None,
+        head_repaired,
+    };
+    let s = run.log.checkpoint().await?;
+    match run.attempt(s, None).await? {
+        Attempt::Done(outcome) => Ok(*outcome),
+        Attempt::Floor { floor, refused, .. } => {
+            let (next, recovery) = run.recover(&refused, floor).await?;
+            match run.attempt(next, Some(recovery)).await? {
+                Attempt::Done(outcome) => Ok(*outcome),
+                Attempt::Floor { error, .. } => Err(error),
+            }
+        }
+    }
+}
 
-    // 3: the scan of S.
-    let scan_s = log.scan(&s, &mut tiles).await?;
-    no_alarms(&scan_s)?;
-    let latest = scan_s.counted().last().map(SealSummary::of);
+/// One run's state: the I/O, the tiles fetched so far, and the mirror's head as it moves.
+struct Run<'a, H, M, C, E> {
+    config: &'a PublisherConfig,
+    http: &'a H,
+    mirror: &'a M,
+    clock: &'a C,
+    entropy: &'a E,
+    log: LogClient<'a, H, C>,
+    tiles: TileSet,
+    head: Option<CosignedCheckpoint>,
+    caught_up: Option<Checkpoint>,
+    head_repaired: bool,
+}
 
-    // 4: catch up the mirror with the latest counted seal.
-    let mut caught_up = None;
-    if let Some(c) = &latest
-        && head
-            .as_ref()
-            .is_none_or(|h| h.checkpoint().size <= c.leaf_index)
-    {
-        publish(mirror, head.as_ref(), &s, &proof_h_s).await?;
-        caught_up = Some(s_cp.clone());
-        head = Some(s.clone());
+/// How one sealing attempt ended.
+enum Attempt {
+    /// With an outcome.
+    Done(Box<SealOutcome>),
+    /// `POST /seal` refused `size(S) ≤ floor` (the error, to report if no recovery follows).
+    Floor {
+        floor: u64,
+        refused: Checkpoint,
+        error: PublishError,
+    },
+}
+
+impl<H: Http, M: Mirror, C: Clock, E: Entropy> Run<'_, H, M, C, E> {
+    /// Steps 2 to 8 of [`seal_once`] for the log's checkpoint `s`.
+    async fn attempt(
+        &mut self,
+        s: CosignedCheckpoint,
+        recovered: Option<FloorRecovery>,
+    ) -> Result<Attempt, PublishError> {
+        // 2: S must extend H.
+        let s_cp = s.checkpoint().clone();
+        let proof_h_s = match &self.head {
+            Some(h) => {
+                self.log
+                    .prove_extends(h.checkpoint(), &s_cp, &mut self.tiles)
+                    .await?
+            }
+            None => Vec::new(),
+        };
+
+        // 3: the scan of S.
+        let scan_s = self.log.scan(&s, &mut self.tiles).await?;
+        no_alarms(&scan_s)?;
+        let latest = scan_s.counted().last().map(SealSummary::of);
+
+        // 4: catch up the mirror with the latest counted seal.
+        if let Some(c) = &latest
+            && self
+                .head
+                .as_ref()
+                .is_none_or(|h| h.checkpoint().size <= c.leaf_index)
+        {
+            publish(self.mirror, self.head.as_ref(), &s, &proof_h_s).await?;
+            self.caught_up = Some(s_cp.clone());
+            self.head = Some(s.clone());
+        }
+
+        // 5: anything to seal?
+        let floor = latest.as_ref().map_or(0, |c| c.checkpoint.size);
+        let pending = self
+            .log
+            .entries(&s_cp, floor..s_cp.size, &mut self.tiles)
+            .await?
+            .iter()
+            .any(|e| !is_reserved_entry(e));
+        if !pending {
+            return Ok(Attempt::Done(Box::new(
+                match (self.caught_up.take(), latest) {
+                    (Some(mirrored), Some(seal)) => SealOutcome::CaughtUp { mirrored, seal },
+                    (_, last_seal) => SealOutcome::Idle {
+                        log: s_cp,
+                        mirrored: self.head.as_ref().map(|h| h.checkpoint().clone()),
+                        last_seal,
+                        head_repaired: self.head_repaired,
+                    },
+                },
+            )));
+        }
+
+        // 6: tokens, the seal request, its receipt.
+        let tokens = fetch_tokens(self.config, &s_cp, self.http, self.clock, self.entropy).await?;
+        let request = SealRequest {
+            checkpoint: s_cp.clone(),
+            tokens: tokens.tokens.iter().map(|t| t.token.clone()).collect(),
+        };
+        let body = request
+            .to_bytes()
+            .map_err(|e| PublishError::BadReceipt(format!("the seal request: {e}")))?;
+        let receipt = match self.log.post_seal(&body, self.config.seal_token()).await {
+            Ok(r) => r,
+            Err(
+                error @ PublishError::SealRefused {
+                    status: 409,
+                    floor: Some(floor),
+                    ..
+                },
+            ) if s_cp.size <= floor => {
+                return Ok(Attempt::Floor {
+                    floor,
+                    refused: s_cp,
+                    error,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        let index = receipt.leaf_index();
+        if index < s_cp.size {
+            return Err(PublishError::BadReceipt(format!(
+                "the record's index {index} is inside the sealed tree of size {}",
+                s_cp.size
+            )));
+        }
+
+        // 7: a checkpoint covering the record, consistent with H and S, in which it counts.
+        let m = self.log.covering(index).await?;
+        let (seal, proof_h_m) = verify_sealed(
+            &self.log,
+            self.head.as_ref(),
+            &s_cp,
+            &m,
+            &receipt,
+            &request,
+            &mut self.tiles,
+        )
+        .await?;
+
+        // 8: mirror M.
+        publish(self.mirror, self.head.as_ref(), &m, &proof_h_m).await?;
+        Ok(Attempt::Done(Box::new(SealOutcome::Sealed {
+            seal,
+            mirrored: m.checkpoint().clone(),
+            tokens,
+            caught_up: self.caught_up.take(),
+            recovered,
+        })))
     }
 
-    // 5: anything to seal?
-    let floor = latest.as_ref().map_or(0, |c| c.checkpoint.size);
-    let pending = log
-        .entries(&s_cp, floor..s_cp.size, &mut tiles)
-        .await?
-        .iter()
-        .any(|e| !is_reserved_entry(e));
-    if !pending {
-        return Ok(match (caught_up, latest) {
-            (Some(mirrored), Some(seal)) => SealOutcome::CaughtUp { mirrored, seal },
-            (_, last_seal) => SealOutcome::Idle {
-                log: s_cp,
-                mirrored: head.map(|h| h.checkpoint().clone()),
-                last_seal,
+    /// The floor recovery of [`seal_once`]: a checkpoint `S'` above `floor` that extends
+    /// `refused`, after at most one nudge.
+    async fn recover(
+        &mut self,
+        refused: &Checkpoint,
+        floor: u64,
+    ) -> Result<(CosignedCheckpoint, FloorRecovery), PublishError> {
+        let now = self.log.checkpoint().await?;
+        let (next, nudged, nudge_index) = if now.checkpoint().size > floor {
+            (now, false, None)
+        } else {
+            let index = self.log.post_nudge(self.config.seal_token()).await?;
+            (self.log.past_floor(floor).await?, true, index)
+        };
+        self.log
+            .prove_extends(refused, next.checkpoint(), &mut self.tiles)
+            .await?;
+        Ok((
+            next,
+            FloorRecovery {
+                floor,
+                refused: refused.clone(),
+                nudged,
+                nudge_index,
             },
-        });
+        ))
     }
-
-    // 6: tokens, the seal request, its receipt.
-    let tokens = fetch_tokens(config, &s_cp, http, clock, entropy).await?;
-    let request = SealRequest {
-        checkpoint: s_cp.clone(),
-        tokens: tokens.tokens.iter().map(|t| t.token.clone()).collect(),
-    };
-    let body = request
-        .to_bytes()
-        .map_err(|e| PublishError::BadReceipt(format!("the seal request: {e}")))?;
-    let receipt = log.post_seal(&body, config.seal_token()).await?;
-    let index = receipt.leaf_index();
-    if index < s_cp.size {
-        return Err(PublishError::BadReceipt(format!(
-            "the record's index {index} is inside the sealed tree of size {}",
-            s_cp.size
-        )));
-    }
-
-    // 7: a checkpoint covering the record, consistent with H and S, in which it counts.
-    let m = log.covering(index).await?;
-    let (seal, proof_h_m) = verify_sealed(
-        &log,
-        head.as_ref(),
-        &s_cp,
-        &m,
-        &receipt,
-        &request,
-        &mut tiles,
-    )
-    .await?;
-
-    // 8: mirror M.
-    publish(mirror, head.as_ref(), &m, &proof_h_m).await?;
-    Ok(SealOutcome::Sealed {
-        seal,
-        mirrored: m.checkpoint().clone(),
-        tokens,
-        caught_up,
-    })
 }
 
 /// Step 7 of [`seal_once`]: `m` (a checkpoint covering the record at the receipt's index)
@@ -274,7 +433,7 @@ async fn verify_sealed<H: Http, C: Clock>(
         Some(h) => log.prove_extends(h.checkpoint(), m_cp, tiles).await?,
         None => Vec::new(),
     };
-    log.prove_extends(s_cp, m_cp, tiles).await?;
+    let sealed_to_m = log.prove_extends(s_cp, m_cp, tiles).await?;
     let scan_m = log.scan(m, tiles).await?;
     no_alarms(&scan_m)?;
     let entry = log
@@ -302,15 +461,22 @@ async fn verify_sealed<H: Http, C: Clock>(
             reason: "another checkpoint or other tokens",
         });
     }
-    let counted = scan_m
-        .counted()
-        .iter()
-        .find(|c| c.leaf_index() == index)
-        .ok_or(PublishError::RecordNotCounted {
-            index,
-            verdict: None,
-        })?;
-    Ok((SealSummary::of(counted), proof_h_m))
+    if let Some(counted) = scan_m.counted().iter().find(|c| c.leaf_index() == index) {
+        return Ok((SealSummary::of(counted), proof_h_m));
+    }
+    // Not counted: say why, from the record's own validity against M.
+    log.fetch_tiles(
+        tiles,
+        inclusion_tiles(index, m_cp.size).map_err(PublishError::Tiles)?,
+    )
+    .await?;
+    let inclusion = tiles
+        .inclusion_proof(m_cp, index)
+        .map_err(PublishError::Tiles)?;
+    let reason = record
+        .verify(index, log.policy(), m, &inclusion, &sealed_to_m)
+        .err();
+    Err(PublishError::RecordNotCounted { index, reason })
 }
 
 /// What [`check_mirror`] verified.
@@ -324,27 +490,62 @@ pub struct MirrorReport {
     pub seals: Vec<SealSummary>,
 }
 
-/// Re-verifies the mirror against the log: every mirrored note opens under the genesis policy;
-/// sizes strictly increase; the head is the largest; the log's current checkpoint `L` extends
-/// every mirrored checkpoint (so they are all prefixes of one tree, hence consistent with each
-/// other), each proven from `L`'s tiles; a scan of `L` from leaf 0 raises no alarm; and every
-/// mirrored checkpoint covers a counted seal record. Reads only.
+/// The readers' copy of the head ([`Mirror::published_head`]) must be byte-identical to the
+/// head (the last of `notes`, every one already verified): a missing copy, or one equal to an
+/// earlier entry, is [`PublishError::StaleHeadCopy`] (an interrupted publish); anything else is
+/// [`PublishError::BadHeadCopy`].
+async fn check_published_head<M: Mirror>(
+    mirror: &M,
+    notes: &[Vec<u8>],
+    mirrored: &[CosignedCheckpoint],
+) -> Result<(), PublishError> {
+    let copy = mirror.published_head().await.map_err(mirror_err)?;
+    let (Some(last), Some(head)) = (notes.last(), mirrored.last()) else {
+        return match copy {
+            None => Ok(()),
+            Some(_) => Err(PublishError::BadHeadCopy(
+                "a published head, but no mirrored entry".into(),
+            )),
+        };
+    };
+    let head = head.checkpoint().size;
+    match copy {
+        Some(copy) if copy == *last => Ok(()),
+        None => Err(PublishError::StaleHeadCopy { copy: None, head }),
+        Some(copy) => match notes.iter().position(|n| *n == copy) {
+            Some(i) => Err(PublishError::StaleHeadCopy {
+                copy: Some(mirrored[i].checkpoint().size),
+                head,
+            }),
+            None => Err(PublishError::BadHeadCopy(format!(
+                "{} bytes, not byte-identical to any of the {} verified entries",
+                copy.len(),
+                notes.len()
+            ))),
+        },
+    }
+}
+
+/// Re-verifies the mirror against the log: the options are in range; every mirrored note opens
+/// under the genesis policy; sizes strictly increase; the head is the largest; the log's current
+/// checkpoint `L` extends every mirrored checkpoint (so they are all prefixes of one tree, hence
+/// consistent with each other), each proven from `L`'s tiles; a scan of `L` from leaf 0 raises
+/// no alarm; every mirrored checkpoint covers a counted seal record; and the readers' copy of
+/// the head ([`Mirror::published_head`]) is byte-identical to the head. Reads only.
 ///
 /// # Errors
 ///
 /// [`PublishError`]: a safety error for any inconsistency.
 pub async fn check_mirror<H: Http, M: Mirror, C: Clock>(
     log_config: &LogConfig,
-    options: &crate::config::Options,
+    options: &Options,
     http: &H,
     mirror: &M,
     clock: &C,
 ) -> Result<MirrorReport, PublishError> {
+    options.check()?;
     let log = LogClient::new(log_config, options, http, clock);
-    let notes = mirror
-        .history()
-        .await
-        .map_err(|e| PublishError::Mirror(e.to_string()))?;
+    let notes = mirror.history().await.map_err(mirror_err)?;
     let mut mirrored: Vec<CosignedCheckpoint> = Vec::with_capacity(notes.len());
     for note in &notes {
         let cp = log_config
@@ -383,6 +584,7 @@ pub async fn check_mirror<H: Http, M: Mirror, C: Clock>(
             return Err(PublishError::MirroredWithoutSeal { size });
         }
     }
+    check_published_head(mirror, &notes, &mirrored).await?;
     Ok(MirrorReport {
         log: l.checkpoint().clone(),
         mirrored: mirrored.iter().map(|c| c.checkpoint().clone()).collect(),

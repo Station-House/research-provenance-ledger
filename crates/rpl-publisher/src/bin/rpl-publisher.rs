@@ -7,8 +7,10 @@
 //!
 //! One run per invocation; the host's scheduler (cron, a systemd timer, a CI schedule) runs it
 //! every `P_seal`. The configuration format and the exit codes are in the crate's README:
-//! 0 success (sealed, caught up or idle; `check-mirror`: the mirror verifies), 1 usage or
-//! configuration error, 2 transient, 3 refused by the sequencer, 4 safety alarm, 5 mirror error.
+//! 0 success (sealed, caught up or idle, including a run that recovered from a seal floor;
+//! `check-mirror`: the mirror verifies), 1 usage or configuration error, 2 transient, 3 refused
+//! by the sequencer, 4 safety alarm, 5 mirror error (including a missing mirror directory, a
+//! mirror locked by another run, and, for `check-mirror`, a stale head copy).
 
 use std::{
     path::{Path, PathBuf},
@@ -17,8 +19,8 @@ use std::{
 };
 
 use rpl_publisher::{
-    AuthorityEndpoint, DirMirror, LogConfig, Options, OsEntropy, PublishError, PublisherConfig,
-    SealOutcome, SealSummary, SecretToken, check_mirror,
+    AuthorityEndpoint, DirMirror, ErrorClass, LogConfig, Options, OsEntropy, PublishError,
+    PublisherConfig, SealOutcome, SealSummary, SecretToken, TokenError, check_mirror,
     native::{ReqwestHttp, TokioClock},
     seal_once,
 };
@@ -108,7 +110,7 @@ struct Loaded {
     file: FileConfig,
     log: LogConfig,
     options: Options,
-    mirror: DirMirror,
+    mirror_dir: PathBuf,
 }
 
 fn resolve(base: &Path, p: &Path) -> PathBuf {
@@ -128,12 +130,13 @@ fn load(path: &Path) -> Result<Loaded, String> {
         std::fs::read(&genesis_path).map_err(|e| format!("{}: {e}", genesis_path.display()))?;
     let log = LogConfig::new(&file.log_url, &file.origin, &genesis).map_err(|e| e.to_string())?;
     let options = file.options.resolve();
-    let mirror = DirMirror::open(resolve(base, &file.mirror_dir)).map_err(|e| e.to_string())?;
+    options.check().map_err(|e| e.to_string())?;
+    let mirror_dir = resolve(base, &file.mirror_dir);
     Ok(Loaded {
         file,
         log,
         options,
-        mirror,
+        mirror_dir,
     })
 }
 
@@ -154,7 +157,14 @@ fn report(outcome: &SealOutcome) {
             log,
             mirrored,
             last_seal,
+            head_repaired,
         } => {
+            if *head_repaired {
+                println!(
+                    "repaired: the mirror's head copy was missing or stale (an interrupted \
+                     publish) and was rewritten from its largest entry"
+                );
+            }
             println!(
                 "idle: log size {}, mirrored size {}, nothing to seal",
                 log.size,
@@ -178,7 +188,22 @@ fn report(outcome: &SealOutcome) {
             mirrored,
             tokens,
             caught_up,
+            recovered,
         } => {
+            if let Some(r) = recovered {
+                println!(
+                    "recovered: the seal of size {} was refused at the sequencer's seal floor {}; {}",
+                    r.refused.size,
+                    r.floor,
+                    match (r.nudged, r.nudge_index) {
+                        (false, _) => "the log had grown past it".to_owned(),
+                        (true, Some(i)) => format!("nudged the idle log (nudge at {i})"),
+                        (true, None) => {
+                            "nudged; the log had meanwhile grown past it (409)".to_owned()
+                        }
+                    }
+                );
+            }
             if let Some(c) = caught_up {
                 println!("caught up first: mirrored size {}", c.size);
             }
@@ -195,9 +220,31 @@ fn report(outcome: &SealOutcome) {
     }
 }
 
+/// What a failed run prints: the error and its class, then, when too few authorities gave a
+/// token, each one's failure.
+fn failure_lines(e: &PublishError) -> Vec<String> {
+    let mut lines = vec![format!("error ({:?}): {e}", e.class())];
+    if let PublishError::Tokens(TokenError::Insufficient { failures, .. }) = e {
+        lines.extend(
+            failures
+                .iter()
+                .map(|(name, why)| format!("authority {name}: no token: {why}")),
+        );
+    }
+    lines
+}
+
 fn fail(e: &PublishError) -> ExitCode {
-    eprintln!("error ({:?}): {e}", e.class());
+    for line in failure_lines(e) {
+        eprintln!("{line}");
+    }
     ExitCode::from(e.class().exit_code())
+}
+
+/// A mirror that can't be opened: exit code 5.
+fn mirror_failure(e: &rpl_publisher::DirMirrorError) -> ExitCode {
+    eprintln!("error ({:?}): mirror: {e}", ErrorClass::Mirror);
+    ExitCode::from(ErrorClass::Mirror.exit_code())
 }
 
 async fn run(cmd: Command, loaded: Loaded) -> ExitCode {
@@ -205,7 +252,7 @@ async fn run(cmd: Command, loaded: Loaded) -> ExitCode {
         file,
         log,
         options,
-        mirror,
+        mirror_dir,
     } = loaded;
     let http = match ReqwestHttp::new(Duration::from_millis(
         options.http_timeout_ms.max(options.tsa_timeout_ms),
@@ -247,6 +294,12 @@ async fn run(cmd: Command, loaded: Loaded) -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
+            // The root must exist (a mistyped path is not a new mirror); `checkpoints/` is
+            // created on the first run.
+            let mirror = match DirMirror::open(&mirror_dir) {
+                Ok(m) => m,
+                Err(e) => return mirror_failure(&e),
+            };
             match seal_once(&config, &http, &mirror, &TokioClock, &OsEntropy).await {
                 Ok(outcome) => {
                     report(&outcome);
@@ -256,6 +309,11 @@ async fn run(cmd: Command, loaded: Loaded) -> ExitCode {
             }
         }
         Command::CheckMirror => {
+            // Reads only: creates nothing, and a missing mirror is an error, never "0 entries".
+            let mirror = match DirMirror::open_existing(&mirror_dir) {
+                Ok(m) => m,
+                Err(e) => return mirror_failure(&e),
+            };
             match check_mirror(&log, &options, &http, &mirror, &TokioClock).await {
                 Ok(r) => {
                     println!(
@@ -267,16 +325,6 @@ async fn run(cmd: Command, loaded: Loaded) -> ExitCode {
                         r.log.size,
                         r.seals.len()
                     );
-                    if let Ok(Some(copy)) = mirror.head_copy()
-                        && r.mirrored.last().is_some_and(|h| {
-                            rpl_publisher::mirror::note_checkpoint(&copy).as_ref() != Some(h)
-                        })
-                    {
-                        println!(
-                            "note: the head copy is stale (an interrupted publish); the next \
-                             publish rewrites it"
-                        );
-                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail(&e),
@@ -311,4 +359,44 @@ fn main() -> ExitCode {
         }
     };
     runtime.block_on(run(cmd, loaded))
+}
+
+#[cfg(test)]
+mod tests {
+    use rpl_publisher::{AuthorityFailure, HttpError};
+
+    use super::*;
+
+    /// m2: every failing authority and its reason is printed.
+    #[test]
+    fn insufficient_tokens_list_each_authority() {
+        let e = PublishError::Tokens(TokenError::Insufficient {
+            have: 1,
+            need: 3,
+            failures: vec![
+                ("tsa-a".into(), AuthorityFailure::Timeout),
+                (
+                    "tsa-b".into(),
+                    AuthorityFailure::Http(HttpError::Transport("refused".into())),
+                ),
+                ("tsa-c".into(), AuthorityFailure::Status(500)),
+            ],
+        });
+        let lines = failure_lines(&e);
+        assert_eq!(lines.len(), 4);
+        assert!(
+            lines[0].starts_with("error (Transient): tokens: 1 of the 3"),
+            "{lines:?}"
+        );
+        assert_eq!(lines[1], "authority tsa-a: no token: timed out");
+        assert_eq!(
+            lines[2],
+            "authority tsa-b: no token: http: transport: refused"
+        );
+        assert_eq!(lines[3], "authority tsa-c: no token: http status 500");
+        assert_eq!(
+            failure_lines(&PublishError::MirrorCorrupt("x".into())).len(),
+            1
+        );
+    }
 }
