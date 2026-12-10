@@ -86,12 +86,32 @@ fn genesis_v2_pins() {
     let mut across = base.clone();
     across.timestamp_authorities[1].pins = vec![[0xd2; 32]];
     assert!(invalid(across));
-    // More than 64 authorities.
+    // Exactly 64 authorities round-trip through new and from_bytes; 65 are rejected by both.
+    let mut sixty_four = base.clone();
+    sixty_four.timestamp_authorities = (0..64u8)
+        .map(|i| TimestampAuthority::single(format!("t{i}"), [i; 32]))
+        .collect();
+    let g64 = Genesis::new(sixty_four.clone()).unwrap();
+    assert_eq!(Genesis::from_bytes(g64.as_bytes()).unwrap(), g64);
     let mut many = base;
     many.timestamp_authorities = (0..65u8)
         .map(|i| TimestampAuthority::single(format!("t{i}"), [i; 32]))
         .collect();
     assert!(invalid(many));
+    // The 65-authority encoding, built from the 64 one: count 64 -> 65, and one more entry
+    // (str8 "t64", one pin) before the trailing k_tsa (u16) and phase (u8).
+    let mut bytes = g64.to_bytes();
+    let first = bytes.windows(3).position(|w| w == [2, b't', b'0']).unwrap();
+    assert_eq!(&bytes[first - 2..first], &64u16.to_be_bytes());
+    bytes[first - 2..first].copy_from_slice(&65u16.to_be_bytes());
+    let mut extra = vec![3, b't', b'6', b'4', 1];
+    extra.extend_from_slice(&[64; 32]);
+    let at = bytes.len() - 3;
+    bytes.splice(at..at, extra);
+    assert!(matches!(
+        Genesis::from_bytes(&bytes),
+        Err(GenesisError::InvalidPolicy(_))
+    ));
 }
 
 #[test]
@@ -208,25 +228,27 @@ fn lower_median_lies_between_honest_times() {
         }
         out
     }
+    // lower_median depends only on (m, f): `2f < k ≤ m` for some k exactly when f ≤ ⌊(m−1)/2⌋.
     let mut checked = 0u64;
     for m in 1..=7usize {
-        for k in 1..=m {
-            for f in (0..=m).filter(|f| 2 * f < k) {
-                let honest_sets = all(m - f, 1, 4);
-                let faulty_sets = all(f, 0, 5);
-                for honest in &honest_sets {
-                    let (lo, hi) = (*honest.iter().min().unwrap(), *honest.iter().max().unwrap());
-                    for faulty in &faulty_sets {
-                        let mut times = honest.clone();
-                        times.extend_from_slice(faulty);
-                        let med = lower_median(&times).unwrap();
-                        assert!((lo..=hi).contains(&med), "m={m} f={f} {times:?}");
-                        checked += 1;
-                    }
+        for f in 0..=(m - 1) / 2 {
+            let honest_sets = all(m - f, 1, 4);
+            let faulty_sets = all(f, 0, 5);
+            for honest in &honest_sets {
+                let (lo, hi) = (*honest.iter().min().unwrap(), *honest.iter().max().unwrap());
+                for faulty in &faulty_sets {
+                    let mut times = honest.clone();
+                    times.extend_from_slice(faulty);
+                    let med = lower_median(&times).unwrap();
+                    assert!((lo..=hi).contains(&med), "m={m} f={f} {times:?}");
+                    checked += 1;
                 }
             }
         }
     }
+    // The bound is tight: with 2f = m the lower middle can be a faulty value below every honest
+    // one (m = 2, f = 1: honest [2], faulty [0]).
+    assert_eq!(lower_median(&[2, 0]), Some(0));
     assert!(checked > 100_000);
 }
 
