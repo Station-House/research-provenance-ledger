@@ -89,8 +89,9 @@ creates it.
    `wlog`, `wpub` and `walert` run the pinned wrangler as if started in that Worker's directory,
    so it reads that Worker's `wrangler.jsonc` and runs its build there; `wr` runs it from
    wherever you are (run it from the repository root, which has no `wrangler.jsonc`). All four
-   refuse to run until `CLOUDFLARE_ACCOUNT_ID` is set (step 0.3). `walert`'s directory,
-   `crates/rpl-alert-worker`, comes with the `rust/alerting` pull request. The `staging` and `production` builds refuse to run while `RPL_CONFIG_FILE`,
+   refuse to run until `CLOUDFLARE_ACCOUNT_ID` is set (step 0.3). `walert`'s directory is
+   `crates/rpl-alert-worker`, the alert Worker, which ships in the same pull request as this
+   runbook's alerting steps. The `staging` and `production` builds refuse to run while `RPL_CONFIG_FILE`,
    `RPL_PUBLISHER_CONFIG_FILE` or `RPL_GENESIS_FILE` is set (local development's overrides), so
    the `unset` above is also enforced.
 
@@ -192,29 +193,32 @@ creates it.
    lists the rule with that expression, enabled, and nothing else in it changed; once a log is
    deployed (S5, P5), a request without a `User-Agent` reaches the log rather than a `403` (see
    there).
-8. **Alerts: the Slack webhook and the freshness check's secret.** Paging is a Tail Worker per
-   environment (`rpl-alert-staging`, `rpl-alert`, from the `rust/alerting` pull request) that
-   posts the RPL Workers' alert lines to a Slack channel, and a scheduled GitHub Actions workflow
-   in this repository, `.github/workflows/rpl-freshness.yml` (same pull request), that pages
-   when the production log is unreachable or leaves entries unsealed past `P_mmd`, so an outage
-   of the Workers or of the cron still pages. Both post through the CTO's Slack **incoming
-   webhook** **[Slack: creates]**; its URL (it starts with `https://hooks.slack.com/services/`;
-   the alert Worker posts nothing to any other) is a secret: keep it out of files, history and
-   chat, and paste it at each prompt below. **[GH: changes]** the repository secret the workflow
-   reads, and the repository variable that turns its schedule on (needs `rust/alerting` merged,
-   or about to be: without the secret the workflow fails visibly and posts nothing):
+8. **Alerts: two Slack webhooks and the freshness check's secret.** Paging is a Tail Worker per
+   environment (`rpl-alert-staging`, `rpl-alert`, `crates/rpl-alert-worker`) that posts the RPL
+   Workers' alert lines to Slack, and a scheduled GitHub Actions workflow in this repository,
+   `.github/workflows/rpl-freshness.yml`, that pages when the production log is unreachable or
+   leaves an entry unsealed for 30 minutes (`EARLY_PAGE_MINUTES`, so while `P_mmd` = 60 min can
+   still be met), so an outage of the Workers or of the cron still pages; its scheduled runs
+   also post a weekly heartbeat (Mondays, the first run from 09:00 UTC), so a schedule that
+   stopped shows up as a missing post. Both ship in the same pull request as these steps. The CTO
+   creates **two** Slack **incoming webhooks** **[Slack: creates]**, one for a **staging**
+   channel and one for a **production** channel. Each URL (it starts with
+   `https://hooks.slack.com/services/`; neither the alert Worker nor the freshness check posts to
+   any other) is a secret: keep it out of files, history and chat, and paste it at each prompt
+   below. Staging's goes only into `rpl-alert-staging` (S4); production's into `rpl-alert` (P4)
+   and into the repository secret the workflow reads, here. **[GH: changes]** that secret
+   (production's webhook: the workflow posts to production's channel only, and runs staging
+   checks as dry runs); its schedule stays off until P9:
 
    ```sh
    gh secret set RPL_SLACK_WEBHOOK_URL --repo Station-House/research-provenance-ledger
-   #   paste the webhook URL at the prompt
-   gh variable set RPL_FRESHNESS_SCHEDULE --body on --repo Station-House/research-provenance-ledger
+   #   paste the PRODUCTION webhook URL at the prompt
    gh secret list --repo Station-House/research-provenance-ledger     # RPL_SLACK_WEBHOOK_URL
-   gh variable list --repo Station-House/research-provenance-ledger   # RPL_FRESHNESS_SCHEDULE on
    ```
 
-   `docs/ALERTING.md` (from `rust/alerting`) is the alerting design: what pages, the
-   de-duplication, the freshness rule and its own deploy order. Where it and this runbook
-   differ, stop and reconcile them before going on.
+   `docs/ALERTING.md` is the alerting design: what pages, the de-duplication, the freshness rule
+   and its own deploy order. Where it and this runbook differ, stop and reconcile them before
+   going on.
 
 ## Staging
 
@@ -271,8 +275,8 @@ repository). They are throwaway keys: never the production keys, never in git.
 
 ### S4. Deploy the alert Worker
 
-> **Needs the `rust/alerting` pull request merged first**, and this checkout at a commit that
-> has it.
+> The alert Worker (`crates/rpl-alert-worker`) ships in the same pull request as these steps,
+> so a checkout that has this runbook has it.
 
 The log and the publisher name `rpl-alert-staging` as their Tail Worker (`tail_consumers` in
 their `wrangler.jsonc`), so it is deployed first: a producer can't be deployed naming a Tail
@@ -282,12 +286,12 @@ its one Durable Object class (`AlertState`, the de-duplication state, created by
 
 ```sh
 walert deploy -e staging
-walert secret put SLACK_WEBHOOK_URL -e staging     # paste the webhook URL at the prompt
+walert secret put SLACK_WEBHOOK_URL -e staging     # paste the STAGING webhook URL
 walert secret list -e staging                       # SLACK_WEBHOOK_URL
 ```
 
 `crates/rpl-alert-worker/README.md` says what it posts and how it de-duplicates; S11 checks
-that staged alerts reach the channel.
+that staged alerts reach the staging channel.
 
 ### S5. Deploy the log
 
@@ -484,8 +488,9 @@ printf 'operator alert test: %s\n' "$(date -u +%FT%TZ)" \
   | wr r2 object put rpl-publisher-state-staging/rpl-publisher/stopped --pipe --remote
 ```
 
-Within 10 minutes the next run logs `STOPPED` and the channel gets a `FIRING` message for
-`rpl-publisher-staging` quoting it. **[CF: changes]** remove the test latch (it was set by hand,
+Within 10 minutes the next run logs `STOPPED` and the **staging** channel gets a `FIRING`
+message for `rpl-publisher-staging` quoting it (`STOPPED` is a critical kind: never held back by
+the alert Worker's hourly rate cap). **[CF: changes]** remove the test latch (it was set by hand,
 for this test only, so the README's "Clearing the latch" investigation isn't needed):
 
 ```sh
@@ -502,8 +507,9 @@ wpub secret delete SEAL_TOKEN -e staging
 ```
 
 Each run now fails, and the third in a row (`alert_after_failures` = 3, so within 30 minutes)
-logs `ALERT: 3 consecutive failed runs ...` at error level. **Check that it reaches the Slack
-channel** through `rpl-alert-staging`, with the environment (staging), the Worker and the line.
+logs `ALERT: 3 consecutive failed runs ...` at error level. **Check that it reaches the staging
+Slack channel** through `rpl-alert-staging`, with the environment (staging), the Worker and the
+line. (The freshness check doesn't run for staging on a schedule, so it posts nothing here.)
 Then put the token back; the next run succeeds and resets the count:
 
 ```sh
@@ -511,14 +517,14 @@ wpub secret put SEAL_TOKEN -e staging < "$SECRETS/staging-seal-token"
 ```
 
 The alert Worker de-duplicates: an alert that repeats on every run posts once, not every 10
-minutes (its README gives the rule). If the channel stays silent, check the alert Worker's own
+minutes (its README gives the rule). If the staging channel stays silent, check the alert Worker's own
 logs (`walert tail -e staging --format pretty`) before going on: production's paging is the same
 code.
 
 ### S12. Optional: rehearse the stop and the failover on staging
 
 - The latch, cleared the production way: write it, watch the next run log `STOPPED` (the
-  channel gets it, as in S11), then clear it with the README's runbook
+  staging channel gets it, as in S11), then clear it with the README's runbook
   (`crates/rpl-publisher-worker/README.md`, "Clearing the latch").
 - The failover (SPEC D61): `wlog secret put LOG_SIGNING_KEY -e staging < <the staging standby
   key file>`, append an entry, check that the next seal is mirrored and
@@ -563,15 +569,15 @@ No `SUBMIT_TOKEN`. Never reuse a staging value.
 
 ### P4. Deploy the alert Worker
 
-> **Needs the `rust/alerting` pull request merged first** (as S4), and S11's staged alert seen in
-> the channel.
+> The alert Worker ships with these steps (as S4). Needs S11's staged alerts seen in the
+> staging channel.
 
 **[CF: creates]** `rpl-alert`, then **[CF: changes]** its secret, before the log and the
 publisher that name it:
 
 ```sh
 walert deploy -e production
-walert secret put SLACK_WEBHOOK_URL -e production   # paste the webhook URL at the prompt
+walert secret put SLACK_WEBHOOK_URL -e production   # paste the PRODUCTION webhook URL
 walert secret list -e production                     # SLACK_WEBHOOK_URL
 ```
 
@@ -685,11 +691,24 @@ genesis and the production clone; exit `0`.
 - **The Tail Worker** (`rpl-alert`, P4) receives both production Workers' logs: their
   `wrangler.jsonc` name it in `tail_consumers`. S11 proved the same code on staging; nothing is
   staged on production.
-- **The freshness check** (`.github/workflows/rpl-freshness.yml`, scheduled, production by
-  default) needs the repository secret and variable of step 0.8. Run it once by hand (the repository's
+- **The freshness check** (`.github/workflows/rpl-freshness.yml`, production) needs the
+  repository secret of step 0.8 (production's webhook). Run it once by hand (the repository's
   Actions tab, "Run workflow", or `gh workflow run rpl-freshness.yml --repo
   Station-House/research-provenance-ledger`) **[GH: changes]**: it passes and posts nothing on a
-  healthy log (an idle log is healthy).
+  healthy log (an idle log is healthy; a manual run never posts the heartbeat). Then
+  **[GH: changes]** turn its schedule on:
+
+  ```sh
+  gh variable set RPL_FRESHNESS_SCHEDULE --body on --repo Station-House/research-provenance-ledger
+  gh variable list --repo Station-House/research-provenance-ledger   # RPL_FRESHNESS_SCHEDULE on
+  ```
+
+  The first scheduled run (within 15 minutes, plus GitHub's delay) posts the weekly heartbeat
+  ("freshness check alive", it has no state yet) to the production channel, which shows the
+  schedule, the secret and the channel work; then every Monday from 09:00 UTC. **If a Monday's
+  heartbeat doesn't arrive**, the schedule stopped (GitHub disables scheduled workflows in a
+  public repository after 60 days without repository activity, and the workflow's own runs
+  don't count): re-enable it in the Actions tab and run it by hand.
 - Workers Logs (on for both Workers) keeps every line for queries; it doesn't page by itself.
 
 ## Stopping, and rolling back
@@ -711,8 +730,8 @@ genesis and the production clone; exit `0`.
   `crates/rpl-publisher-worker/wrangler.jsonc` and run `wpub triggers deploy -e production`, or
   delete the trigger in the dashboard (the Worker's Settings, Triggers). Re-enable with the
   committed file (`git checkout` it), then `wpub triggers deploy -e production`. While the cron is
-  off nothing seals; receipted entries pass `P_mmd` after 60 minutes (and the freshness check
-  pages).
+  off nothing seals: the freshness check pages once an entry has been unsealed for 30 minutes
+  (`EARLY_PAGE_MINUTES`), and receipted entries pass `P_mmd` after 60.
 - **Stop appends.** **[CF: changes]** `wlog secret delete SUBMIT_TOKEN -e <env>` (production
   has none) closes `POST /add-entry`; deleting the log's `SEAL_TOKEN` closes `/seal` and
   `/seal/nudge` (the publisher's runs then fail and page).
@@ -818,8 +837,22 @@ the KV namespace, the alert Worker and the mirror.
 | Log `limits.cpu_ms` | `30000` | the heaviest request is a seal (up to six token verifications and one code-1 signature, about 0.3 s in wasm) and the heaviest alarm a round signing twice; 30 s (the paid plan's default, stated) is wide headroom |
 | Publisher `limits.cpu_ms` | `60000` | one run is a seal (token verifications, a scan of the entries since the saved state) plus one audit step (at most 64 seal records, each a composite verification of about 0.6 ms in wasm and up to six token and issuing-CA verifications, and 4096 entries): a few seconds; 60 s is about tenfold headroom under the 5 min ceiling. Waiting on fetches isn't CPU; the cron's wall-clock limit is 15 min |
 | `observability.enabled` | `true` | Workers Logs keeps the error-level lines the alerts depend on |
-| `tail_consumers` | `rpl-alert-staging`, `rpl-alert` | the alert Tail Worker of the same environment receives each invocation's logs and outcome and posts the alerts to Slack (step 0.8); deployed before the Workers that name it (S4, P4) |
+| `tail_consumers` | `rpl-alert-staging`, `rpl-alert` | the alert Tail Worker of the same environment receives each invocation's logs and outcome and posts the alerts to that environment's Slack channel (step 0.8); deployed before the Workers that name it (S4, P4) |
 | Buckets | `rpl-log-tiles-staging`, `rpl-log-tiles`; `rpl-publisher-state-staging`, `rpl-publisher-state` | the log's tile bucket, and the publisher's dedicated private bucket (never the tile bucket); final once created |
 | KV | `REPLACE_WITH_<ENV>_KV_ID` until steps S2 and P2 | known only once created; `build.rs` refuses that environment's build while it is a placeholder |
 | Durable Objects, migration | `Sequencer`, `Batcher`, `Cleaner`; `v1` | as `dev`; never removed on a deployed log |
 | Build | `DEPLOY_ENV=<env> worker-build --release` | embeds `config.<env>.json` and `genesis.<env>.bin`; no feature, so no TEST-ONLY code; `build.rs` refuses while `RPL_CONFIG_FILE`, `RPL_PUBLISHER_CONFIG_FILE` or `RPL_GENESIS_FILE` is set (overrides are for `dev` only) |
+
+### Alerting (`crates/rpl-alert-worker`, `tools/rpl-freshness`)
+
+| Setting | Value | Why |
+|---|---|---|
+| `SLACK_WEBHOOK_URL` (alert Worker secret) | staging's webhook in `rpl-alert-staging`, production's in `rpl-alert` | one Slack channel per environment, so staging's tests never page production's channel |
+| `RPL_SLACK_WEBHOOK_URL` (repository secret) | production's webhook | the freshness workflow pages production only; a staging run is always a dry run |
+| `PUBLISHER_SCRIPT` | `rpl-publisher-staging`, `rpl-publisher` | whose clean runs clear alerts, and whose `SAFETY STOP` and `STOPPED` (`CRITICAL_KINDS`) are never rate-capped |
+| `IGNORED_KINDS` | staging none, production `SUBMIT_TOKEN is unset` | production leaves `SUBMIT_TOKEN` unset on purpose and the log logs that at error level on every `POST /add-entry` |
+| `ALERT_REPEAT_HOURS`, `ALERT_QUIET_HOURS` | `6`, `24` | a repeating alert posts again at most every 6 h; a record not seen for 24 h expires |
+| `MAX_POSTS_PER_HOUR` | `20` per script | a noisy log can't use up the publisher's budget |
+| Freshness schedule | every 15 min (`7,22,37,52 * * * *`), on when `RPL_FRESHNESS_SCHEDULE` = `on` (P9) | off until production is deployed, so an undeployed log doesn't page |
+| `EARLY_PAGE_MINUTES` | `30` | 3 × `P_seal`: pages while `P_mmd` can still be met (or at the merge deadline, if earlier) |
+| Heartbeat (`HEARTBEAT_WEEKDAY`, `HEARTBEAT_HOUR_UTC`) | Monday, `9` | the first scheduled run from Monday 09:00 UTC posts "freshness check alive"; a missing one means the schedule stopped |

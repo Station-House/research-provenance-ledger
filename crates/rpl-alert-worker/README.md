@@ -119,9 +119,9 @@ exact handler under `wrangler dev`. (`build.rs` and the `syn` build-dependency o
 
 ### Attaching it: the producers' `tail_consumers`
 
-Deploy this Worker (and set its secret) **before** attaching it: a producer whose tail consumer
-doesn't exist can't be deployed. Then add to the two RPL Workers' `wrangler.jsonc` (the
-`deploy/config` branch owns those files), in each environment:
+Deploy this Worker (and set its secret) **before** the producers that name it: a producer whose
+tail consumer doesn't exist can't be deployed (`docs/DEPLOY.md`, S4 and P4). The two RPL
+Workers' `wrangler.jsonc` already name it, in each environment:
 
 `crates/rpl-log-worker/wrangler.jsonc`:
 
@@ -177,8 +177,8 @@ crates/rpl-alert-worker/scripts/e2e.sh             # under wrangler dev (PORT, d
 
 ### Testing an alert end to end in staging
 
-With `rpl-alert-staging` deployed, its secret set, and the staging producers' `tail_consumers`
-added and deployed:
+With `rpl-alert-staging` deployed with staging's webhook as its secret, and the staging
+producers (which name it in `tail_consumers`) deployed; `docs/DEPLOY.md` S11 is the same test:
 
 1. **Stage an alert** with the publisher's own safety latch (its documented runbook clears it by
    deleting the object):
@@ -188,7 +188,7 @@ added and deployed:
      --file latch.txt --remote
    ```
    The next trigger (within 10 minutes) logs `STOPPED: ...` at error level and does nothing
-   else. Slack gets `[RPL staging] 1 alert`, `FIRING rpl-publisher-staging (scheduled):
+   else. The staging channel gets `[RPL staging] 1 alert`, `FIRING rpl-publisher-staging (scheduled):
    STOPPED`, quoting the latch text. The trigger after it is counted, not posted.
 2. **Clear it:** `npx wrangler r2 object delete rpl-publisher-state-staging/rpl-publisher/stopped --remote`.
    The next trigger runs normally; if it is clean, Slack gets `CLEARED`. Staging sealing pauses

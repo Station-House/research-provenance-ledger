@@ -46,15 +46,18 @@ count), or Actions had an outage; re-enable the workflow (the Actions tab) and r
 
 ## Deployment order
 
-1. Create the two webhooks; set staging's as `SLACK_WEBHOOK_URL` and deploy `rpl-alert-staging`
-   (`wrangler -e staging deploy` in `crates/rpl-alert-worker`).
-2. Add the staging `tail_consumers` lines (the crate README lists them) to both RPL Workers and
-   redeploy them.
-3. Test end to end in staging (below), then the same for production (production's webhook as
-   `rpl-alert`'s `SLACK_WEBHOOK_URL`).
-4. Set `RPL_SLACK_WEBHOOK_URL` (production's webhook), run the freshness workflow by hand (production, dry run first),
-   then set `RPL_FRESHNESS_SCHEDULE` to `on`. The first scheduled run posts the heartbeat (it has
-   no state yet), which shows the schedule, the secret and the channel work; then every Monday.
+`docs/DEPLOY.md` is the full runbook (steps 0.8, S4, S11, P4, P9); in short:
+
+1. Create the two webhooks; deploy `rpl-alert-staging` and set staging's webhook as its
+   `SLACK_WEBHOOK_URL` (`walert deploy -e staging` and `walert secret put ...` in the runbook).
+2. Deploy the staging RPL Workers: their `wrangler.jsonc` already name `rpl-alert-staging` in
+   `tail_consumers`, so the alert Worker must exist first.
+3. Test end to end in staging (below), then the same for production (`rpl-alert`, production's
+   webhook as its `SLACK_WEBHOOK_URL`, deployed before the production Workers).
+4. Set `RPL_SLACK_WEBHOOK_URL` (production's webhook), run the freshness workflow by hand
+   (production, dry run first), then set `RPL_FRESHNESS_SCHEDULE` to `on`. The first scheduled
+   run posts the heartbeat (it has no state yet), which shows the schedule, the secret and the
+   channel work; then every Monday.
 
 ## Testing an alert end to end in staging
 
