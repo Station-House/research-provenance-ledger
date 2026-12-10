@@ -1,0 +1,36 @@
+[
+  {
+    "wallTime": 2400,
+    "cpuTime": 180,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "scriptName": "rpl-publisher",
+    "scriptVersion": {
+      "id": "00000000-0000-4000-8000-000000000000"
+    },
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [
+      {
+        "message": [
+          "rpl-publisher-worker: run: reading the mirror"
+        ],
+        "level": "log",
+        "timestamp": 1796943600005
+      },
+      {
+        "message": [
+          "rpl-publisher-worker: ALERT: 3 consecutive failed runs (alert at 3): receipted entries stay unsealed and can pass P_mmd. Last: transient: fetching the log's checkpoint: timeout"
+        ],
+        "level": "error",
+        "timestamp": 1796943600015
+      }
+    ],
+    "eventTimestamp": 1796943600000,
+    "event": {
+      "cron": "*/10 * * * *",
+      "scheduledTime": 1796943600000
+    }
+  }
+]

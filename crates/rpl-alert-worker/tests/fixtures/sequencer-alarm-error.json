@@ -1,0 +1,27 @@
+[
+  {
+    "wallTime": 40,
+    "cpuTime": 12,
+    "truncated": false,
+    "executionModel": "durableObject",
+    "outcome": "ok",
+    "scriptName": "rpl-log",
+    "entrypoint": "Sequencer",
+    "durableObjectId": "0000000000000000000000000000000000000000000000000000000000000000",
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [
+      {
+        "message": [
+          "production: receipt batch [12, 13) failed; the log stalls until it succeeds: R2 put: 503"
+        ],
+        "level": "error",
+        "timestamp": 1796943600005
+      }
+    ],
+    "eventTimestamp": 1796943600000,
+    "event": {
+      "scheduledTime": "2026-12-10T23:00:00.000Z"
+    }
+  }
+]

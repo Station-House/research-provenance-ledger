@@ -1,0 +1,101 @@
+[
+  {
+    "wallTime": 30,
+    "cpuTime": 2,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "scriptName": "rpl-log",
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [],
+    "eventTimestamp": 1796943600001,
+    "event": {
+      "request": {
+        "url": "https://rpl.example/checkpoint",
+        "method": "GET",
+        "headers": {
+          "user-agent": "rpl-publisher-worker",
+          "authorization": "REDACTED"
+        }
+      },
+      "response": {
+        "status": 200
+      }
+    }
+  },
+  {
+    "wallTime": 30,
+    "cpuTime": 2,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "scriptName": "rpl-log",
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [],
+    "eventTimestamp": 1796943600002,
+    "event": {
+      "request": {
+        "url": "https://rpl.example/tile/0/000",
+        "method": "GET",
+        "headers": {
+          "user-agent": "rpl-publisher-worker",
+          "authorization": "REDACTED"
+        }
+      },
+      "response": {
+        "status": 200
+      }
+    }
+  },
+  {
+    "wallTime": 30,
+    "cpuTime": 2,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "canceled",
+    "scriptName": "rpl-log",
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [],
+    "eventTimestamp": 1796943600003,
+    "event": {
+      "request": {
+        "url": "https://rpl.example/receipt/12",
+        "method": "GET",
+        "headers": {
+          "user-agent": "rpl-publisher-worker",
+          "authorization": "REDACTED"
+        }
+      },
+      "response": {
+        "status": 200
+      }
+    }
+  },
+  {
+    "wallTime": 40,
+    "cpuTime": 12,
+    "truncated": false,
+    "executionModel": "durableObject",
+    "outcome": "ok",
+    "scriptName": "rpl-log",
+    "entrypoint": "Sequencer",
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [
+      {
+        "message": [
+          "production: round closed: size 13"
+        ],
+        "level": "info",
+        "timestamp": 1796943600009
+      }
+    ],
+    "eventTimestamp": 1796943600008,
+    "event": {
+      "scheduledTime": "2026-12-10T23:00:00.008Z"
+    }
+  }
+]

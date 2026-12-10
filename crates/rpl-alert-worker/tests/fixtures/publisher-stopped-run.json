@@ -1,0 +1,29 @@
+[
+  {
+    "wallTime": 2400,
+    "cpuTime": 180,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "scriptName": "rpl-publisher",
+    "scriptVersion": {
+      "id": "00000000-0000-4000-8000-000000000000"
+    },
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [
+      {
+        "message": [
+          "rpl-publisher-worker: STOPPED: the safety latch publisher/stopped is set; nothing runs until an operator has resolved the cause and deleted it. It says: rpl-publisher-worker safety latch; set_at_ms: 1796943000000; scheduled_ms: 1796943000000; error: Safety: the mirror's history: a commit deletes checkpoints/12"
+        ],
+        "level": "error",
+        "timestamp": 1796945400005
+      }
+    ],
+    "eventTimestamp": 1796945400000,
+    "event": {
+      "cron": "*/10 * * * *",
+      "scheduledTime": 1796945400000
+    }
+  }
+]

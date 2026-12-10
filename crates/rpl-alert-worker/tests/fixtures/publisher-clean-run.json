@@ -1,0 +1,36 @@
+[
+  {
+    "wallTime": 2400,
+    "cpuTime": 180,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "scriptName": "rpl-publisher",
+    "scriptVersion": {
+      "id": "00000000-0000-4000-8000-000000000000"
+    },
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [
+      {
+        "message": [
+          "rpl-publisher-worker: sealed: size 13, seal record at 12, mirrored"
+        ],
+        "level": "log",
+        "timestamp": 1796944800005
+      },
+      {
+        "message": [
+          "rpl-publisher-worker: audit: step to size 13 (cycle complete)"
+        ],
+        "level": "log",
+        "timestamp": 1796944800015
+      }
+    ],
+    "eventTimestamp": 1796944800000,
+    "event": {
+      "cron": "*/10 * * * *",
+      "scheduledTime": 1796944800000
+    }
+  }
+]

@@ -1,0 +1,39 @@
+[
+  {
+    "wallTime": 0,
+    "cpuTime": 0,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "scriptName": null,
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [
+      {
+        "message": [
+          "rpl-publisher-worker: ALERT: 3 consecutive failed runs (alert at 3): x"
+        ],
+        "level": "error",
+        "timestamp": 1796943524708
+      },
+      {
+        "message": [
+          "w"
+        ],
+        "level": "warn",
+        "timestamp": 1796943524709
+      }
+    ],
+    "eventTimestamp": 1796943524708,
+    "event": {
+      "request": {
+        "url": "http://127.0.0.1:8850/__scheduled?cron=*/10+*+*+*+*",
+        "method": "GET",
+        "headers": {}
+      },
+      "response": {
+        "status": 200
+      }
+    }
+  }
+]

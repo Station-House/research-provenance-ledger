@@ -1,0 +1,25 @@
+[
+  {
+    "wallTime": 30,
+    "cpuTime": 2,
+    "truncated": false,
+    "executionModel": "durableObject",
+    "outcome": "exceededCpu",
+    "scriptName": "rpl-log",
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [],
+    "eventTimestamp": 1796943600100,
+    "event": {
+      "request": {
+        "url": "https://rpl.example/seal",
+        "method": "POST",
+        "headers": {
+          "user-agent": "rpl-publisher-worker",
+          "authorization": "REDACTED"
+        }
+      }
+    },
+    "entrypoint": "Sequencer"
+  }
+]
