@@ -45,6 +45,7 @@ pub(crate) mod oid {
     pub const CMS_ALGORITHM_PROTECTION: Oid = Oid::new_unwrap("1.2.840.113549.1.9.52");
 
     pub const KP_TIME_STAMPING: Oid = Oid::new_unwrap("1.3.6.1.5.5.7.3.8");
+    pub const ANY_EXTENDED_KEY_USAGE: Oid = Oid::new_unwrap("2.5.29.37.0");
 }
 
 /// The smallest RSA modulus D51 allows, in bits.
@@ -361,6 +362,41 @@ pub(crate) fn signature_algorithm(
             oid: other.to_string(),
         }
         .into()),
+    }
+}
+
+/// The algorithm a pinned issuing CA's `key` signed a certificate with, if allowed: for an RSA
+/// key, `sha256WithRSAEncryption`, `sha384WithRSAEncryption` or `sha512WithRSAEncryption` with
+/// absent or NULL parameters; for a P-384 key, `ecdsa-with-SHA384` with absent parameters.
+/// RSASSA-PSS isn't allowed here: no listed authority's CA signs with it (checked against the
+/// six D61 authorities' tokens, 2026-12-10), so it stays closed until one does.
+pub(crate) fn certificate_signature_algorithm(
+    key: &SignerKey,
+    sig_alg: &AlgorithmIdentifierOwned,
+) -> Option<SignatureAlgorithm> {
+    match (key, sig_alg.oid) {
+        (SignerKey::Rsa(_, bits), o)
+            if matches!(
+                o,
+                oid::SHA256_WITH_RSA | oid::SHA384_WITH_RSA | oid::SHA512_WITH_RSA
+            ) && params_absent_or_null(sig_alg) =>
+        {
+            let hash = match o {
+                oid::SHA256_WITH_RSA => HashAlgorithm::Sha256,
+                oid::SHA384_WITH_RSA => HashAlgorithm::Sha384,
+                _ => HashAlgorithm::Sha512,
+            };
+            Some(SignatureAlgorithm::RsaPkcs1v15 {
+                modulus_bits: *bits,
+                hash,
+            })
+        }
+        (SignerKey::P384(_), oid::ECDSA_WITH_SHA384) if sig_alg.parameters.is_none() => {
+            Some(SignatureAlgorithm::EcdsaP384 {
+                hash: HashAlgorithm::Sha384,
+            })
+        }
+        _ => None,
     }
 }
 

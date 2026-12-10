@@ -111,7 +111,8 @@ pub enum TsaError {
     /// More than one different certificate matches the `SignerIdentifier`.
     #[error("more than one certificate matches the SignerIdentifier")]
     AmbiguousSigner,
-    /// The signer's certificate isn't pinned by any of the given authorities.
+    /// Under [`crate::PinKind::SigningCertificate`]: the signer's certificate isn't pinned by any
+    /// of the given authorities.
     #[error("certificate {} is not pinned by any authority", hex(.cert_sha256))]
     UnpinnedCertificate {
         /// SHA-256 of the signer's certificate (DER).
@@ -149,6 +150,30 @@ pub enum TsaError {
     /// `nonRepudiation`.
     #[error("key usage allows neither digitalSignature nor nonRepudiation")]
     KeyUsage,
+    /// The signer's certificate is a CA (`basicConstraints` with `cA` true), or its
+    /// `basicConstraints` extension is malformed or repeated. A timestamp authority's signing
+    /// certificate is an end-entity certificate (RFC 3161 §2.3).
+    #[error("the signer's certificate: basicConstraints {0}")]
+    SignerBasicConstraints(&'static str),
+    /// Under [`crate::PinKind::IssuingCa`]: no certificate in the token's `certificates` has a
+    /// SHA-256 equal to any authority's pin.
+    #[error("no certificate in the token is a pinned issuing CA")]
+    NoPinnedIssuer,
+    /// Under [`crate::PinKind::IssuingCa`]: the token carries a pinned certificate, but it isn't
+    /// a valid issuer of the signer's certificate. With several pinned certificates in the
+    /// token, the first that fails is reported.
+    #[error("pinned certificate {} is not a valid issuer of the signer's certificate: {error}", hex(.cert_sha256))]
+    Issuer {
+        /// SHA-256 of the pinned certificate (DER).
+        cert_sha256: [u8; 32],
+        /// What it failed.
+        error: IssuerError,
+    },
+    /// Under [`crate::PinKind::IssuingCa`]: valid issuers of the signer's certificate are
+    /// pinned by two different authorities, so the token could count for either. It counts for
+    /// neither (fail closed).
+    #[error("the token's issuing CA is pinned by two different authorities")]
+    AmbiguousAuthority,
     /// `genTime` isn't within the certificate's validity period.
     #[error(
         "genTime {gen_time_ms} ms is outside the certificate validity [{not_before_ms}, {not_after_ms}] ms"
@@ -191,6 +216,54 @@ pub enum TsaError {
     /// The `TimeStampResp` is granted but carries no token.
     #[error("the time-stamp response carries no token")]
     MissingToken,
+}
+
+/// Why a pinned certificate in a token isn't a valid issuer of the signer's certificate, under
+/// [`crate::PinKind::IssuingCa`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum IssuerError {
+    /// Its subject isn't (as DER) the signer certificate's issuer.
+    #[error("its subject is not the signer certificate's issuer")]
+    SubjectMismatch,
+    /// It isn't a CA: `basicConstraints` is absent, malformed, repeated, or has `cA` false.
+    #[error("not a CA: basicConstraints {0}")]
+    NotCa(&'static str),
+    /// Its key usage, present, doesn't include `keyCertSign`, or is malformed or repeated.
+    #[error("its key usage doesn't allow keyCertSign")]
+    KeyUsage,
+    /// Its extended key usage, present, contains neither `id-kp-timeStamping` nor
+    /// `anyExtendedKeyUsage`, or is malformed or repeated (defence in depth: the pin is of a CA
+    /// that may issue timestamping certificates). Its absence and its criticality don't matter.
+    #[error("its extended key usage {0}")]
+    ExtendedKeyUsage(&'static str),
+    /// Its key isn't allowed (D51: RSA-3072 or larger, or P-384).
+    #[error("its key is not allowed: {0}")]
+    Key(Disallowed),
+    /// Its key doesn't decode.
+    #[error("its key is malformed: {0}")]
+    MalformedKey(String),
+    /// The signer certificate's signature algorithm isn't allowed for this issuer's key
+    /// (`sha256`/`sha384`/`sha512WithRSAEncryption` for an RSA key, `ecdsa-with-SHA384` for a
+    /// P-384 key), by dotted OID, or it differs from the certificate's
+    /// `tbsCertificate.signature`.
+    #[error("the signer certificate's signature algorithm {0} is not allowed for this issuer")]
+    SignatureAlgorithm(String),
+    /// The signer certificate's signature doesn't verify under its public key.
+    #[error("the signer certificate's signature does not verify under it")]
+    BadSignature,
+    /// `genTime` isn't within its validity period.
+    #[error(
+        "genTime {gen_time_ms} ms is outside its validity [{not_before_ms}, {not_after_ms}] ms"
+    )]
+    OutsideValidity {
+        /// `genTime`, floored to whole seconds, in Unix milliseconds.
+        gen_time_ms: u64,
+        /// `notBefore` in Unix milliseconds.
+        not_before_ms: u64,
+        /// `notAfter` in Unix milliseconds.
+        not_after_ms: u64,
+    },
 }
 
 impl From<Disallowed> for TsaError {

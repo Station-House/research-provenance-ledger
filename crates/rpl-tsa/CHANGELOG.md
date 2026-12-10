@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.1.2 (2026-12-10)
+
+**Additive API; one stricter verdict.**
+
+- **Issuing-CA pins** (the D56 amendment, `rpl-tlog` genesis format 3): `PinKind`
+  (`SigningCertificate`, `IssuingCa`), `verify_token_with_pin_kind`,
+  `verify_response_with_pin_kind` (`token_from_response` and then `verify_token_with_pin_kind`,
+  so no caller mistakes `verify_response` for a format-3 helper) and
+  `attestations_with_pin_kind`. Under `PinKind::IssuingCa` a token counts for an authority iff a
+  certificate in the token pinned by it directly issued the signer's certificate: its subject is
+  the signer's issuer, it is a CA (`keyCertSign` if it has a key usage), its extended key usage,
+  if it has one, contains `id-kp-timeStamping` or `anyExtendedKeyUsage` (of either criticality;
+  defence in depth against pinning a CA meant for something else, such as a `serverAuth`-only
+  CA: `IssuerError::ExtendedKeyUsage`), its key meets D51, `genTime` is in its validity, and
+  the signer's certificate signature verifies under it with
+  `sha256`/`sha384`/`sha512WithRSAEncryption` or `ecdsa-with-SHA384`. One level only; offline;
+  the issuer must be in the token. New errors: `NoPinnedIssuer`, `Issuer { cert_sha256, error:
+  IssuerError }`, `AmbiguousAuthority` (valid issuers pinned under two names: the token counts
+  for neither). The existing functions keep signing-certificate pins.
+- **Stricter, whatever the pin kind:** the signer's certificate must not be a CA
+  (`basicConstraints` absent or `cA` false; a malformed or repeated extension is refused):
+  `SignerBasicConstraints`. No real authority's leaf is a CA. Verdicts can change, so
+  `VERSION` changes and `rpl-tlog`'s saved scan states from 0.1.1 aren't resumed.
+- Decisions on the build's open questions (the orchestrator's choices, 2026-12-10):
+  - the issuer's extended key usage is checked as above; neither `pathLenConstraint` (two of the
+    six D61 CAs, Certum's and Microsoft's, carry none, and one pinned level makes it vacuous)
+    nor the authority/subject key identifiers (a path-building hint; the signature under the
+    pinned CA's key decides) are required;
+  - `verify_response_with_pin_kind` is added (above);
+  - no RSA-PSS for certificate signatures: none of the six D61 CAs uses it; a CA that needs it
+    needs a decision first;
+  - **planned for the next breaking release (0.2.0):** `TimeAttestation` becomes
+    `#[non_exhaustive]` and records the SHA-256 of the pinned CA that matched (valid at
+    `genTime`) beside the leaf's `cert_sha256`, for CA-rotation telemetry before a retired pin
+    is pruned. Adding the field now would break the struct.
+- Fixtures: TEST-ONLY issuing-CA chains (`tests/fixtures/chain`, P-384 and RSA-3072, with their
+  negative cases and `gen.sh`; among them an expired re-issue of the P-384 CA and CAs with a
+  `serverAuth`, an `anyExtendedKeyUsage` and a `serverAuth`-and-`timeStamping` EKU), and one
+  real token per D61 authority fetched later on 2026-12-10 (`tests/fixtures/samples`), with two
+  more of Microsoft's per-HSM leaves; all verify under the six issuing-CA pins, whose CAs each
+  carry a non-critical `timeStamping` EKU.
+
 ## 0.1.1 (2026-12-10)
 
 **Additive.**

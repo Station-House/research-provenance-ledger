@@ -191,7 +191,7 @@ environment, never from the file.
 ```toml
 log_url = "https://log.example"        # https, or http to localhost / 127.0.0.1 / [::1] only
 origin = "log.example/rpl"             # must be the genesis's origin
-genesis_file = "genesis.bin"           # the log's genesis entry (format 2)
+genesis_file = "genesis.bin"           # the log's genesis entry (format 3, or 2)
 mirror_dir = "mirror"                  # the DirMirror directory
 seal_token_env = "SEAL_TOKEN"          # optional; the variable holding the seal token
 

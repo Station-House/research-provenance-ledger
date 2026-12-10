@@ -51,6 +51,58 @@ those tokens (and the PSS, subject-key-identifier, two-signer, missing-attribute
 `genTime`, and every other negative case in `tests/negative.rs`) itself, writing the DER by hand
 and signing with the `.pk8` keys.
 
+## `chain/`: TEST-ONLY issuing-CA chains
+
+**Every certificate and key in `chain/` is a throwaway test fixture**, made with OpenSSL by
+[`chain/gen.sh`](chain/gen.sh) (extensions in [`chain/chain.cnf`](chain/chain.cnf)); every
+subject says `TEST-ONLY`. Only the three leaf keys the tests sign tokens with are kept
+(`leaf-p384.pk8`, `leaf-rsa3072.pk8`, `leaf-rsa2048.pk8`); the CA keys are deleted. All are valid
+2026-01-01 to 2036-01-01 unless noted. The tests build every token themselves
+(`tests/common/mod.rs`) and hash the committed certificates, so regenerating needs no other
+change:
+
+```sh
+crates/rpl-tsa/tests/fixtures/chain/gen.sh
+```
+
+| File | What |
+| --- | --- |
+| `root.cer` | P-384 root; issues the CAs below |
+| `ca-p384.cer` | Pinned issuing CA, P-384 (`ecdsa-with-SHA384`) |
+| `ca-rsa3072.cer` | Pinned issuing CA, RSA-3072 |
+| `ca-p384-reissued.cer` | `ca-p384`'s subject and key in another certificate (a token matching two authorities) |
+| `ca-p384-reissued-expired.cer` | The same, valid only in 2020 (two authorities are refused before the validity filter) |
+| `ca-sibling.cer` | `ca-p384`'s subject with another key (the pinned CA's sibling) |
+| `ca-other.cer` | Another CA, never pinned |
+| `ca-expired.cer` | A CA valid only in 2020 |
+| `ca-rsa2048.cer` | A CA with an RSA-2048 key |
+| `not-ca.cer` | `basicConstraints` `cA` false (with `keyCertSign`) |
+| `ca-no-bc.cer` | No `basicConstraints` |
+| `ca-no-certsign.cer` | `cA` true, key usage without `keyCertSign` |
+| `ca-eku-server.cer` | A CA whose extended key usage is `serverAuth` only (not a timestamping CA) |
+| `ca-eku-any.cer` | A CA whose extended key usage is `anyExtendedKeyUsage` (non-critical) |
+| `ca-eku-tsa.cer` | A CA whose extended key usage is `serverAuth` and `timeStamping` (critical) |
+| `subca.cer` | A CA issued by `ca-p384` (a two-level chain) |
+| `leaf-p384.{cer,pk8}` | Valid: P-384 leaf, critical `timeStamping` EKU, by `ca-p384` |
+| `leaf-rsa3072.{cer,pk8}` | Valid: RSA-3072 leaf by `ca-rsa3072` (`sha256WithRSAEncryption`) |
+| `leaf-sha512.cer` | Valid: `leaf-p384`'s key, by `ca-rsa3072` with `sha512WithRSAEncryption` |
+| `leaf-no-bc.cer` | Valid: no `basicConstraints` |
+| `leaf-ecdsa-sha256.cer` | Rejected: `ca-p384` signed it with `ecdsa-with-SHA256` |
+| `leaf-no-eku.cer`, `leaf-eku-noncritical.cer`, `leaf-eku-extra.cer` | Rejected: no EKU; not critical; adds `codeSigning` |
+| `leaf-ca.cer` | Rejected: a CA (`cA` true) with the timestamping EKU |
+| `leaf-rsa2048.{cer,pk8}` | Rejected: RSA-2048 |
+| `leaf-expired.cer` | Rejected: valid only in 2020 |
+| `leaf-sibling.cer`, `leaf-other.cer` | Rejected: issued by `ca-sibling`; by `ca-other` |
+| `leaf-under-expired-ca.cer`, `leaf-under-weak-ca.cer`, `leaf-under-not-ca.cer`, `leaf-under-no-bc.cer`, `leaf-under-no-certsign.cer` | Rejected: issued by the CA of that name |
+| `leaf-under-eku-server.cer` | Rejected: issued by `ca-eku-server` |
+| `leaf-under-eku-any.cer`, `leaf-under-eku-tsa.cer` | Valid: issued by `ca-eku-any`; by `ca-eku-tsa` |
+| `leaf-two-level.cer` | Rejected under `ca-p384`: issued by `subca` |
+
+Every P-384 leaf shares `leaf-p384`'s key, and the tests sign with it as whichever certificate
+the case needs. A leaf whose signature doesn't verify is `leaf-p384` with one bit flipped, and a
+leaf whose outer `signatureAlgorithm` differs from its `tbsCertificate.signature` is `leaf-sha512`
+or `leaf-p384` with that field rewritten, both built in `tests/ca_pins.rs`.
+
 ## `public/`: real public authorities
 
 One `TimeStampResp` from each public RFC 3161 authority that answered, fetched on 2026-12-10
@@ -82,8 +134,34 @@ file.
 | `apple` | `http://timestamp.apple.com/ts01` | Timestamp Signer MR02 | RSA-2048, PKCS#1 v1.5, SHA-1 | **no** (RSA-2048) | 2026-11-27 – 2027-01-08 | `e5c45cfb0b0fa0c4b80da6ecf8818b56ab7abfc7143fb667f425714855c8c4fb` |
 | `sslcom` | `http://ts.ssl.com` | SSL.com Timestamping Unit 2026 E1 | ECDSA P-256, SHA-256 | **no** (P-256) | 2026-06-12 – 2036-06-09 | `574fea17aafa5e7c6a2b9b08c998b1735e450b3873ca44e6a24ca0930e63f3b0` |
 
+The six D61 authorities' tokens all carry the certificate that issued their signing
+certificate, and `tests/public_tsa.rs` also pins them by it (`PinKind::IssuingCa`, genesis
+format 3):
+
+| Name | Issuing CA (subject CN) | Key | Issuing CA SHA-256 |
+| --- | --- | --- | --- |
+| `digicert` | DigiCert Trusted G4 TimeStamping RSA4096 SHA256 2025 CA1 | RSA-4096 | `ca0b1554ecd901ea19dcad8749e9f2648c8d6dfcea1add9d2c2109415bb82ccd` |
+| `sectigo` (and `entrust`) | Sectigo Public Time Stamping CA R41 | RSA-4096 | `38b52fe70bdde4ecf34d77498d7cbfe48efd83294dca04de01868f7735d2db79` |
+| `globalsign` | GlobalSign Offline R45 Timestamping CA 2025 | RSA-4096 | `52373a21b95b5e6de12a2bcf0ffb7d6a633b4caad725f64f6236fbe989dbc29e` |
+| `microsoft` | Microsoft Public RSA Timestamping CA 2020 | RSA-4096 | `36e731cfa9bfd69dafb643809f6dec500902f7197daeaad86ea0159a2268a2b8` |
+| `certum` | Certum Timestamping 2021 CA | RSA-4096 | `f882effc16de28d508c092e35825b00242cf963071c279ef09310d9d95784b35` |
+| `identrust` | TrustID Timestamping CA 6 | RSA-4096 | `33543a2cb830cc879ec1fe9270607e329ff9ae120ba9d8fc2cdb5bfafbd641b3` |
+
+Each CA signed its leaf with `sha256WithRSAEncryption` (DigiCert, IdenTrust) or
+`sha384WithRSAEncryption` (the others); none uses RSA-PSS.
+
 `http://rfc3161timestamp.globalsign.com/advanced` answered with the same certificate as
 `globalsign`, so only one is kept. `https://freetsa.org/tsr` answered HTTP 500 and
 `http://tsa.swisssign.net` a redirect, so neither has a fixture. Every committed token also
 verifies with `openssl ts -verify -partial_chain`, given its signing certificate as the trust
 anchor.
+
+## `samples/`: more real tokens from the six D61 authorities
+
+One response from each of DigiCert, Sectigo, GlobalSign, Microsoft, Certum and IdenTrust (two
+from Microsoft, whose responses came from two more per-HSM leaves than `public/microsoft.tsr`),
+picked from six requests per authority made later on 2026-12-10 (UTC) with
+[`samples/request.tsq`](samples/request.tsq): SHA-256 over 32 random bytes, `certReq`, no nonce.
+Every one of the 36 responses carried its issuing CA and verified under the six issuing-CA pins
+in `tests/public_tsa.rs`; the committed ones are the first of each authority's six and
+Microsoft's third. The tests check their imprint against that request.

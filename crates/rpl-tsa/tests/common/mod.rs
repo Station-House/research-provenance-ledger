@@ -39,6 +39,16 @@ pub fn sha256(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
 }
 
+/// A file in `tests/fixtures/chain` (the TEST-ONLY issuing-CA fixtures).
+pub fn chain(name: &str) -> Vec<u8> {
+    fixture(&format!("chain/{name}"))
+}
+
+/// A certificate in `tests/fixtures/chain`, by name without `.cer`.
+pub fn chain_cert(name: &str) -> Vec<u8> {
+    chain(&format!("{name}.cer"))
+}
+
 /// The pin of a local certificate.
 pub fn pin(name: &str) -> (String, [u8; 32]) {
     (name.to_owned(), sha256(&local(&format!("{name}.cer"))))
@@ -165,6 +175,24 @@ pub enum Key {
 impl Key {
     pub fn p384(name: &str) -> Self {
         Self::P384(p384::ecdsa::SigningKey::from_pkcs8_der(&local(&format!("{name}.pk8"))).unwrap())
+    }
+
+    /// A key from `tests/fixtures/chain` (`leaf-p384`).
+    pub fn chain_p384(name: &str) -> Self {
+        Self::P384(p384::ecdsa::SigningKey::from_pkcs8_der(&chain(&format!("{name}.pk8"))).unwrap())
+    }
+
+    /// An RSA key from `tests/fixtures/chain` (`leaf-rsa3072`, `leaf-rsa2048`).
+    pub fn chain_rsa(name: &str, pss: bool) -> Self {
+        let k = <rsa::PrivateKey as rsa::pkcs8::DecodePrivateKey>::from_pkcs8_der(&chain(
+            &format!("{name}.pk8"),
+        ))
+        .unwrap();
+        if pss {
+            Self::RsaPss(k)
+        } else {
+            Self::RsaPkcs1(k)
+        }
     }
 
     pub fn rsa(name: &str, pss: bool) -> Self {
@@ -299,6 +327,16 @@ impl Signer {
             unsorted_attrs: false,
             unsigned_attrs: None,
             version: None,
+        }
+    }
+}
+
+impl Signer {
+    /// A signer whose certificate is `cert` (DER), with the defaults of [`Signer::new`].
+    pub fn with_cert(key: Key, cert: Vec<u8>) -> Self {
+        Self {
+            cert,
+            ..Self::new(key, "p384")
         }
     }
 }

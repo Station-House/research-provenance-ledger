@@ -107,7 +107,8 @@ pub(crate) struct ContentInfo {
 ///
 /// DER sorts a SET OF, but most public authorities send their certificates in chain order (8 of
 /// the 11 tokens in `tests/fixtures/public`). The certificates aren't signed (the signer's is
-/// bound by the `signingCertificate` attribute and the pin), so their order is tolerated: they
+/// bound by the `signingCertificate` attribute and its pin or its pinned issuer's signature; an
+/// issuing CA by its pin), so their order is tolerated: they
 /// decode as a bounded SEQUENCE OF under the same tag, which keeps the strict re-encoding check
 /// exact for everything else. Each is kept as an opaque value; [`crate::verify`] decodes the
 /// `Certificate` choices (SEQUENCE) strictly and ignores the other `CertificateChoices`.

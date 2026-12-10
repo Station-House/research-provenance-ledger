@@ -43,8 +43,15 @@ fn vector_key(alg: Algorithm) -> SigningKey {
 const VECTOR_ORIGIN: &str = "example.org/rpl-vector-log";
 
 /// The wire vector's genesis: the code-1 vector key, the timestamp-authority phase with three
-/// authorities, no witnesses.
+/// authorities, no witnesses. In format 2, as the vector was made before format 3 (0.6.0);
+/// `Genesis::new` encodes format 3, which differs only in the format byte.
 fn vector_genesis() -> Genesis {
+    let mut bytes = vector_params_genesis().to_bytes();
+    bytes[0] = rpl_tlog::genesis::GENESIS_FORMAT;
+    Genesis::from_bytes(&bytes).unwrap()
+}
+
+fn vector_params_genesis() -> Genesis {
     Genesis::new(GenesisParams {
         origin: VECTOR_ORIGIN.into(),
         log_keys: vec![vector_key(CODE1).public_key().clone()],

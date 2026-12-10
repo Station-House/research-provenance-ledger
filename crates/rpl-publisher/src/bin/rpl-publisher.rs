@@ -72,7 +72,7 @@ struct FileConfig {
     log_url: String,
     /// The log's origin; must be the genesis's.
     origin: String,
-    /// The genesis entry's bytes (format 2).
+    /// The genesis entry's bytes (format 3, or 2).
     genesis_file: PathBuf,
     /// The mirror directory (`DirMirror`).
     mirror_dir: PathBuf,

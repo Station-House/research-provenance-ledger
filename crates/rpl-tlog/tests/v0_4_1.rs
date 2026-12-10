@@ -47,8 +47,8 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-fn tsa_genesis(key: &SigningKey, origin: &str) -> Genesis {
-    Genesis::new(GenesisParams {
+fn tsa_params(key: &SigningKey, origin: &str) -> GenesisParams {
+    GenesisParams {
         origin: origin.into(),
         log_keys: vec![key.public_key().clone()],
         witnesses: vec![],
@@ -56,8 +56,19 @@ fn tsa_genesis(key: &SigningKey, origin: &str) -> Genesis {
         timestamp_authorities: tsa::authorities(),
         k_tsa: 3,
         bootstrap: BootstrapPhase::TimestampAuthority,
+    }
+}
+
+fn tsa_genesis(key: &SigningKey, origin: &str) -> Genesis {
+    Genesis::new(tsa_params(key, origin)).unwrap()
+}
+
+/// A format-2 genesis (signing-certificate pins), as the seal-record vector was made under.
+fn legacy_tsa_genesis(key: &SigningKey, origin: &str) -> Genesis {
+    tsa::legacy_genesis(GenesisParams {
+        timestamp_authorities: tsa::legacy_authorities(),
+        ..tsa_params(key, origin)
     })
-    .unwrap()
 }
 
 /// A log in the timestamp-authority phase (code-3 key, the fixture authorities `tsa-a` to
@@ -594,16 +605,22 @@ const VECTOR_ORIGIN: &str = "example.org/rpl-vector-log";
 
 #[test]
 fn seal_record_test_vector() {
+    // Made before format 3 (rpl-tlog 0.6.0), and still byte-identical: a format-2 genesis, and
+    // tokens carrying only their (pinned) signing certificate.
     let key = vector_key();
-    let genesis = tsa_genesis(&key, VECTOR_ORIGIN);
+    let genesis = legacy_tsa_genesis(&key, VECTOR_ORIGIN);
     let policy = WitnessPolicy::from_genesis(&genesis).unwrap();
     let mut log = MemLog::new(VECTOR_ORIGIN);
     log.append(genesis.as_bytes());
     log.append(b"rpl seal vector entry 1");
     log.append(b"rpl seal vector entry 2");
     let s = log.checkpoint_at(3);
+    let imprint = rpl_tlog::rpl_tsa::checkpoint_imprint(&s.origin, s.size, &s.root.0);
     let request = SealRequest {
-        tokens: World::tokens(&s, &[("a", 3), ("b", 1), ("d2", 2)]),
+        tokens: [("a", 3), ("b", 1), ("d2", 2)]
+            .iter()
+            .map(|(cert, dt)| tsa::legacy_token(cert, &imprint, T0 + dt))
+            .collect(),
         checkpoint: s.clone(),
     };
     // Signed deterministically (sign_deterministic), so an independent implementation can

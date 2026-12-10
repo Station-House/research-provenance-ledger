@@ -82,8 +82,16 @@ fn check_vector_file(name: &str, got: &str) {
 }
 
 /// The fixed genesis of the vectors: the code-1 vector key and a code-3 key, three `subtree/v1`
-/// witnesses (`k = 2`), three timestamp authorities (`k_tsa = 3`), witnessed phase.
+/// witnesses (`k = 2`), three timestamp authorities (`k_tsa = 3`), witnessed phase. In format 2
+/// (signing-certificate pins), as these vectors were made before format 3 (0.6.0);
+/// `Genesis::new` encodes format 3, which differs only in the format byte.
 fn vector_genesis() -> Genesis {
+    let mut bytes = vector_params_genesis().to_bytes();
+    bytes[0] = rpl_tlog::genesis::GENESIS_FORMAT;
+    Genesis::from_bytes(&bytes).unwrap()
+}
+
+fn vector_params_genesis() -> Genesis {
     Genesis::new(GenesisParams {
         origin: "example.org/rpl-vector-log".into(),
         log_keys: vec![
@@ -174,7 +182,7 @@ fn genesis_strict_decoding() {
         Err(GenesisError::TrailingBytes)
     );
     // A wrong format byte, including the retired format 1.
-    for format in [0u8, 1, 3, 0xff] {
+    for format in [0u8, 1, 4, 0xff] {
         let mut wrong = bytes.clone();
         wrong[0] = format;
         assert_eq!(
@@ -1333,7 +1341,8 @@ fn bindings_separate_signature_spaces() {
         Err(ReceiptError::MissingLogSignature)
     ));
 
-    // from_genesis is from_parts with RPL's binding: the same policy opens the same notes.
+    // from_genesis is from_parts with RPL's binding (and the genesis's pin kind): the same
+    // policy opens the same notes.
     let keys = TestKeys::new(ORIGIN, 3, 121);
     let g = keys.genesis(2);
     let p = g.params();
@@ -1346,12 +1355,14 @@ fn bindings_separate_signature_spaces() {
         p.k_tsa,
         p.bootstrap,
     )
-    .unwrap();
+    .unwrap()
+    .with_tsa_pin_kind(g.tsa_pin_kind());
     let note = keys.note(2, &log_of(ORIGIN, &[7]).checkpoint(), &[0, 1], 5_000);
     assert_eq!(
         by_parts.open(&note).unwrap(),
         keys.policy(2).open(&note).unwrap()
     );
+    assert_eq!(by_parts.policy_digest(), keys.policy(2).policy_digest());
 }
 
 #[test]

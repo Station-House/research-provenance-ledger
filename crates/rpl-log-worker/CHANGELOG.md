@@ -2,6 +2,18 @@
 
 Earlier versions are recorded in the repository's history and SPEC §7.1's import bullet.
 
+## 0.4.1 (2026-12-10)
+
+### Changed
+
+- Builds on `rpl-tlog` 0.6.0: `POST /seal` verifies tokens under the genesis's pin kind, so a
+  format-3 genesis counts a token through its issuing CA (carried in the token) and a format-2
+  genesis, as before, through its signing certificate. No code change in this crate.
+- The committed build-only `genesis.dev.bin` is regenerated as format 3 (`genesis.dev.json`'s
+  authorities now `ca_pins`, `rpl-ops` 0.2.0); only its format byte changed.
+- **TEST-ONLY:** `scripts/e2e.sh` is unchanged; `rpl-ops dev-setup --test-only-tsa-dir` now pins
+  the fixture authorities' issuing CAs, and the tokens the tests mint carry them.
+
 ## 0.4.0 (2026-12-10)
 
 A genesis with any number of log keys, and failover to a standby key (SPEC D61). **Behaviour

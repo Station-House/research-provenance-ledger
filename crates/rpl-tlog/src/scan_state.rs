@@ -20,7 +20,8 @@
 //!   ([`scan_state_verifier`]: this crate's and `rpl-tsa`'s versions) and
 //!   [`SealScanner::resume`](crate::SealScanner::resume) refuses another's ([`SealError::ScanStateMismatch`]);
 //! - the policy is the same: another set of log keys, timestamp authorities or pins (a pin
-//!   distrusted locally, say), or another `k_tsa` can change a verdict just as well. The state
+//!   distrusted locally, say), another pin kind (issuing CAs or signing certificates), or another
+//!   `k_tsa` can change a verdict just as well. The state
 //!   records [`WitnessPolicy::policy_digest`](crate::WitnessPolicy::policy_digest) and
 //!   [`SealScanner::resume`](crate::SealScanner::resume) refuses a policy with another
 //!   ([`SealError::ScanStatePolicyMismatch`]).

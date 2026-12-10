@@ -21,10 +21,10 @@
 //!   genesis (the timestamp-authority phase with three placeholder authorities) and the Worker's
 //!   `.dev.vars` (`LOG_SIGNING_KEY`, and random `SUBMIT_TOKEN` and `SEAL_TOKEN`), in
 //!   `<dir>/.dev/` and `<dir>/.dev.vars`. None of these files may be committed. **TEST-ONLY:**
-//!   with `--test-only-tsa-dir <dir>`, the dev genesis instead pins the certificates `<dir>/*.cer`
-//!   (the TEST-ONLY fixture authorities in `crates/rpl-tlog/tests/fixtures/tsa`), so a local
-//!   Worker accepts seal records with tokens signed by their committed keys; see
-//!   `test_only_tsas`. Nothing else in this tool reads test material. **TEST-ONLY:** with
+//!   with `--test-only-tsa-dir <dir>`, the dev genesis instead pins the issuing CAs
+//!   `<dir>/ca/*.cer` of the TEST-ONLY fixture authorities in
+//!   `crates/rpl-tlog/tests/fixtures/tsa`, so a local Worker accepts seal records with tokens
+//!   signed by their committed keys; see `test_only_tsas`. Nothing else in this tool reads test material. **TEST-ONLY:** with
 //!   `--test-only-standby-key`, the dev genesis pins a second, standby log key after the active
 //!   one (as D61's genesis does), and `<dir>/.dev/test-only-standby.vars` (mode 0600) is a
 //!   complete `.dev.vars` with the standby key as `LOG_SIGNING_KEY` and the same tokens, so the
@@ -359,6 +359,10 @@ fn print_genesis(genesis: &Genesis, out: &Path) {
         out.display()
     );
     println!("origin: {}", genesis.origin());
+    println!(
+        "format: {} (timestamp authorities pinned by issuing CA)",
+        genesis.format()
+    );
     println!("pin: {}", encode_hex(&genesis.pin().0));
     println!("pin_base64: {}", BASE64_STANDARD.encode(genesis.pin().0));
 }
@@ -413,16 +417,17 @@ fn dev_config_origin(dir: &Path) -> Result<String, String> {
         .ok_or_else(|| format!("{}: no \"origin\" string", path.display()))
 }
 
-/// **TEST-ONLY.** The authorities pinned by the certificates `<dir>/*.cer`, for a local dev
-/// genesis: one authority per file stem with its trailing digits removed (so `d.cer` and
-/// `d2.cer` are one authority with two pins, as in the fixtures), named
+/// **TEST-ONLY.** The authorities pinned by the issuing-CA certificates `<dir>/ca/*.cer`, for a
+/// local dev genesis (format 3): one authority per file stem with its trailing digits removed
+/// (so `ca/d.cer` and `ca/d2.cer` are one authority with two pins, as in the fixtures), named
 /// `test-only-tsa-<stem>`, in name order, each pin the SHA-256 of the file's bytes.
 ///
 /// # Errors
 ///
-/// A message if the directory or one of its entries can't be read, a `*.cer` entry isn't a
+/// A message if `<dir>/ca` or one of its entries can't be read, a `*.cer` entry isn't a
 /// regular file, or it holds no certificate.
 fn test_only_tsas(dir: &Path) -> Result<Vec<params::TsaJson>, String> {
+    let dir = &dir.join("ca");
     let mut files: Vec<PathBuf> = Vec::new();
     for entry in fs::read_dir(dir).map_err(io_err(dir))? {
         let path = entry.map_err(io_err(dir))?.path();
@@ -455,7 +460,7 @@ fn test_only_tsas(dir: &Path) -> Result<Vec<params::TsaJson>, String> {
     }
     Ok(groups
         .into_iter()
-        .map(|(name, pins)| params::TsaJson { name, pins })
+        .map(|(name, ca_pins)| params::TsaJson { name, ca_pins })
         .collect())
 }
 
@@ -564,8 +569,8 @@ fn dev_setup(
     }
     if test_only_tsa_dir.is_some() {
         println!(
-            "TEST-ONLY: the dev genesis pins the TEST-ONLY authorities {:?}; never use it for a \
-             real log",
+            "TEST-ONLY: the dev genesis pins the TEST-ONLY authorities {:?} by their issuing CAs; \
+             never use it for a real log",
             genesis
                 .timestamp_authorities()
                 .iter()
@@ -893,18 +898,32 @@ mod tests {
             ]
         );
         assert_eq!(genesis.k_tsa(), 3);
-        let a = fs::read(fixtures.join("a.cer")).unwrap();
+        assert_eq!(genesis.format(), 3);
+        // The pins are the issuing CAs', not the signing certificates'.
+        let ca = fs::read(fixtures.join("ca/a.cer")).unwrap();
         assert_eq!(
             genesis.timestamp_authorities()[0].pins[0],
-            <[u8; 32]>::from(Sha256::digest(&a))
+            <[u8; 32]>::from(Sha256::digest(&ca))
         );
-        // A directory without certificates fails before anything is written.
+        let leaf = fs::read(fixtures.join("a.cer")).unwrap();
+        assert!(
+            genesis
+                .timestamp_authorities()
+                .iter()
+                .all(|t| !t.pins.contains(&Sha256::digest(&leaf).into()))
+        );
+        // A directory without a ca/ directory, or without certificates in it, fails before
+        // anything is written.
         let empty = tmp_dir("dev-setup-tsa-empty");
+        let err = dev_setup(&empty, Some("x.example/log"), Some(&empty), false, false).unwrap_err();
+        assert!(err.contains("ca"), "{err}");
+        assert!(!empty.join(".dev").exists());
+        fs::create_dir(empty.join("ca")).unwrap();
         let err = dev_setup(&empty, Some("x.example/log"), Some(&empty), false, false).unwrap_err();
         assert!(err.contains("no *.cer"), "{err}");
         assert!(!empty.join(".dev").exists());
         // A *.cer that isn't a file is refused, not skipped.
-        fs::create_dir(empty.join("x.cer")).unwrap();
+        fs::create_dir(empty.join("ca/x.cer")).unwrap();
         let err = dev_setup(&empty, Some("x.example/log"), Some(&empty), false, false).unwrap_err();
         assert!(err.contains("not a regular file"), "{err}");
         assert!(!empty.join(".dev").exists());

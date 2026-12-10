@@ -16,7 +16,7 @@ use rpl_tlog::{
     Checkpoint, Genesis, GenesisParams, SealRequest,
     memlog::MemLog,
     rpl_sig::Algorithm,
-    rpl_tsa::{TsaError, checkpoint_imprint, verify_token},
+    rpl_tsa::{TsaError, checkpoint_imprint, verify_token_with_pin_kind},
 };
 
 fn sealed(
@@ -153,11 +153,9 @@ async fn a_failing_authority_is_recorded_and_the_others_seal() {
         (TsaMode::WrongImprint, |f| {
             matches!(f, AuthorityFailure::Invalid(TsaError::ImprintMismatch))
         }),
+        // Another authority's token: its issuing CA isn't one of this authority's pins.
         (TsaMode::Unpinned, |f| {
-            matches!(
-                f,
-                AuthorityFailure::Invalid(TsaError::UnpinnedCertificate { .. })
-            )
+            matches!(f, AuthorityFailure::Invalid(TsaError::NoPinnedIssuer))
         }),
         (TsaMode::Status(500), |f| {
             matches!(f, AuthorityFailure::Status(500))
@@ -230,7 +228,15 @@ fn fetched(
         .iter()
         .find(|t| t.name == name)
         .unwrap();
-    let attestation = verify_token(&token, &imprint, core::slice::from_ref(pinned), None).unwrap();
+    let attestation = verify_token_with_pin_kind(
+        &token,
+        &imprint,
+        core::slice::from_ref(pinned),
+        world.genesis.tsa_pin_kind(),
+        None,
+        &[],
+    )
+    .unwrap();
     FetchedToken {
         authority: name.into(),
         token,

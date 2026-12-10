@@ -15,16 +15,30 @@ pass on 1.88.0).
 - **A token attests the SHA-256 of the canonical checkpoint text** `<origin>\n<size>\n<base64(root)>\n`:
   the first three lines of the checkpoint note, without extension lines or signatures
   (`checkpoint_text`, `checkpoint_imprint`).
-- **Authorities are pinned by the SHA-256 of their signing certificates** (DER), as the genesis
-  lists them. The pins are the trust anchor: there is **no path validation** to a root store and
-  **no revocation checking**. An authority may carry up to 4 pins, so a certificate rotation can
-  be staged; a token counts for it if its signing certificate matches any of them, and the
-  authority counts **once, by name**. No pin may appear under two names
-  (`validate_authorities`). When an authority rotates to a certificate that isn't pinned, its
-  tokens stop verifying until a pin is added, which in the ledger is a `ParamChange` to
-  `P_tsa_list` (SPEC §7.5). Public authorities rotate often (see the fixtures table: one public
-  signing certificate is valid for six weeks). `rpl-tlog`'s genesis (format 2, D56) lists one
-  to four pins per authority, so a rotation can be pinned ahead of time.
+- **Authorities are pinned by the SHA-256 of certificates** (DER), as the genesis lists them,
+  of one of two kinds (`PinKind`): their **issuing CAs** (`PinKind::IssuingCa`, `rpl-tlog`'s
+  genesis format 3) or their **signing certificates** (`PinKind::SigningCertificate`, D56,
+  genesis format 2; the kind `verify_token`, `verify_response` and `attestations` use). The pins
+  are the trust anchor: there is **no path validation** to a root store and **no revocation
+  checking**. An authority may carry up to 4 pins, so a rotation can be staged; a token counts
+  for it if it matches any of them, and the authority counts **once, by name**. No pin may
+  appear under two names (`validate_authorities`). When an authority moves to a certificate
+  that isn't pinned, its tokens stop verifying until a pin is added, which in the ledger is a
+  `ParamChange` to `P_tsa_list` (SPEC §7.5). Signing certificates rotate often (see the fixtures
+  table: one public signing certificate is valid for six weeks, and Microsoft serves several
+  per-HSM leaves at once), so the ledger pins issuing CAs.
+- **Issuing-CA pins** (accepted practice: RFC 3161 §2.3 with chain validation, as Sigstore's
+  timestamp verification does, cut to one pinned level). A token counts for an authority iff
+  every other check passes and: the certificate the `SignerInfo` identifies (`S`) is a
+  timestamping leaf (critical EKU of exactly `id-kp-timeStamping`, not a CA, RSA-3072+ or P-384,
+  `genTime` in its validity); and the token's own certificates carry a CA certificate `I`
+  pinned by the authority, with `I`'s subject equal to `S`'s issuer, `cA` true (and
+  `keyCertSign` if it has a key usage), `id-kp-timeStamping` or `anyExtendedKeyUsage` in its
+  extended key usage if it has one, an RSA-3072+ or P-384 key, `genTime` in its validity,
+  and `S`'s signature verifying under `I`'s key with `sha256`/`sha384`/`sha512WithRSAEncryption`
+  or `ecdsa-with-SHA384`. `S` must be issued directly by `I`. Every leaf constraint applies to
+  `S`, never to another certificate in the token (the lesson of CVE-2026-39984). A token whose
+  valid issuers are pinned under two names counts for neither (`AmbiguousAuthority`).
 - **Algorithms (D51):** RSA with a modulus of at least 3072 bits (PKCS#1 v1.5 or PSS) with
   SHA-256, SHA-384 or SHA-512, or ECDSA P-384 with SHA-384 or SHA-512. Everything else
   (RSA-2048, P-256, SHA-1, Ed25519, …) is a `Disallowed` error naming what was found. RSA keys
@@ -42,12 +56,18 @@ let req: Vec<u8> = TimeStampRequest::for_checkpoint(origin, size, &root, Some(no
 // Response → token (the ledger logs the token, not the response).
 let token: Vec<u8> = token_from_response(&response_der)?;
 
-// One token.
-let att: TimeAttestation =
-    verify_token(&token, &checkpoint_imprint(origin, size, &root), &authorities, Some(&nonce))?;
+// One token, under issuing-CA pins (or `verify_token` for signing-certificate pins).
+let att: TimeAttestation = verify_token_with_pin_kind(
+    &token,
+    &checkpoint_imprint(origin, size, &root),
+    &authorities,
+    PinKind::IssuingCa,
+    Some(&nonce),
+    &[],
+)?;
 
 // A checkpoint's tokens: one attestation per distinct authority, plus the failures.
-let (atts, errors) = attestations(&tokens, &imprint, &authorities);
+let (atts, errors) = attestations_with_pin_kind(&tokens, &imprint, &authorities, PinKind::IssuingCa);
 ```
 
 `authorities` is any slice of `PinnedAuthority` (implemented for `(name, [u8; 32])` and
@@ -55,8 +75,9 @@ let (atts, errors) = attestations(&tokens, &imprint, &authorities);
 `TimeAttestation` carries the authority's index and name, `gen_time_ms` (`genTime` floored to
 whole seconds, in Unix milliseconds), the serial number, policy, signature algorithm and key
 size, certificate hash, and the recorded-but-unchecked accuracy, `tsa` name, nonce and ordering.
-`verify_token_with_certificates` accepts the signer's certificate out of band, for tokens issued
-without `certReq`.
+`verify_response_with_pin_kind` is `token_from_response` followed by `verify_token_with_pin_kind`
+(`verify_response` keeps signing-certificate pins). `verify_token_with_certificates` accepts the signer's certificate out of band, for tokens issued
+without `certReq` (under issuing-CA pins the pinned CA must still be in the token).
 
 The full verification checklist is in the crate documentation (`src/lib.rs`).
 
@@ -82,7 +103,7 @@ tolerated, because neither lets anyone change signed bytes unnoticed:
 
 - the `SignedData` `certificates` SET may be in any order (8 of the 11 public tokens send chain
   order); the certificates aren't signed, and the signer's is bound by `signingCertificate` and
-  the pin;
+  its pin (or the pinned issuer's signature on it), an issuing CA by its pin;
 - a `TSTInfo` extension may encode `critical` FALSE explicitly (Sectigo's qualified TSA does);
   the `TSTInfo` is signed as transmitted.
 
@@ -97,21 +118,31 @@ or `trailerField` 1, `ESSCertIDv2` SHA-256, `ordering` FALSE) and out-of-order S
   certificate rejected), plus tokens the tests build and sign themselves for the cases OpenSSL
   won't produce; every negative case of the verification checklist; `genTime` floors.
 - `tests/public_tsa.rs`: one token from each of eleven real public authorities, pinned; the
-  D51-compliant ones verify and the others are rejected with the algorithm error.
+  D51-compliant ones verify and the others are rejected with the algorithm error. Then the six
+  D61 authorities pinned by issuing CA, over those tokens and one more each fetched later the
+  same day (with all three of Microsoft's per-HSM leaves seen): each verifies, carries its CA,
+  and fails under a leaf pin or another authority's CA.
+- `tests/ca_pins.rs`: issuing-CA pins over TEST-ONLY chains (P-384 and RSA-3072): every leaf
+  rejection (no, non-critical or extra EKU, a CA leaf, a weak key, expired), every issuer
+  rejection (unpinned, the pinned CA's sibling, a bad signature, an expired, weak or non-CA
+  issuer, a disallowed certificate-signature algorithm), a two-level chain, the CVE-2026-39984
+  shape (a decoy certificate in the token that passes where the signer's fails), and a token
+  matching two authorities.
 - `tests/negative.rs`: every other rejection branch (RSA-PSS parameters and their explicit
   DEFAULTs, algorithm mismatches, `CMSAlgorithmProtection`, `issuerSerial`, signed-attribute and
   `TSTInfo` errors, `SignerCount(0)`, an ambiguous signer), several pins per authority, the
   authority-list rules, and the input limits.
 - `tests/fuzz.rs`: every truncation of valid tokens and responses, and a bit flip at every byte
-  of the local tokens (every 7th byte of three public tokens); nothing panics, and a mutated
-  token either fails or yields exactly the original attestation.
+  of the local tokens (every 7th byte of three public tokens), under signing-certificate and
+  issuing-CA pins; nothing panics, and a mutated token either fails or yields exactly the
+  original attestation.
 
 Fixtures and their regeneration commands: [`tests/fixtures/README.md`](tests/fixtures/README.md).
 
 ## Dependencies
 
 RustCrypto: `x509-cert`, `der`, `spki`, `rsa` (verification only), `p384`, `sha1` (only to match
-`ESSCertID`) and `sha2`. The CMS structures (`src/cms.rs`) are defined here with `der` derives
+`ESSCertID`) and `sha2`; issuing-CA pins need nothing new. The CMS structures (`src/cms.rs`) are defined here with `der` derives
 rather than taken from `cms`, whose only release on `der` 0.8 is a release candidate (and which
 sorts SETs while decoding). The
 `rsa` crate's Marvin advisory (RUSTSEC-2023-0071) concerns decryption timing and is fixed in

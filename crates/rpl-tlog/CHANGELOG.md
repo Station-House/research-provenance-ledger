@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.6.0 (2026-12-10)
+
+**An additive API with two behaviour changes** (hence 0.6.0, not a patch release). Timestamp
+authorities pinned by **issuing CA** (the D56 amendment, following the CTO's ruling to follow
+accepted practice).
+
+- **Behaviour change 1:** `Genesis::new` encodes **format 3** (`0x03`) where 0.5.0 encoded
+  format 2: the same `GenesisParams` give other genesis bytes and another genesis pin, and their
+  timestamp-authority pins now mean issuing-CA certificates, not signing certificates.
+- **Behaviour change 2:** `WitnessPolicy::policy_digest()` values changed (a v2 header and the
+  pin kind), even for the same `WitnessPolicy::from_parts` arguments.
+- The engine-facing signatures are unchanged: `TileSet`, `ClientState`, `WitnessPolicy`
+  (including `from_parts`, which keeps signing-certificate pins), `TileError` and the `rpl_sig`
+  re-export, with default features off. Everything else in the API is added.
+
+Why issuing CAs: a leaf pin made authorities drop out. Microsoft serves several per-HSM signing
+certificates at once and replaces them, and leaves expire within one to two years, while no
+post-genesis `ParamChange` exists yet. An issuing CA lasts a decade or more.
+
+### Added
+
+- **Genesis format 3** (`GENESIS_FORMAT_CA_PINS = 3`): the layout of format 2 with format byte
+  `0x03`, each timestamp-authority pin the SHA-256 of an issuing CA certificate (one to four per
+  authority, none repeated within or across authorities, as in format 2). `Genesis::new` encodes
+  format 3. `Genesis::from_bytes` decodes format 3 and, unchanged, format 2, whose pins keep
+  their meaning (signing certificates). `Genesis::format()` and `Genesis::tsa_pin_kind()`
+  (`TsaPinKind`, a re-export of `rpl_tsa::PinKind`) say which. `GENESIS_FORMAT` keeps its
+  value 2 (format 2's byte), so code comparing format bytes with it is unaffected. A new vector,
+  `tests/vectors/genesis-v3.txt`; `genesis-v2.txt` and every other vector are unchanged.
+- No public constructor encodes a format-2 genesis (the orchestrator's choice, 2026-12-10):
+  format 2 is decoded for compatibility only, so new leaf-pinned genesis bytes can't be made by
+  mistake.
+- `WitnessPolicy::tsa_pin_kind()` and `WitnessPolicy::with_tsa_pin_kind(kind)`.
+  `WitnessPolicy::from_genesis` takes the genesis's kind; `WitnessPolicy::from_parts` keeps its
+  signature and its behaviour (signing-certificate pins), and an engine passing `&[]` for the
+  authorities is unaffected.
+- Seal records (`SealRequest::check_for_append`, `SealRecord::verify`, the scanner) verify
+  tokens under the policy's pin kind (`rpl_tsa::verify_token_with_pin_kind`,
+  `rpl_tsa::attestations_with_pin_kind`). Under issuing-CA pins the CA must be in the token,
+  directly issue its signing certificate, and validate it as `rpl-tsa` 0.1.2 documents; a token
+  whose valid issuers are pinned by two authorities counts for neither.
+
+### Changed
+
+- `WitnessPolicy::policy_digest()` hashes `"rpl-witness-policy-digest/v2\n"` and, last, the pin
+  kind (1 signing certificate, 2 issuing CA), so a scan saved under one kind never resumes under
+  the other. Saved scan states from 0.5.0 aren't resumed anyway: the verifier versions differ
+  (`rpl-tsa` 0.1.2 also refuses a CA as a token's signer).
+- Requires `rpl-tsa` 0.1.2.
+- TEST-ONLY: the fixture authorities each have an issuing CA (`tests/fixtures/tsa/ca/`) and a
+  signing certificate it issued; `common::tsa::authorities` pins the CAs and `common::tsa::token`
+  carries both certificates. The earlier signing certificates moved to
+  `tests/fixtures/tsa/legacy/` (`legacy_authorities`, `legacy_token`, `legacy_genesis` for
+  format 2), byte-identical, so the seal-record vector is unchanged.
+
 ## 0.5.0 (2026-12-10)
 
 Resumable seal scans. A seal scan reads every entry of the log from leaf 0 (SPEC §7.2, D59), so

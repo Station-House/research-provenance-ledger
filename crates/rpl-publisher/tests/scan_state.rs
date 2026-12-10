@@ -78,20 +78,28 @@ fn with_line(store: &MemStore, i: usize, with: &str) -> Vec<u8> {
     lines.concat().into_bytes()
 }
 
-/// The genesis policy with `tsa-d`'s second pin distrusted, built from its parts.
-fn policy_without_d2(world: &World) -> WitnessPolicy {
-    let mut authorities = tsa::authorities();
-    authorities[3].pins.truncate(1);
+/// The genesis policy built from its parts with these authorities, under the genesis's pin
+/// kind (`from_parts` alone means signing-certificate pins; the world's genesis is format 3).
+fn policy_from_parts(world: &World, authorities: &[rpl_tlog::TimestampAuthority]) -> WitnessPolicy {
     WitnessPolicy::from_parts(
         LogBinding::rpl(ORIGIN, world.genesis.pin()).unwrap(),
         &[key(7).public_key().clone()],
         &[],
         0,
-        &authorities,
+        authorities,
         3,
         BootstrapPhase::TimestampAuthority,
     )
     .unwrap()
+    .with_tsa_pin_kind(world.genesis.tsa_pin_kind())
+}
+
+/// The genesis policy with `tsa-d`'s second pin distrusted, built from its parts: it differs
+/// from the genesis policy in that one pin only.
+fn policy_without_d2(world: &World) -> WitnessPolicy {
+    let mut authorities = tsa::authorities();
+    authorities[3].pins.truncate(1);
+    policy_from_parts(world, &authorities)
 }
 
 /// A world with a first seal mirrored and its state saved: `(world, mirror, store)`.
@@ -628,6 +636,15 @@ async fn a_state_of_another_log_verifier_or_policy_means_a_full_scan() {
     let other_verifier = with_line(&store, 1, "rpl-tlog/0.4.2 rpl-tsa/0.1.0");
     // m2: the state of a policy built from the genesis's parts with one pin distrusted.
     let stricter = policy_without_d2(&world);
+    // Built from the same parts with every pin, it is the genesis policy: the digests below
+    // differ by the distrusted pin alone, not by the pin kind.
+    assert_eq!(
+        policy_from_parts(&world, &tsa::authorities())
+            .policy_digest()
+            .0,
+        world.policy().policy_digest().0
+    );
+    assert_eq!(stricter.tsa_pin_kind(), world.policy().tsa_pin_kind());
     assert_ne!(stricter.policy_digest().0, world.policy().policy_digest().0);
     let other_policy = with_line(
         &store,
