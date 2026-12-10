@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.1 (2026-12-09)
+
+Additive only: every v0.3.0 signature is unchanged, so code written against `tlog-api-v0.3.0`
+builds unchanged. For the sequencer (`crates/rpl-log-worker`).
+
+### Added
+
+- **The receipt wire format `rpl-receipt/v1`** ([`receipt`](src/receipt.rs)): one entry's receipt
+  as the sequencer's `add-entry` response body and `GET /receipt/<index>` body: a header (version,
+  leaf index, entry hash, proof length `n ≤ 64`, `n` proof hashes), an empty line, then the signed
+  `rpl-receipt-batch/v1` note verbatim. Parsing is strict (canonical decimals and base64, no
+  trailing bytes, a note that re-serializes to the same bytes). `Receipt::to_wire`,
+  `Receipt::from_wire(bytes, policy)`, and `ReceiptWire` (`to_bytes`, `from_bytes`, `open`), with
+  the constants `RECEIPT_WIRE_VERSION`, `MAX_WIRE_PROOF_LEN`, `MAX_WIRE_NOTE_LEN` and
+  `MAX_RECEIPT_WIRE_LEN`; a test vector in `tests/vectors/receipt-wire-v1.txt`. The name
+  `rpl-receipt/v1` reuses that of v0.2's receipt note, which v0.3.0 retired; a v0.2 receipt
+  carries an Ed25519 signature over another text, so it never opens as this format.
+- `ReceiptError::MalformedWire` (the enum is `#[non_exhaustive]`).
+- `tiles::leaf_hash_tiles(range, size)` and `TileSet::leaf_hashes(cp, range)`: the leaf hashes of
+  a range of entries, read from the hash tiles and checked against a checkpoint's root (what the
+  sequencer reads back to build a batch's Merkle tree).
+
+### Changed
+
+- Documentation only: `api`'s description of `add-entry` now names the wire format and the
+  status codes the sequencer returns.
+
 ## 0.3.0 (2026-12-09)
 
 Post-quantum log signatures bound to a genesis entry, `subtree/v1` witnesses, and per-batch

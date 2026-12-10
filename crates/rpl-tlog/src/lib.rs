@@ -28,16 +28,17 @@
 //!   overdue timer);
 //! - [`time`]: what a cosigned checkpoint proves about time (the strict beacon-margin check);
 //! - [`receipt`]: per-batch signed receipts (`rpl-receipt-batch/v1`), per-entry inclusion proofs
-//!   into the batch root, term checks, and the maximum merge delay;
+//!   into the batch root, the per-entry receipt wire format (`rpl-receipt/v1`), term checks, and
+//!   the maximum merge delay;
 //! - [`mirror`]: the checkpoint mirror's interface;
 //! - [`tiles`]: reading a tiled log through any tile source;
 //! - [`api`]: the sequencer's submission API (`add-entry`);
 //! - [`memlog`]: an in-memory reference log, kept public as the reference fixture for tests and
 //!   conformance against the model.
 //!
-//! **Status: v0.3.0.** Not yet implemented: RFC 3161 timestamp-authority verification, the
+//! **Status: v0.3.1.** Not yet implemented: RFC 3161 timestamp-authority verification, the
 //! median `T_ckpt`, the reserved composite witness cosignature, and parameter changes after
-//! genesis; the sequencer comes next.
+//! genesis. The sequencer (`crates/rpl-log-worker`, a Cloudflare Worker) builds on this crate.
 //!
 //! Enable the optional `serde` feature for `Serialize` / `Deserialize` on [`ClientSnapshot`],
 //! [`Checkpoint`], [`Alarm`], and [`ReceiptBatch`].
@@ -78,7 +79,9 @@ pub use genesis::{
     BootstrapPhase, Genesis, GenesisError, GenesisParams, GenesisWitness, TimestampAuthority,
     WitnessAlg,
 };
-pub use receipt::{BatchTree, Receipt, ReceiptBatch, ReceiptError, ReceiptStatus, receipt_status};
+pub use receipt::{
+    BatchTree, Receipt, ReceiptBatch, ReceiptError, ReceiptStatus, ReceiptWire, receipt_status,
+};
 pub use rpl_sig;
 pub use signed_note::{KeyName, Note, NoteError, NoteSignature, NoteSigner, NoteVerifier};
 pub use tiles::TileError;
