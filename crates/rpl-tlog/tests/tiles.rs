@@ -669,8 +669,9 @@ fn client_state_end_to_end_with_tileset() {
     assert!(!client.is_alarmed());
     assert_eq!(client.gate(&cp300, &mirror_tiles).unwrap(), Gate::Act);
 
-    // 4. A genuinely forked log with valid tiles for the fork maps InconsistentRoot -> Ok(None)
-    // through ConsistencyProofs, so ClientState raises Alarm::Rollback.
+    // 4. A genuinely forked log with valid tiles for the fork: the tiles authenticate against
+    // the fork's root and don't prove the old one, so ConsistencyProofs returns Ok(None)
+    // (TileSet::prove_consistency) and ClientState raises Alarm::Rollback.
     let mut divergent_log = log.truncated(200);
     for i in 200..305_u64 {
         divergent_log.append(format!("fork-entry-{i}").as_bytes());

@@ -28,11 +28,16 @@ tampered tile.
   every tile it reads against the tree's root before it returns a hash.
 - `tests/v0_4_3.rs` tests five things:
   - every tampered hash tile, whether a flipped byte, truncated or overlong, for several size
-    pairs, on an honest extension and on a fork;
+    pairs (one with a power-of-two older size), on an honest extension and on a fork; and a
+    forked `old` over the same authenticated tiles, which is `Ok(None)` for every pair;
   - the verdicts and errors of `prove_consistency`;
-  - `ClientState::serve` and `compare` over tampered tiles, which return the error and leave the
-    state unchanged with no alarm;
-  - a genuine fork and an equal-size root mismatch, which still raise `Alarm::Rollback`;
+  - `ClientState::serve` (an extension and a stale, smaller checkpoint), `compare` (the mirror's
+    entries in either order, and a mirror fork) and `gate` (a checkpoint below and above the
+    mirrored one) over tampered tiles, which return the error and leave the state unchanged with
+    no alarm;
+  - with authenticated tiles, a genuine fork and an equal-size root mismatch, which still raise
+    `Alarm::Rollback` (and a smaller checkpoint on another branch), a mirror fork, which raises
+    `Alarm::MirrorFork`, and a gate of a forked checkpoint, which raises `Alarm::Clash`;
   - the seal scan, which raises `SealAlarm::InconsistentRoot` from authenticated tiles. The same
     log-signed record spliced into another log's entry bundle, a malformed bundle, or any
     tampered hash tile is `ScanError::Tile` instead, and raises no alarm.
@@ -47,6 +52,11 @@ tampered tile.
   this.
 - `TileSet::consistency_proof` is unchanged: same signature, same results. Its documentation now
   names the conflation and points to `prove_consistency`.
+- Documentation: `ConsistencyProofs::consistency_proof` and `ProofCache::insert` now say that
+  `Ok(None)` / `None` is a verdict, for authenticated evidence of non-extension only (or the
+  log's own answer that it has no proof); data that fails authentication must be `Err`, and
+  never cached as `None`. `SealScanner::observe` says why `consistency_proof` is safe after
+  `root_at` and points to `prove_consistency` elsewhere.
 
 ## 0.4.2 (2026-12-10)
 

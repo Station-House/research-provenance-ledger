@@ -12,9 +12,9 @@ mod common;
 use std::collections::BTreeMap;
 
 use rpl_tlog::{
-    Alarm, BootstrapPhase, Checkpoint, ClientState, CompareError, ConsistencyProofs, EMPTY_HASH,
-    Genesis, GenesisParams, Hash, LogSigner, SealAlarm, SealRequest, SealScanner, ServeOutcome,
-    TileError, WitnessPolicy,
+    Alarm, BootstrapPhase, Checkpoint, ClientState, CompareError, CompareVerdict,
+    ConsistencyProofs, CosignedCheckpoint, EMPTY_HASH, Gate, Genesis, GenesisParams, Hash,
+    LogSigner, SealAlarm, SealRequest, SealScanner, ServeOutcome, TileError, WitnessPolicy,
     memlog::MemLog,
     seal::ScanError,
     tiles::{TilePath, TileSet, consistency_tiles, entry_bundles},
@@ -61,11 +61,20 @@ fn tampered(set: &TileSet, path: &str, tamper: impl FnOnce(&mut Vec<u8>)) -> Til
 /// Every tampered hash tile a consistency proof reads (a flipped byte, a truncated tile, an
 /// overlong one) is `Err(InconsistentRoot)` from `prove_consistency` and from the
 /// `ConsistencyProofs` impl: a read error, not "no proof". The old `consistency_proof` keeps
-/// its documented behaviour.
+/// its documented behaviour. A forked `old` over the same authenticated tiles is `Ok(None)`.
+/// `(256, 300)` has a power-of-two `old` size: `old`'s tree is a complete subtree of `new`'s,
+/// so the proof omits its root (the verifier's other branch).
 #[test]
 fn a_tampered_hash_tile_is_a_read_error_not_a_verdict() {
     let log = build_log(600);
-    for (old_size, new_size) in [(10, 300), (10, 600), (255, 257), (300, 600), (599, 600)] {
+    for (old_size, new_size) in [
+        (10, 300),
+        (10, 600),
+        (255, 257),
+        (256, 300),
+        (300, 600),
+        (599, 600),
+    ] {
         let old = log.checkpoint_at(old_size);
         let new = log.checkpoint_at(new_size);
         let all = tile_map(&log, new_size);
@@ -77,6 +86,13 @@ fn a_tampered_hash_tile_is_a_read_error_not_a_verdict() {
         assert_eq!(
             ConsistencyProofs::consistency_proof(&good, &old, &new).unwrap(),
             Some(proof)
+        );
+        let mut forked_old = old.clone();
+        forked_old.root.0[31] ^= 0x01;
+        assert_eq!(
+            good.prove_consistency(&forked_old, &new).unwrap(),
+            None,
+            "{old_size}->{new_size}"
         );
 
         let tampers: [Tamper; 4] = [
@@ -222,47 +238,99 @@ fn prove_consistency_verdicts_and_errors() {
     }
 }
 
+/// The `ClientState` fixture: a log of 301 entries, a client holding size 300, the cosigned 300
+/// and 301, the 300 -> 301 tiles, and a fork of the log at 200 grown to 305 with its own
+/// authenticated 300 -> 305 tiles.
+struct ClientFixture {
+    keys: TestKeys,
+    log: MemLog,
+    client: ClientState,
+    cosigned300: CosignedCheckpoint,
+    cosigned301: CosignedCheckpoint,
+    /// The 301 tree's tiles, all of them.
+    all: BTreeMap<TilePath, Vec<u8>>,
+    /// The 300 -> 301 tiles.
+    planned: Vec<TilePath>,
+    good: TileSet,
+    cp_fork: CosignedCheckpoint,
+    fork_tiles: TileSet,
+}
+
+impl ClientFixture {
+    fn new() -> Self {
+        let keys = TestKeys::new(ORIGIN, 3, 1);
+        let log = build_log(301);
+        let cosigned300 = keys.cosigned(&log.checkpoint_at(300), &[0, 1], 10_000);
+        let mut client = ClientState::new(ORIGIN);
+        assert_eq!(
+            client
+                .serve(&cosigned300, 10_500, &TileSet::default())
+                .unwrap(),
+            ServeOutcome::Accepted
+        );
+        let cosigned301 = keys.cosigned(&log.checkpoint_at(301), &[0, 1], 20_000);
+        let all = tile_map(&log, 301);
+        let planned = consistency_tiles(300, 301).unwrap();
+        let good = tileset_with(&all, &planned);
+        let mut fork = log.truncated(200);
+        for i in 200..305_u64 {
+            fork.append(format!("fork-entry-{i}").as_bytes());
+        }
+        let cp_fork = keys.cosigned(&fork.checkpoint(), &[0, 1], 30_000);
+        let fork_tiles = tileset_with(&tile_map(&fork, 305), &consistency_tiles(300, 305).unwrap());
+        Self {
+            keys,
+            log,
+            client,
+            cosigned300,
+            cosigned301,
+            all,
+            planned,
+            good,
+            cp_fork,
+            fork_tiles,
+        }
+    }
+
+    /// The client after comparing against a mirror holding `entries` (authenticated tiles).
+    fn mirrored(&self, entries: &[CosignedCheckpoint]) -> ClientState {
+        let mut client = self.client.clone();
+        assert_eq!(
+            client.compare(0, entries, &self.good).unwrap(),
+            CompareVerdict::Verified
+        );
+        client
+    }
+}
+
 /// `ClientState` over a `TileSet`: a tampered tile on an honest extension returns the error and
 /// leaves the state as it was (no alarm, nothing accepted), and the same for a mirror
 /// comparison; a genuine fork and an equal-size root mismatch still raise `Alarm::Rollback`.
 #[test]
 fn client_state_alarms_only_on_authenticated_evidence() {
-    let keys = TestKeys::new(ORIGIN, 3, 1);
-    let log = build_log(301);
-    let cp300 = log.checkpoint_at(300);
-    let cosigned300 = keys.cosigned(&cp300, &[0, 1], 10_000);
-    let mut client = ClientState::new(ORIGIN);
-    assert_eq!(
-        client
-            .serve(&cosigned300, 10_500, &TileSet::default())
-            .unwrap(),
-        ServeOutcome::Accepted
-    );
+    let f = ClientFixture::new();
+    let client = &f.client;
     let before = client.snapshot();
 
     // An honest extension, with each of its tiles tampered in turn.
-    let cp301 = log.checkpoint_at(301);
-    let cosigned301 = keys.cosigned(&cp301, &[0, 1], 20_000);
-    let all = tile_map(&log, 301);
-    let planned = consistency_tiles(300, 301).unwrap();
-    let good = tileset_with(&all, &planned);
-    for target in &planned {
-        let bad = tampered(&good, target, |b| b[0] ^= 0x01);
+    for target in &f.planned {
+        let bad = tampered(&f.good, target, |b| b[0] ^= 0x01);
+        let mut serving = client.clone();
         assert!(
             matches!(
-                client.serve(&cosigned301, 20_500, &bad),
+                serving.serve(&f.cosigned301, 20_500, &bad),
                 Err(TileError::InconsistentRoot)
             ),
             "{target}"
         );
-        assert_eq!(client.snapshot(), before, "{target}");
-        assert!(!client.is_alarmed());
+        assert_eq!(serving.snapshot(), before, "{target}");
+        assert!(!serving.is_alarmed());
 
         // A mirror holding the extension: the comparison's proof read fails the same way.
         let mut comparing = client.clone();
         assert!(
             matches!(
-                comparing.compare(0, &[cosigned300.clone(), cosigned301.clone()], &bad),
+                comparing.compare(0, &[f.cosigned300.clone(), f.cosigned301.clone()], &bad),
                 Err(CompareError::Proof(TileError::InconsistentRoot))
             ),
             "{target}"
@@ -272,35 +340,186 @@ fn client_state_alarms_only_on_authenticated_evidence() {
     // The untampered tiles accept it.
     let mut honest = client.clone();
     assert_eq!(
-        honest.serve(&cosigned301, 20_500, &good).unwrap(),
+        honest.serve(&f.cosigned301, 20_500, &f.good).unwrap(),
         ServeOutcome::Accepted
     );
     assert!(!honest.is_alarmed());
 
     // A genuine fork, with tiles authenticated against its own root: Alarm::Rollback.
-    let mut fork = log.truncated(200);
-    for i in 200..305_u64 {
-        fork.append(format!("fork-entry-{i}").as_bytes());
-    }
-    let cp_fork = keys.cosigned(&fork.checkpoint(), &[0, 1], 30_000);
-    let fork_tiles = tileset_with(&tile_map(&fork, 305), &consistency_tiles(300, 305).unwrap());
     let mut forked = client.clone();
     assert!(matches!(
-        forked.serve(&cp_fork, 30_500, &fork_tiles).unwrap(),
+        forked.serve(&f.cp_fork, 30_500, &f.fork_tiles).unwrap(),
         ServeOutcome::Alarm(Alarm::Rollback { .. })
     ));
     assert!(forked.is_alarmed());
 
     // Equal sizes, different roots: Alarm::Rollback (no tiles needed).
-    let mut same_size = cp300.clone();
+    let mut same_size = f.cosigned300.checkpoint().clone();
     same_size.root.0[0] ^= 0x01;
-    let cp_same = keys.cosigned(&same_size, &[0, 1], 40_000);
+    let cp_same = f.keys.cosigned(&same_size, &[0, 1], 40_000);
     let mut split = client.clone();
     assert!(matches!(
         split.serve(&cp_same, 40_500, &TileSet::default()).unwrap(),
         ServeOutcome::Alarm(Alarm::Rollback { .. })
     ));
     assert!(split.is_alarmed());
+}
+
+/// A stale serve (`cp.size < latest.size`) asks for the proof from the served checkpoint to the
+/// held one, over the held tree's tiles. Tampered: an error, nothing changes. Authenticated:
+/// `Stale` for a prefix, `Alarm::Rollback` for a smaller checkpoint on another branch.
+#[test]
+fn a_stale_serve_over_a_tampered_tile_is_an_error() {
+    let f = ClientFixture::new();
+    let mut honest = f.client.clone();
+    assert_eq!(
+        honest.serve(&f.cosigned301, 20_500, &f.good).unwrap(),
+        ServeOutcome::Accepted
+    );
+    let before = honest.snapshot();
+
+    for target in &f.planned {
+        let bad = tampered(&f.good, target, |b| b[0] ^= 0x01);
+        let mut stale = honest.clone();
+        assert!(
+            matches!(
+                stale.serve(&f.cosigned300, 21_000, &bad),
+                Err(TileError::InconsistentRoot)
+            ),
+            "{target}"
+        );
+        assert_eq!(stale.snapshot(), before, "{target}");
+    }
+    let mut stale = honest.clone();
+    assert_eq!(
+        stale.serve(&f.cosigned300, 21_000, &f.good).unwrap(),
+        ServeOutcome::Stale
+    );
+    assert!(!stale.is_alarmed());
+
+    let mut short_fork = f.log.truncated(200);
+    for i in 200..250_u64 {
+        short_fork.append(format!("short-fork-entry-{i}").as_bytes());
+    }
+    let cp_short = f.keys.cosigned(&short_fork.checkpoint(), &[0, 1], 22_000);
+    let short_paths = consistency_tiles(250, 301).unwrap();
+    let short_good = tileset_with(&f.all, &short_paths);
+    for target in &short_paths {
+        let bad = tampered(&short_good, target, |b| b[0] ^= 0x01);
+        let mut stale = honest.clone();
+        assert!(
+            matches!(
+                stale.serve(&cp_short, 22_500, &bad),
+                Err(TileError::InconsistentRoot)
+            ),
+            "{target}"
+        );
+        assert_eq!(stale.snapshot(), before, "{target}");
+    }
+    let mut stale = honest.clone();
+    assert!(matches!(
+        stale.serve(&cp_short, 22_500, &short_good).unwrap(),
+        ServeOutcome::Alarm(Alarm::Rollback { .. })
+    ));
+    assert!(stale.is_alarmed());
+}
+
+/// `compare` with the mirror's entries out of size order, and `gate` of a checkpoint below the
+/// mirrored one (`Act`) or above it (`Wait`): each asks for the 300 -> 301 proof. Tampered: an
+/// error, nothing changes, no alarm.
+#[test]
+fn compare_and_gate_over_a_tampered_tile_are_errors() {
+    let f = ClientFixture::new();
+    let before = f.client.snapshot();
+    let mirrored_301 = f.mirrored(&[f.cosigned300.clone(), f.cosigned301.clone()]);
+    let mirrored_300 = f.mirrored(std::slice::from_ref(&f.cosigned300));
+    let reversed = [f.cosigned301.clone(), f.cosigned300.clone()];
+
+    for target in &f.planned {
+        let bad = tampered(&f.good, target, |b| b[0] ^= 0x01);
+
+        let mut comparing = f.client.clone();
+        assert!(
+            matches!(
+                comparing.compare(0, &reversed, &bad),
+                Err(CompareError::Proof(TileError::InconsistentRoot))
+            ),
+            "{target}"
+        );
+        assert_eq!(comparing.snapshot(), before, "{target}");
+
+        for (mirrored, cp) in [
+            (&mirrored_301, &f.cosigned300),
+            (&mirrored_300, &f.cosigned301),
+        ] {
+            let mut gating = mirrored.clone();
+            assert!(
+                matches!(gating.gate(cp, &bad), Err(TileError::InconsistentRoot)),
+                "{target}"
+            );
+            assert_eq!(gating.snapshot(), mirrored.snapshot(), "{target}");
+        }
+    }
+    assert_eq!(
+        f.client.clone().compare(0, &reversed, &f.good).unwrap(),
+        CompareVerdict::Verified
+    );
+    assert_eq!(
+        mirrored_301.clone().gate(&f.cosigned300, &f.good).unwrap(),
+        Gate::Act
+    );
+    assert_eq!(
+        mirrored_300.clone().gate(&f.cosigned301, &f.good).unwrap(),
+        Gate::Wait
+    );
+}
+
+/// A mirror that forks (300, then the fork's 305), and a gate of the fork's checkpoint against
+/// the mirrored 300: `Alarm::MirrorFork` and `Alarm::Clash` from tiles authenticated against the
+/// fork's root; with one of them tampered, an error, nothing changes, no alarm.
+#[test]
+fn a_mirror_fork_needs_authenticated_tiles() {
+    let f = ClientFixture::new();
+    let before = f.client.snapshot();
+    let mirrored_300 = f.mirrored(std::slice::from_ref(&f.cosigned300));
+    let forking = [f.cosigned300.clone(), f.cp_fork.clone()];
+
+    for target in &consistency_tiles(300, 305).unwrap() {
+        let bad = tampered(&f.fork_tiles, target, |b| b[0] ^= 0x01);
+        let mut comparing = f.client.clone();
+        assert!(
+            matches!(
+                comparing.compare(0, &forking, &bad),
+                Err(CompareError::Proof(TileError::InconsistentRoot))
+            ),
+            "{target}"
+        );
+        assert_eq!(comparing.snapshot(), before, "{target}");
+        assert!(!comparing.is_alarmed());
+
+        let mut gating = mirrored_300.clone();
+        assert!(
+            matches!(
+                gating.gate(&f.cp_fork, &bad),
+                Err(TileError::InconsistentRoot)
+            ),
+            "{target}"
+        );
+        assert_eq!(gating.snapshot(), mirrored_300.snapshot(), "{target}");
+        assert!(!gating.is_alarmed());
+    }
+    let mut comparing = f.client.clone();
+    assert!(matches!(
+        comparing.compare(0, &forking, &f.fork_tiles).unwrap(),
+        CompareVerdict::Alarm(Alarm::MirrorFork { .. })
+    ));
+    assert!(comparing.is_alarmed());
+    let mut gating = mirrored_300.clone();
+    assert!(matches!(
+        gating.gate(&f.cp_fork, &f.fork_tiles).unwrap(),
+        Gate::Refuse(Alarm::Clash { .. })
+    ));
+    assert!(gating.is_alarmed());
 }
 
 /// The seal scan: a log-signed seal record whose root isn't the log's raises

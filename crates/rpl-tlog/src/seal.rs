@@ -1450,9 +1450,13 @@ impl<'p> SealScanner<'p> {
     /// leaf_index`, the scan needs **the log's own root** at `size(S)` to tell a consistent seal
     /// from an inconsistent one: `log_root` is that root with the consistency proof from
     /// `(size(S), root)` to `M` (from the log's tiles, [`TileSet::root_at`] and
-    /// [`TileSet::consistency_proof`]). An alarm is raised only on a root proven to be the
-    /// log's, so a wrong proof is the caller's error, never evidence. Other entries ignore
-    /// `log_root`.
+    /// [`TileSet::consistency_proof`]). [`TileSet::consistency_proof`] is safe here because the
+    /// root comes from [`TileSet::root_at`], authenticated against `M`'s root: authenticated
+    /// tiles always prove it, so its `InconsistentRoot` can only be a tile read fault: an error
+    /// to retry, never a verdict. Elsewhere, where the older root
+    /// isn't already authenticated, use [`TileSet::prove_consistency`], which separates the
+    /// two. An alarm is raised only on a root proven to be the log's, so a wrong proof is the
+    /// caller's error, never evidence. Other entries ignore `log_root`.
     ///
     /// # Errors
     ///
