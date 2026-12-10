@@ -2,9 +2,14 @@
 //!
 //! `build.rs` reads, validates and embeds it (this file is compiled into both). Every number is a
 //! named field; the values in `config.dev.json` are **development values only**, chosen for a
-//! quick local loop, not proposals for the SPEC's parameters. In particular SPEC Appendix A leaves
-//! `P_seal` and `P_mmd` TBD, and how `P_seal` maps onto `sequence_interval_millis` and the
-//! mirror's seal cadence is an open spec item.
+//! quick local loop, not proposals for the SPEC's parameters (SPEC Appendix A leaves `P_batch`,
+//! `P_seal` and `P_mmd` TBD).
+//!
+//! The log runs in two tiers (SPEC §7.1, D53): the Worker closes a **batch** every `P_batch`
+//! (`p_batch_millis`), signing a checkpoint and, for a non-empty batch, a receipt batch; a
+//! **seal** is the batch checkpoint the operator takes every `P_seal`, attests and mirrors
+//! outside the Worker. Only seals count for clients, `T_ckpt` / `T_late`, `P_mmd` / O9a and
+//! verification; `P_seal` isn't a Worker setting.
 
 use serde::Deserialize;
 
@@ -27,13 +32,19 @@ pub struct Config {
     /// `P_mmd`, the maximum merge delay, in milliseconds: every receipt batch states
     /// `merge_deadline = sequenced_at + p_mmd_millis` (SPEC §7.1). SPEC Appendix A: TBD.
     pub p_mmd_millis: u64,
-    /// How often the sequencer runs a sequencing round, in milliseconds (Azul's
-    /// `sequence_interval`). Each non-empty round produces one checkpoint and one receipt batch,
-    /// so this bounds how long a submission waits for its receipt. Its relation to `P_seal` is an
-    /// open spec item.
-    pub sequence_interval_millis: u64,
+    /// `P_batch`, in milliseconds: how often the sequencer runs a sequencing round (Azul's
+    /// `sequence_interval`), and so how long a submission waits for its receipt. SPEC hard
+    /// bound: `0 < P_batch ≤ P_seal_min` (D53; `P_seal_min` is TBD, so only `> 0` is checked).
+    ///
+    /// With `max_sequence_skips = 0`, Azul closes a round on **every** alarm, empty or not: each
+    /// round writes Durable Object storage and uploads the checkpoint to R2, and a non-empty
+    /// round signs a checkpoint and a receipt batch (two code-1 signatures). An idle round
+    /// re-uses the cached checkpoint signature (`signer::RplCheckpointSource`), so it signs
+    /// nothing, but its storage writes remain: see the README's production floor.
+    pub p_batch_millis: u64,
     /// Azul's `max_sequence_skips`: how many rounds entries that would only fill a partial tile
-    /// may be held back (0 sequences every round).
+    /// may be held back (0 sequences every round). With a value above 0, Azul still closes an
+    /// empty round every `max_sequence_skips + 1` alarms.
     pub max_sequence_skips: usize,
     /// Azul's `sequence_skip_threshold_millis`: entries waiting longer than this are sequenced
     /// even when skipping (`null` for no threshold).
@@ -75,8 +86,8 @@ impl Config {
         if self.p_mmd_millis == 0 {
             return Err("p_mmd_millis must be positive".into());
         }
-        if self.sequence_interval_millis == 0 {
-            return Err("sequence_interval_millis must be positive".into());
+        if self.p_batch_millis == 0 {
+            return Err("p_batch_millis must be positive (0 < P_batch)".into());
         }
         if self.max_entry_size == 0 || self.max_entry_size > MAX_ENTRY_LEN {
             return Err(format!("max_entry_size must be 1 to {MAX_ENTRY_LEN}"));

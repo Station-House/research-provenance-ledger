@@ -31,7 +31,7 @@ deployment.
                 ┌────────────────────────────────────────────────────────┐
                 │ Sequencer DO (GenericSequencer, one per log)           │
                 │  initialize: empty log → genesis is the pool's first   │
-                │  alarm every sequence_interval:                        │
+                │  alarm every P_batch (p_batch_millis):                 │
                 │   1. retry a pending receipt-batch callback            │
                 │   2. sequence pool [old, new): tiles → staging,        │
                 │      checkpoint (kind-1 composite) + callback record   │
@@ -39,13 +39,43 @@ deployment.
                 │   3. callback: leaf hashes from R2 hash tiles (checked │
                 │      against the new root) → BatchTree → kind-2 signed │
                 │      rpl-receipt-batch/v1 → receipt-batch/<old> in R2  │
+                │      (create-only conditional put; an existing object  │
+                │      must be exactly this batch, signature included)   │
                 │   4. release metadata to waiting add-entry requests    │
                 └──────────────────────────┬─────────────────────────────┘
                                            ▼
      R2 public_<name>: checkpoint, tile/<L>/..., tile/entries/..., receipt-batch/<20 digits>
      KV cache_<name>: lookup key (SHA-256 of the entry) → metadata
-     Cleaner DO: deletes partial tiles superseded by full ones (verifies the checkpoint first)
+     Cleaner DO: deletes partial tiles superseded by full ones (verifies the checkpoint with
+                 the genesis's log key; never reads the signing secret)
 ```
+
+## Batches and seals (SPEC §7.1, D53)
+
+The log runs in two tiers. **This Worker closes a batch every `P_batch`** (`p_batch_millis`):
+each round signs a checkpoint over the new tree and, if the round took entries, one receipt
+batch, so a submitter's receipt comes back within `P_batch`. A **seal** is the batch checkpoint
+the operator takes every `P_seal`, gets attested (§7.2) and publishes to the checkpoint mirror
+(§7.3), all **outside the Worker**. Only seals count: for clients' notion of a verified
+checkpoint, for `T_ckpt` and `T_late`, and for `P_mmd` and O9a. A batch checkpoint served at
+`GET /checkpoint` carries no attestation and is never verified on its own. The SPEC's hard bound
+is `0 < P_batch ≤ P_seal_min`; `P_batch`, `P_seal` and `P_mmd` are TBD in Appendix A.
+
+**Idle rounds.** With `max_sequence_skips = 0`, Azul closes a round on every alarm, even with no
+entries (and with `max_sequence_skips > 0`, every `max_sequence_skips + 1` alarms). An idle round
+asks to sign byte-identical checkpoint text (same origin, size and root; no timestamp line), and
+the checkpoint source returns its cached signature line without signing, so an idle round costs
+no ML-DSA or SLH-DSA time and the log's signature line is identical on every idle checkpoint
+(Azul's random grease lines, below, still differ). The cache is in memory; after an eviction the
+first idle round signs once. Azul still does each round's storage work: it writes the staging
+bundle, swaps the checkpoint and the callback record in Durable Object storage, uploads the
+checkpoint to R2, and clears the callback record.
+
+**Production `P_batch` floor (a deployment recommendation, not a SPEC value):** at least 5 s.
+A non-empty round signs twice with code 1 (about 0.3 s each in wasm on a desktop V8, more on
+Workers CPUs), which must fit in a round with margin; and each idle round's storage writes and
+R2 upload cost about 17 000 rounds a day at 5 s, against 86 400 at 1 s. The dev value (1 s) is
+for a quick local loop only. The CTO sets `P_batch` within `0 < P_batch ≤ P_seal_min`.
 
 ## HTTP API
 
@@ -53,18 +83,21 @@ deployment.
 |---|---|
 | `POST /add-entry`, body the raw entry bytes (`application/octet-stream`), header `Authorization: Bearer <token>` | `200`, body the entry's receipt in the wire format `rpl-entry-receipt/v1` (content type `application/vnd.rpl-entry-receipt.v1`), header `rpl-leaf-index` |
 | | `400`: empty, or longer than `max_entry_size` |
-| | `401`: missing or wrong token, or `SUBMIT_TOKEN` unset (fails closed) |
+| | `401` with `WWW-Authenticate: Bearer`: missing or wrong token, more than one `Authorization` header, or `SUBMIT_TOKEN` unset (fails closed) |
 | | `429`: the sequencer's pool is full (Azul's `RateLimited`); retry later |
 | | `503` with `rpl-leaf-index` and `Retry-After`: sequenced, but the receipt batch can't be read yet; retry `GET /receipt/<index>` |
 | | `503` without `rpl-leaf-index`: the sequencer or batcher failed (with batchers, a full pool also surfaces here); retry |
-| `GET /receipt/<index>` (decimal, no leading zeros) | `200` with the same receipt bytes `add-entry` returned; `400` for a malformed index; `404` if the index isn't sequenced; `503` if it is but its batch isn't written yet |
+| | `500`: an existing batch doesn't hold this entry at the index the sequencer returned (logged with `error!`; never answered with another entry's receipt) |
+| `GET /receipt/<index>` (decimal, no leading zeros) | `200` with the same receipt bytes `add-entry` returned, `Cache-Control: public, max-age=604800, immutable` and `Access-Control-Allow-Origin: *`; `400` for a malformed index; `404` if the index isn't sequenced (checked against the checkpoint first); `503` if it is but the tail batch isn't written yet (the callback is being retried); `500` with `error!` if its batch is missing while a later batch exists (it will never be written). `404`, `503` and `500` are `no-store` |
 | `GET /checkpoint` | the signed checkpoint note, `Cache-Control: no-store` |
-| `GET /tile/<path>` | a C2SP `tlog-tiles` hash tile or entry bundle (`tile/entries/...`), `Cache-Control: public, max-age=604800, immutable` (full and partial tiles never change) |
+| `GET /tile/<path>` | a C2SP `tlog-tiles` hash tile or entry bundle (`tile/entries/...`), `Cache-Control: public, max-age=604800, immutable` (full and partial tiles never change); only canonical tile paths are looked up, anything else is `404` |
 | `GET /receipt-batch/<first_index, 20 digits>` | a receipt-batch object (below), immutable |
 
 A resubmitted entry is deduplicated (the full SHA-256 of its bytes is the lookup key, in the
 sequencer's memory, its storage ring buffer and the KV namespace) and gets the same receipt
 bytes: the batch object is written once and never re-signed.
+
+The `add-entry` response is `no-store`.
 
 `SUBMIT_TOKEN` is an **interim operator gate**, not the ledger's authentication: record-level
 authentication comes with SPEC §9's records.
@@ -99,7 +132,9 @@ with the wire format's conventions (newline-terminated lines, decimal without le
 canonical padded base64 of 32 bytes, one empty line, the note to the end). Any frontend rebuilds
 entry `i`'s receipt from it: the proof is the RFC 9162 audit path for `i − first_index` in the
 tree over the hashes. `GET /receipt/<i>` finds the batch with an R2 list over at most 2500 keys
-(Azul's pool limit, the most entries one round can take) ending at `receipt-batch/<i>`.
+(Azul's pool limit, the most entries one round can take) ending at `receipt-batch/<i>`, and
+treats a truncated listing without a cursor as an error. An object is at most
+`MAX_BATCH_OBJECT_LEN` bytes and holds at most 2500 hashes.
 
 **Ordering.** Azul runs the checkpoint callback after the round's tiles and checkpoint are
 uploaded and **before** it releases the round's metadata to the waiting `add-entry` requests
@@ -107,8 +142,23 @@ uploaded and **before** it releases the round's metadata to the waiting `add-ent
 first commits a retry record together with the new checkpoint, and if the callback fails it
 retries it at the next alarm, before sequencing anything else; the metadata is released either
 way, so a failed first attempt makes `add-entry` answer `503` and the client retries
-`GET /receipt/<index>`. The callback is idempotent: an existing batch object for the same range
-and root is kept, and one stating another batch is an error (never overwritten).
+`GET /receipt/<index>`.
+
+**Create-only, verified writes.** The callback is idempotent and can never overwrite a batch:
+
+- if `receipt-batch/<first_index>` exists (a redelivered callback, or a restarted isolate's
+  retry), it is kept only if it is exactly this round's batch: a valid kind-2 signature under the
+  genesis binding and the same origin, `first_index`, `count`, root, leaf hashes, `sequenced_at`
+  and `merge_deadline`; nothing is signed again;
+- otherwise the batch is signed and written with an R2 conditional put (`onlyIf: {
+  etagDoesNotMatch: "*" }`), which only succeeds if no object has the key; if it loses a race,
+  the object now there is fetched and checked the same way;
+- an object that fails the check is an error, logged with `error!`, and since the callback is
+  retried before every later round, **the log stalls** rather than publish two different signed
+  batches for one range: safety over liveness, by design.
+
+The conditional put was checked against Miniflare's R2 (a second create-only put returns no
+object and leaves the first); `src/batch_writer.rs` has the decision logic and its unit tests.
 
 ## Genesis as entry 0
 
@@ -126,8 +176,10 @@ or nothing.
 The Sequencer refuses to start (it answers every request and alarm with an error and never signs)
 unless the configuration is valid, its origin is the genesis's origin, and `LOG_SIGNING_KEY` is
 one of the genesis's log keys (`rpl_tlog::LogSigner::new` enforces it). The signer is built once
-per Durable Object instance (building a key runs both key generations). The Cleaner runs the same
-checks and keeps only the public key; the frontend checks the configuration and origin on every
+per Durable Object instance (building a key runs both key generations). The Cleaner checks the
+configuration too and verifies checkpoints with the genesis's log key, without reading
+`LOG_SIGNING_KEY`; it fails closed if the genesis lists more than one log key, until key
+rotation is designed. The frontend checks the configuration and origin on every
 request. `build.rs` refuses to build a Worker whose config and genesis disagree.
 
 ## Configuration
@@ -141,7 +193,7 @@ field). The values in `config.dev.json` are **development values only**:
 | `origin` | Origin line and key name; must equal the genesis's | `rpl-dev.example/log` |
 | `logging_level` | Worker log level | `info` |
 | `p_mmd_millis` | `P_mmd` in ms: `merge_deadline = sequenced_at + P_mmd` | `60000` |
-| `sequence_interval_millis` | Azul's `sequence_interval` | `1000` |
+| `p_batch_millis` | `P_batch` in ms (D53): Azul's `sequence_interval`; `0 < P_batch ≤ P_seal_min` | `1000` (dev only; production floor above) |
 | `max_sequence_skips` | Azul's partial-tile skips | `0` |
 | `sequence_skip_threshold_millis` | Azul's skip threshold | `null` |
 | `max_entry_size` | Largest entry (1 to 65 535) | `65535` |
@@ -154,9 +206,9 @@ field). The values in `config.dev.json` are **development values only**:
 Not configurable: deduplication is always on; Azul's pool limit (2500 entries per round) is a
 constant of `generic_log_worker`.
 
-**Open spec items.** SPEC Appendix A leaves `P_seal` and `P_mmd` TBD; nothing here proposes
-values. How `P_seal` maps onto `sequence_interval_millis` (a checkpoint per round) and onto the
-mirror's seal cadence is an open spec item.
+`P_seal` isn't a Worker setting: sealing (attestation and mirroring) happens outside the Worker
+(above). SPEC Appendix A leaves `P_batch`, `P_seal` and `P_mmd` TBD; nothing here proposes
+SPEC values.
 
 ## Building and running locally
 
@@ -199,16 +251,29 @@ RPL_GENESIS_FILE=.dev/genesis.bin npx wrangler -e dev dev       # local only (Mi
 - **`SUBMIT_TOKEN` is interim**: one shared bearer token, compared in constant time (over SHA-256
   digests), failing closed when unset. It gates who may submit; it says nothing about what an
   entry means. Record-level authentication comes with SPEC §9.
-- **Key custody is to be decided before deployment.** Here the composite secret key is a Worker
-  secret (`LOG_SIGNING_KEY`, hex of `SigningKey::to_bytes()`, code 1); for dev it lives in
+- **Key custody is an open item**, decided at deployment with the CTO. Here the composite secret
+  key is a Worker secret (`LOG_SIGNING_KEY`, hex of `SigningKey::to_bytes()`, code 1), read only
+  by the Sequencer; for dev it lives in
   `.dev.vars` (gitignored, mode 0600). The Worker never logs it; its decoded copies are zeroized
   once the `SigningKey` (which zeroizes itself) is built, but the runtime keeps the secret string
   in the isolate's JS heap, outside the Worker's control. Whether production keys live in Workers
   secrets, a key service or an HSM-backed signer, and who may read or rotate them, is open.
 - **Nothing here is deployed**, and nothing in this crate touches a Cloudflare account.
 - Signing cost: a code-1 signature takes about 0.3 s in wasm on V8 (`rpl-sig`'s benchmarks), and
-  each non-empty round signs twice (checkpoint and batch), so `sequence_interval_millis` should
-  stay well above that on real Workers CPUs.
+  each non-empty round signs twice (checkpoint and batch, both code 1 under D51); idle rounds
+  sign nothing (cached). See the production `P_batch` floor above.
+
+## Grease signature lines
+
+Azul's checkpoint signing (`generic_log_worker::log_ops::sign_checkpoint`) adds two **grease**
+signature lines to every checkpoint, as C2SP `signed-note` recommends, so clients must ignore
+unknown signatures: one under the name `grease.invalid`, and one under **the log's origin** with
+a random key ID from a fixed set of 256 (`SHA-256("grease\n" ‖ b)[:4]` for a byte `b`) and random
+bytes. So `rpl_tlog::WitnessPolicy::open` puts the origin in `ignored_signers()` on **every**
+checkpoint; monitors must not alarm on that. `invalid_signers()` stays empty (the e2e test checks
+it). Because a log key whose signed-note key ID fell in that set would collide with the grease
+line, `rpl-ops` refuses such keys (`keygen` and `dev-setup` generate again; `genesis` rejects
+one).
 
 ## Attribution
 

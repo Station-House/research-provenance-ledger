@@ -56,9 +56,9 @@ impl DurableObject for Sequencer {
         let config = SequencerConfig {
             name: CONFIG.name.clone(),
             origin,
-            checkpoint_source: RplCheckpointSource(Rc::clone(&signer)),
+            checkpoint_source: RplCheckpointSource::new(Rc::clone(&signer)),
             checkpoint_extension: Box::new(|_| vec![]),
-            sequence_interval: Duration::from_millis(CONFIG.sequence_interval_millis),
+            sequence_interval: Duration::from_millis(CONFIG.p_batch_millis),
             max_sequence_skips: CONFIG.max_sequence_skips,
             sequence_skip_threshold_millis: CONFIG.sequence_skip_threshold_millis,
             enable_dedup: true,

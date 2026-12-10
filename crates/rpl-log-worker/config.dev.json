@@ -3,7 +3,7 @@
     "origin": "rpl-dev.example/log",
     "logging_level": "info",
     "p_mmd_millis": 60000,
-    "sequence_interval_millis": 1000,
+    "p_batch_millis": 1000,
     "max_sequence_skips": 0,
     "sequence_skip_threshold_millis": null,
     "max_entry_size": 65535,

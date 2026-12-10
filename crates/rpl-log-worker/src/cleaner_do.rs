@@ -2,7 +2,8 @@
 // Cloudflare, Inc.; BSD-3-Clause, https://opensource.org/licenses/BSD-3-Clause).
 
 //! The Cleaner Durable Object: Azul's `GenericCleaner`, deleting partial tiles that full tiles
-//! have superseded. It verifies the checkpoint it reads with the log's public key only.
+//! have superseded. It verifies the checkpoint it reads with the genesis's log key, and never
+//! reads the signing secret.
 
 use std::{rc::Rc, time::Duration};
 
@@ -13,7 +14,7 @@ use tlog_entry::{PendingLogEntry, TlogTilesPendingLogEntry};
 #[allow(clippy::wildcard_imports)]
 use worker::*;
 
-use crate::{CONFIG, GENESIS, signer::load_log_public_key};
+use crate::{CONFIG, GENESIS};
 
 /// The checkpoint verifier (kind 1, the log's binding), built once.
 struct Verifiers(Rc<VerifierList>);
@@ -24,12 +25,26 @@ impl CheckpointVerifierSource for Verifiers {
     }
 }
 
-fn verifiers(env: &Env) -> std::result::Result<(KeyName, Verifiers), String> {
-    let key = load_log_public_key(env)?;
+/// The checkpoint verifier from the genesis's log key: no secret is read. With more than one
+/// log key the Cleaner can't tell which one signs (Azul's `open_checkpoint` needs exactly the
+/// signing key's verifier), so it fails closed until key rotation is designed.
+fn verifiers() -> std::result::Result<(KeyName, Verifiers), String> {
+    crate::check_config()?;
+    let [key] = GENESIS.log_keys() else {
+        return Err(format!(
+            "refusing to start: the genesis lists {} log keys; the Cleaner supports exactly one \
+             until key rotation is designed",
+            GENESIS.log_keys().len()
+        ));
+    };
     let name = KeyName::new(CONFIG.origin.clone()).map_err(|e| e.to_string())?;
     let binding = LogBinding::rpl(GENESIS.origin(), GENESIS.pin()).map_err(|e| e.to_string())?;
-    let verifier =
-        CompositeNoteVerifier::new(name.clone(), key, SignatureKind::Checkpoint, &binding);
+    let verifier = CompositeNoteVerifier::new(
+        name.clone(),
+        key.clone(),
+        SignatureKind::Checkpoint,
+        &binding,
+    );
     Ok((
         name,
         Verifiers(Rc::new(VerifierList::new(vec![Box::new(verifier)]))),
@@ -41,7 +56,7 @@ struct Cleaner(std::result::Result<GenericCleaner<Verifiers>, String>);
 
 impl DurableObject for Cleaner {
     fn new(state: State, env: Env) -> Self {
-        let (origin, verifiers) = match verifiers(&env) {
+        let (origin, verifiers) = match verifiers() {
             Ok(v) => v,
             Err(e) => {
                 log::error!("{}: cleaner refusing to start: {e}", CONFIG.name);

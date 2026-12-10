@@ -1,13 +1,16 @@
 //! The log's signer: the composite key from the `LOG_SIGNING_KEY` secret, checked against the
 //! embedded genesis, and Azul's [`CheckpointSource`] over it.
 
-use std::rc::Rc;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use generic_log_worker::CheckpointSource;
 use getrandom::{SysRng, rand_core::UnwrapErr};
 use rpl_tlog::{
     LogSigner, SignatureKind,
-    rpl_sig::{Algorithm, PublicKey, SigningKey},
+    rpl_sig::{Algorithm, SigningKey},
 };
 use signed_note::{NoteSignature, VerifierList};
 use tlog_checkpoint::{CheckpointText, UnixTimestampMillis};
@@ -83,38 +86,58 @@ pub fn build_signer(env: &Env) -> Result<Rc<RplSigner>, String> {
         .map_err(|e| format!("refusing to start: {e}"))
 }
 
-/// The public half of the signing key, checked against the genesis, without keeping the secret
-/// key (for the Cleaner, which only verifies checkpoints).
-///
-/// # Errors
-///
-/// As [`build_signer`].
-pub fn load_log_public_key(env: &Env) -> Result<PublicKey, String> {
-    crate::check_config()?;
-    let key = load_signing_key(env)?;
-    let pk = key.public_key().clone();
-    drop(key);
-    if crate::GENESIS.log_keys().contains(&pk) {
-        Ok(pk)
-    } else {
-        Err("refusing to start: the signing key is not one of the genesis's log keys".into())
-    }
-}
-
 /// Azul's checkpoint source over the composite signer: one kind-1 composite signature per
 /// checkpoint.
-pub struct RplCheckpointSource(pub Rc<RplSigner>);
+///
+/// It caches the last checkpoint text it signed and its signature line. Azul closes a round on
+/// every alarm, and an idle round asks to sign byte-identical text again (same origin, size and
+/// root; RPL checkpoints carry no timestamp or extension line), so the cached line is returned
+/// without signing: an idle round costs no ML-DSA or SLH-DSA time, and the log's signature line
+/// is the same on every idle checkpoint. (The note as a whole still differs: Azul adds fresh
+/// random grease lines each round.) The cache is in memory only; after an eviction the first
+/// idle round signs once more.
+pub struct RplCheckpointSource {
+    signer: Rc<RplSigner>,
+    last: RefCell<Option<(Vec<u8>, Vec<NoteSignature>)>>,
+    signings: Cell<u64>,
+}
 
 impl RplCheckpointSource {
+    /// A checkpoint source over `signer`, with an empty cache.
+    #[must_use]
+    pub fn new(signer: Rc<RplSigner>) -> Self {
+        Self {
+            signer,
+            last: RefCell::new(None),
+            signings: Cell::new(0),
+        }
+    }
+
+    /// How many checkpoints this source has actually signed (cache misses).
+    #[cfg(test)]
+    #[must_use]
+    pub fn signings(&self) -> u64 {
+        self.signings.get()
+    }
+
     fn sign_now(&self, checkpoint: &CheckpointText) -> Result<Vec<NoteSignature>, String> {
-        if checkpoint.origin() != self.0.name().as_str() {
+        if checkpoint.origin() != self.signer.name().as_str() {
             return Err("checkpoint origin is not the log's".into());
         }
+        let text = checkpoint.to_bytes();
+        if let Some((cached, lines)) = &*self.last.borrow()
+            && *cached == text
+        {
+            return Ok(lines.clone());
+        }
         let line = self
-            .0
-            .sign_line(SignatureKind::Checkpoint, &checkpoint.to_bytes())
+            .signer
+            .sign_line(SignatureKind::Checkpoint, &text)
             .map_err(|e| format!("signing the checkpoint: {e}"))?;
-        Ok(vec![line])
+        self.signings.set(self.signings.get() + 1);
+        let lines = vec![line];
+        *self.last.borrow_mut() = Some((text, lines.clone()));
+        Ok(lines)
     }
 }
 
@@ -129,7 +152,7 @@ impl CheckpointSource for RplCheckpointSource {
 
     fn verifiers(&self) -> impl Future<Output = Result<VerifierList, String>> + '_ {
         std::future::ready(Ok(VerifierList::new(vec![Box::new(
-            self.0.verifier(SignatureKind::Checkpoint),
+            self.signer.verifier(SignatureKind::Checkpoint),
         )])))
     }
 }
@@ -137,6 +160,42 @@ impl CheckpointSource for RplCheckpointSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_checkpoints_reuse_the_cached_signature() {
+        use futures_util::FutureExt as _;
+        let key = crate::batch_writer::tests::fast_key(3);
+        let genesis = crate::batch_writer::tests::genesis_with(&key);
+        let signer = Rc::new(LogSigner::new(&genesis, key, UnwrapErr(SysRng)).unwrap());
+        let source = RplCheckpointSource::new(Rc::clone(&signer));
+        let sign = |size: u64, root: u8| {
+            let text = CheckpointText::new(genesis.origin(), size, rpl_tlog::Hash([root; 32]), &[])
+                .unwrap();
+            source.sign(0, &text).now_or_never().unwrap().unwrap()
+        };
+        let a = sign(5, 1);
+        let b = sign(5, 1);
+        assert_eq!(a, b, "the same text: byte-identical lines");
+        assert_eq!(source.signings(), 1, "signed once");
+        // The cached line still verifies.
+        let text = CheckpointText::new(genesis.origin(), 5, rpl_tlog::Hash([1; 32]), &[])
+            .unwrap()
+            .to_bytes();
+        let verifier = signer.verifier(SignatureKind::Checkpoint);
+        assert!(verifier.verify_body(&text, a[0].signature()));
+        // Another size, or another root: signed anew.
+        let c = sign(6, 1);
+        assert_ne!(a, c);
+        assert_eq!(source.signings(), 2);
+        sign(6, 2);
+        assert_eq!(source.signings(), 3);
+        // A foreign origin is refused, and doesn't touch the cache.
+        let other =
+            CheckpointText::new("other.example/log", 6, rpl_tlog::Hash([2; 32]), &[]).unwrap();
+        assert!(source.sign(0, &other).now_or_never().unwrap().is_err());
+        sign(6, 2);
+        assert_eq!(source.signings(), 3);
+    }
 
     #[test]
     fn hex_secrets_decode_strictly_and_errors_never_echo_the_key() {

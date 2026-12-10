@@ -89,7 +89,14 @@ impl Ctx {
         for _ in 0..60 {
             let resp = self.get(&format!("/receipt/{index}")).await;
             match resp.status() {
-                StatusCode::OK => return resp.bytes().await.unwrap().to_vec(),
+                StatusCode::OK => {
+                    assert_eq!(
+                        resp.headers()["cache-control"],
+                        "public, max-age=604800, immutable"
+                    );
+                    assert_eq!(resp.headers()["access-control-allow-origin"], "*");
+                    return resp.bytes().await.unwrap().to_vec();
+                }
                 StatusCode::SERVICE_UNAVAILABLE => {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
@@ -129,6 +136,18 @@ fn now_millis() -> u64 {
             .as_millis(),
     )
     .unwrap()
+}
+
+/// The log's composite signature line in a checkpoint note: the line under `origin` that isn't
+/// Azul's short grease line.
+fn log_signature_line(note: &[u8], origin: &str) -> String {
+    let prefix = format!("\u{2014} {origin} ");
+    std::str::from_utf8(note)
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with(&prefix) && l.len() > 1000)
+        .collect::<Vec<_>>()
+        .concat()
 }
 
 /// A batch object (`rpl-receipt-batch-object/v1`, the crate README), parsed independently of
@@ -308,7 +327,40 @@ async fn check_checkpoint_and_tiles(ctx: &Ctx, receipts: &Receipts) -> Checkpoin
     assert_eq!(cp.origin, ctx.genesis.origin());
     assert_eq!(cosigned.binding().genesis_pin(), ctx.genesis.pin());
     assert!(receipts.values().all(|(i, _)| *i < cp.size));
-    println!("checkpoint size {} opens under the genesis", cp.size);
+    // Azul's grease lines: one under the origin, ignored; none invalid.
+    assert!(
+        cosigned.invalid_signers().is_empty(),
+        "{:?}",
+        cosigned.invalid_signers()
+    );
+    assert!(
+        cosigned
+            .ignored_signers()
+            .iter()
+            .any(|s| s == ctx.genesis.origin()),
+        "{:?}",
+        cosigned.ignored_signers()
+    );
+    println!(
+        "checkpoint size {} opens under the genesis; invalid_signers empty, ignored_signers {:?} \
+         (Azul's grease)",
+        cp.size,
+        cosigned.ignored_signers()
+    );
+
+    // Idle rounds re-use the cached checkpoint signature: two checkpoints of the same tree, a
+    // few rounds apart, carry the same log signature line.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let later = ctx.get("/checkpoint").await.bytes().await.unwrap();
+    let later_cp = ctx.policy.open(&later).unwrap();
+    assert_eq!(later_cp.checkpoint(), &cp, "no submissions in between");
+    assert_eq!(
+        log_signature_line(&cp_note, ctx.genesis.origin()),
+        log_signature_line(&later, ctx.genesis.origin()),
+        "idle checkpoints share the log's signature line"
+    );
+    assert_ne!(cp_note, later, "but Azul's grease lines differ");
+    println!("idle rounds: the same log signature line, fresh grease lines");
 
     // Tiles: every entry is in the checkpoint, leaf 0 is the genesis, and the entries read back
     // from the data tiles match.
