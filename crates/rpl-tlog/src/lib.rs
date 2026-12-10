@@ -80,7 +80,7 @@ pub use genesis::{
 };
 pub use receipt::{BatchTree, Receipt, ReceiptBatch, ReceiptError, ReceiptStatus, receipt_status};
 pub use rpl_sig;
-pub use signed_note::{KeyName, NoteSigner, NoteVerifier};
+pub use signed_note::{KeyName, Note, NoteError, NoteSignature, NoteSigner, NoteVerifier};
 pub use tiles::TileError;
 pub use tlog_core::{EMPTY_HASH, Hash, LeafIndex, Proof, TlogError, record_hash};
 pub use witness::{CosignedCheckpoint, WitnessError, WitnessPolicy};

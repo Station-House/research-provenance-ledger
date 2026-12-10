@@ -807,48 +807,52 @@ fn m4_receipt_sign_open_terms_and_status() {
     assert!(!opened.check_terms(60_000, 105_001, 5_000)); // |seq - now| > skew
     assert!(!opened.check_terms(60_000, 94_999, 5_000)); // |seq - now| > skew
 
-    // receipt_status against witnessed checkpoints:
-    // 1. Older checkpoint (size 1, cosign time 120_000 <= deadline 160_000), even if now = 200_000 -> Pending!
+    // receipt_status against witnessed checkpoints. Overdue accuses the operator, so it reads the
+    // EARLIEST cosignature time less 1 s rounding, against merge_deadline + skew.
+    // 1. Older checkpoint (cosign time 120_000 <= deadline 160_000), even if now = 200_000 -> Pending!
     let cp_old = keys.cosigned(&log.checkpoint_at(1), &[0, 1], 120_000);
     assert_eq!(
-        receipt_status(&opened, &cp_old, None, 200_000),
+        receipt_status(&opened, &cp_old, None, 200_000, 0),
         ReceiptStatus::Pending
     );
 
-    // 2. Witnessed checkpoint at exact deadline (160_000) not including leaf -> still Pending.
-    let cp_at_deadline = keys.cosigned(&log.checkpoint_at(1), &[0, 1], 160_000);
+    // 2. At 161_000: 161_000 - 1_000 = 160_000 is not past the deadline -> still Pending.
+    let cp_at_deadline = keys.cosigned(&log.checkpoint_at(1), &[0, 1], 161_000);
     assert_eq!(
-        receipt_status(&opened, &cp_at_deadline, None, 200_000),
+        receipt_status(&opened, &cp_at_deadline, None, 200_000, 0),
         ReceiptStatus::Pending
     );
 
-    // 3. Witnessed checkpoint past deadline (161_000 > 160_000) not including leaf -> Overdue!
-    let cp_past = keys.cosigned(&log.checkpoint_at(1), &[0, 1], 161_000);
-    assert_eq!(
-        receipt_status(&opened, &cp_past, None, 150_000),
-        ReceiptStatus::Overdue
-    );
+    // 3. Past the deadline, and the skew and far-future cases: see m4b.
 
     // 4. Witnessed checkpoint past deadline WITH valid inclusion proof -> Included!
     let cp_full = keys.cosigned(&log.checkpoint_at(3), &[0, 1], 170_000);
     let inclusion = log.inclusion_proof(1, 3).unwrap();
     assert_eq!(
-        receipt_status(&opened, &cp_full, Some(&inclusion), 170_000),
+        receipt_status(&opened, &cp_full, Some(&inclusion), 170_000, 0),
         ReceiptStatus::Included
     );
 
     // 5. Unwitnessed checkpoint (a k = 0 genesis, with a receipt under it) falls back to
-    //    `now > merge_deadline`.
+    //    `now > merge_deadline + skew`.
     let policy_v1 = keys.policy_v1();
     let v1_note = batch.sign(&keys.bound(0).signer).unwrap();
     let opened_v1 = Receipt::open(&v1_note, 1, log.leaf_hash(1), &proof, &policy_v1).unwrap();
     let cp_v1 = keys.issued(&log.checkpoint_at(1));
     assert_eq!(
-        receipt_status(&opened_v1, &cp_v1, None, 160_000),
+        receipt_status(&opened_v1, &cp_v1, None, 160_000, 0),
         ReceiptStatus::Pending
     );
     assert_eq!(
-        receipt_status(&opened_v1, &cp_v1, None, 160_001),
+        receipt_status(&opened_v1, &cp_v1, None, 160_001, 0),
+        ReceiptStatus::Overdue
+    );
+    assert_eq!(
+        receipt_status(&opened_v1, &cp_v1, None, 165_000, 5_000),
+        ReceiptStatus::Pending
+    );
+    assert_eq!(
+        receipt_status(&opened_v1, &cp_v1, None, 165_001, 5_000),
         ReceiptStatus::Overdue
     );
 
@@ -856,11 +860,67 @@ fn m4_receipt_sign_open_terms_and_status() {
     //    always Pending, never Overdue.
     let foreign_cp = other_keys.issued(&log_of(OTHER_ORIGIN, &[1]).checkpoint());
     assert_eq!(
-        receipt_status(&opened, &foreign_cp, None, 999_999),
+        receipt_status(&opened, &foreign_cp, None, 999_999, 0),
         ReceiptStatus::Pending
     );
     assert_eq!(
-        receipt_status(&opened, &cp_v1, None, 999_999),
+        receipt_status(&opened, &cp_v1, None, 999_999, 0),
+        ReceiptStatus::Pending
+    );
+}
+
+#[test]
+fn m4b_overdue_reads_the_earliest_attestation() {
+    let keys = TestKeys::new(ORIGIN, 3, 1);
+    let policy = keys.policy(2);
+    let log = log_of(ORIGIN, &[10, 20, 30]);
+    let tree = BatchTree::new(&[log.leaf_hash(1), log.leaf_hash(2)]).unwrap();
+    let note = tree
+        .batch(ORIGIN, 1, 100_000, 160_000)
+        .sign(&keys.bound(2).signer)
+        .unwrap();
+    let opened =
+        Receipt::open(&note, 1, log.leaf_hash(1), &tree.proof(0).unwrap(), &policy).unwrap();
+
+    // At 162_000: 161_000 > 160_000 -> Overdue (skew 0); with 1_000 ms of skew, Pending; with
+    //    999 ms, Overdue.
+    let cp_past = keys.cosigned(&log.checkpoint_at(1), &[0, 1], 162_000);
+    assert_eq!(cp_past.earliest_cosign_time(), Some(162_000));
+    assert_eq!(
+        receipt_status(&opened, &cp_past, None, 150_000, 0),
+        ReceiptStatus::Overdue
+    );
+    assert_eq!(
+        receipt_status(&opened, &cp_past, None, 150_000, 1_000),
+        ReceiptStatus::Pending
+    );
+    assert_eq!(
+        receipt_status(&opened, &cp_past, None, 150_000, 999),
+        ReceiptStatus::Overdue
+    );
+    assert_eq!(
+        receipt_status(&opened, &cp_past, None, 150_000, u64::MAX),
+        ReceiptStatus::Pending
+    );
+
+    // One witness stamping a far-future time can't make an old checkpoint Overdue: the
+    // earliest (honest) time decides.
+    let text = text_of(&log.checkpoint_at(1));
+    let skewed = Note::new(
+        &text.to_bytes(),
+        &[
+            keys.log_sig(2, &text),
+            keys.witnesses[0].sign(120_000, &text).unwrap(),
+            keys.witnesses[1].sign(9_000_000, &text).unwrap(),
+        ],
+    )
+    .unwrap()
+    .to_bytes();
+    let cp_skewed = policy.open(&skewed).unwrap();
+    assert_eq!(cp_skewed.latest_cosign_time(), Some(9_000_000));
+    assert_eq!(cp_skewed.earliest_cosign_time(), Some(120_000));
+    assert_eq!(
+        receipt_status(&opened, &cp_skewed, None, 9_000_000, 0),
         ReceiptStatus::Pending
     );
 }

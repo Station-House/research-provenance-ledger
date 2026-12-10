@@ -18,9 +18,9 @@
 //!
 //! | Parameter | RPL ([`LogBinding::rpl`]) | Requirement |
 //! |---|---|---|
-//! | `ctx_prefix` | `"stationhouse/rpl/1/"` | non-empty |
+//! | `ctx_prefix` | `"stationhouse/rpl/1/"` | ends with `/` |
 //! | `key_id_domain` | `"stationhouse/rpl-key/1"` | non-empty, no `0x00` byte |
-//! | `origin` | the genesis origin | a signed-note key name; it is the log key's name in notes |
+//! | `origin` | the genesis origin | a signed-note key name without control characters, not starting with `/`; it is the log key's name in notes |
 //! | `genesis_pin` | [`crate::Genesis::pin`] | 32 bytes: the tlog-tiles leaf hash of leaf 0 |
 //!
 //! with `len(ctx_prefix) + len(origin) + 32 ≤ 255`. Another tenant running a log on this crate
@@ -51,9 +51,16 @@
 //!   text (`rpl-receipt-batch/v1`, [`crate::receipt`]). Both use the same `ctx`.
 //! - `body` is the signed note's text: every byte up to and including the text's final newline,
 //!   without the blank line that separates it from the signatures.
-//! - No length prefix separates `ctx`'s parts: within one tenant the prefix is fixed and
-//!   `genesis_pin` has a fixed length, so `origin` is determined. RPL's `ctx` is at most
-//!   19 + 128 + 32 = 179 bytes.
+//! - No length prefix separates `ctx`'s parts (the construction agreed between the tenants).
+//!   Within one tenant the prefix is fixed and `genesis_pin` has a fixed length, so `origin` is
+//!   determined. Across tenants, `ctx` alone could coincide if one prefix were a prefix of the
+//!   other (prefix `"a/"` with origin `"1/x"` against prefix `"a/1/"` with origin `"x"`), so
+//!   **tenants must choose prefixes neither of which is a prefix of the other** (RPL's and the
+//!   engine's diverge at byte 13); prefixes end with `/`, and origins don't start with one. Even
+//!   then, a coincidence needs equal genesis pins, and the pin is the hash of the log's own leaf
+//!   0: two tenants' `ctx` can only match if they share the same genesis bytes, or on a SHA-256
+//!   collision. The key-ID domain, inside `M`, separates tenants a second time. RPL's `ctx` is
+//!   at most 19 + 128 + 32 = 179 bytes.
 //! - Signing is `rpl_sig::SigningKey::sign(M, ctx, rng)` (hedged); verification is
 //!   `rpl_sig::verify(alg, pk, M, ctx, sig)`.
 //!
@@ -131,6 +138,7 @@ pub const NOTE_IDENTIFIER_PREFIX: &str = "stationhouse.ai/rpl/composite-v1/";
 pub const MAX_BODY_LEN: usize = 65_535;
 
 /// What a log signature is for: the `kind` field of the signed message.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SignatureKind {
     /// Kind 1: a checkpoint note's text.
@@ -151,6 +159,7 @@ impl SignatureKind {
 }
 
 /// Why a composite signing, verifier-key or signer operation failed.
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum CompositeError {
     /// The body is longer than [`MAX_BODY_LEN`].
@@ -182,6 +191,14 @@ pub enum CompositeError {
     /// A [`LogBinding`] is invalid.
     #[error("invalid log binding: {0}")]
     InvalidBinding(&'static str),
+    /// A verifier key's name isn't the binding's origin (the log key's name in notes).
+    #[error("verifier key name {got} isn't the log's origin {expected}")]
+    NameMismatch {
+        /// The binding's origin.
+        expected: String,
+        /// The verifier key's name.
+        got: String,
+    },
     /// Building the signed note failed.
     #[error("signed note: {0}")]
     Note(#[from] NoteError),
@@ -195,6 +212,9 @@ impl From<rpl_sig::Error> for CompositeError {
 
 /// The 32-byte key ID of `key` in the key-ID domain `domain`: `SHA-256(domain ‖ 0x00 ‖
 /// u16be(alg) ‖ u16be(len(pk)) ‖ pk)`.
+///
+/// `domain` must be non-empty and contain no `0x00` byte, or the encoding is ambiguous;
+/// [`LogBinding::new`] enforces this, and this function doesn't check it.
 ///
 /// # Panics
 ///
@@ -272,11 +292,14 @@ impl LogBinding {
     ///
     /// # Errors
     ///
-    /// [`CompositeError::InvalidBinding`] if `ctx_prefix` is empty; `key_id_domain` is empty or
-    /// contains a `0x00` byte (it is followed by one in the key ID); `origin` isn't a valid
-    /// signed-note key name (non-empty, no whitespace or `+`) or contains a control character; or
-    /// `ctx` would exceed 255 bytes (`len(ctx_prefix) + len(origin) + 32 > 255`, the FIPS 204 and
-    /// FIPS 205 context limit).
+    /// [`CompositeError::InvalidBinding`] if `ctx_prefix` doesn't end with `/` (so it is
+    /// non-empty); `key_id_domain` is empty or contains a `0x00` byte (it is followed by one in the
+    /// key ID); `origin` isn't a valid signed-note key name (non-empty, no whitespace or `+`),
+    /// contains a control character, or starts with `/`; or `ctx` would exceed 255 bytes
+    /// (`len(ctx_prefix) + len(origin) + 32 > 255`, the FIPS 204 and FIPS 205 context limit).
+    ///
+    /// Distinct tenants must choose prefixes neither of which is a prefix of the other (see the
+    /// [module documentation](self)).
     pub fn new(
         ctx_prefix: &[u8],
         key_id_domain: &[u8],
@@ -284,16 +307,18 @@ impl LogBinding {
         genesis_pin: Hash,
     ) -> Result<Self, CompositeError> {
         let bad = CompositeError::InvalidBinding;
-        if ctx_prefix.is_empty() {
-            return Err(bad("empty context prefix"));
+        if ctx_prefix.last() != Some(&b'/') {
+            return Err(bad("the context prefix must end with '/'"));
         }
         if key_id_domain.is_empty() || key_id_domain.contains(&0) {
             return Err(bad(
                 "the key-ID domain must be non-empty and contain no 0x00 byte",
             ));
         }
-        if KeyName::new(origin.to_owned()).is_err() || origin.chars().any(char::is_control) {
-            return Err(bad("the origin must be a valid signed-note key name"));
+        if !crate::genesis::valid_key_name(origin) || origin.starts_with('/') {
+            return Err(bad(
+                "the origin must be a valid signed-note key name not starting with '/'",
+            ));
         }
         if ctx_prefix.len() + origin.len() + 32 > rpl_sig::MAX_CONTEXT_LEN {
             return Err(bad("the context string would exceed 255 bytes"));
@@ -350,6 +375,14 @@ impl LogBinding {
     #[must_use]
     pub fn key_id(&self, key: &PublicKey) -> [u8; 32] {
         key_id(&self.key_id_domain, key)
+    }
+
+    /// Whether `proof` shows that this binding's genesis pin is leaf 0 of `cp`'s tree, for the
+    /// log named by this binding's origin: the tenant-agnostic form of
+    /// [`crate::Genesis::is_entry_zero_of`].
+    #[must_use]
+    pub fn is_entry_zero_of(&self, cp: &Checkpoint, proof: &[Hash]) -> bool {
+        crate::genesis::is_leaf_zero(&self.origin, &self.genesis_pin(), cp, proof)
     }
 
     /// The log's key name in notes.
@@ -415,6 +448,9 @@ fn parse_code(s: &str) -> Option<u16> {
 pub fn parse_vkey(vkey: &str) -> Result<(KeyName, PublicKey), CompositeError> {
     let malformed = CompositeError::MalformedVerifierKey;
     let (name, rest) = vkey.split_once('+').ok_or(malformed("no name"))?;
+    if !crate::genesis::valid_key_name(name) {
+        return Err(malformed("invalid key name"));
+    }
     let name = KeyName::new(name.to_owned()).map_err(|_| malformed("invalid key name"))?;
     let (id16, key64) = rest.split_once('+').ok_or(malformed("no key ID"))?;
     if id16.len() != 8 || !id16.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -484,17 +520,24 @@ impl CompositeNoteVerifier {
         }
     }
 
-    /// A verifier from a verifier key string ([`encode_vkey`]).
+    /// A verifier for a log key from its verifier key string ([`encode_vkey`]), whose name must
+    /// be the binding's origin (the log key's name in notes).
     ///
     /// # Errors
     ///
-    /// As [`parse_vkey`].
+    /// As [`parse_vkey`], or [`CompositeError::NameMismatch`].
     pub fn from_vkey(
         vkey: &str,
         kind: SignatureKind,
         binding: &LogBinding,
     ) -> Result<Self, CompositeError> {
         let (name, key) = parse_vkey(vkey)?;
+        if name.as_str() != binding.origin() {
+            return Err(CompositeError::NameMismatch {
+                expected: binding.origin().to_owned(),
+                got: name.as_str().to_owned(),
+            });
+        }
         Ok(Self::new(name, key, kind, binding))
     }
 

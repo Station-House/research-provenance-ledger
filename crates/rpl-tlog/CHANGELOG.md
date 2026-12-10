@@ -32,12 +32,18 @@ signatures.
   it computed, and the keys, witnesses, authorities and phase); `from_genesis` is a thin wrapper
   over `from_parts` with RPL's binding.
 - **`WitnessError`:** `UntimedCosignature` is removed (every counted cosignature is timed);
-  `UnsupportedWitnessAlgorithm(name)` is added, for a genesis that lists the reserved composite
-  witness cosignature.
+  `UnsupportedWitnessAlgorithm(name)` and `Binding` are added. `WitnessError` and
+  `ReceiptError`, like the new `CompositeError`, `GenesisError`, `SignatureKind`, `WitnessAlg`
+  and `BootstrapPhase`, are `#[non_exhaustive]`, so later releases (TSA verification,
+  `ParamChange`, composite witnesses) can add variants without a breaking change: match them
+  with a wildcard arm.
 - **`WitnessPolicy::open` classes lines differently.** A line under a listed name (the origin or
   a witness name) but an unlisted key, which v0.2 skipped silently, is now reported in
   `CosignedCheckpoint::ignored_signers`; this is where Ed25519 log signatures and
-  `cosignature/v1` lines land. `invalid_signers` still lists listed keys whose line failed.
+  `cosignature/v1` lines land. `invalid_signers` still lists listed keys whose line failed; once
+  a log key has verified on a note, its later lines are skipped without verifying (or being
+  reported). A note whose text is longer than 65 535 bytes (more than a log signature can cover)
+  is rejected as `MalformedCheckpoint` before it is parsed.
 - **Receipts are per batch.** `rpl-receipt/v1` is replaced by `rpl-receipt-batch/v1`, signed
   once per sequencing batch over the RFC 6962 root of the batch's leaf hashes (kind 2).
   - `Receipt` is now the opened, verified per-entry receipt: its fields are private (accessors
@@ -50,8 +56,17 @@ signatures.
     feature).
   - `ReceiptError::MalformedReceipt` is renamed `MalformedBatch`; `Sign`, `NotInBatch` and
     `InvalidProof` are added.
-  - `receipt_status` takes the new `Receipt`, with the same semantics, and also returns
-    `Pending` for a checkpoint opened under another genesis (another log).
+  - `receipt_status(receipt, cp, inclusion, now, skew_ms)` takes the new `Receipt` and a new
+    `skew_ms` parameter, and returns `Pending` for a checkpoint opened under any other
+    `LogBinding` (prefix, key-ID domain, origin or pin). **`Overdue` is judged on the earliest
+    attestation:** for a witnessed checkpoint, `earliest_cosign_time() − 1 s > merge_deadline +
+    skew_ms` (v0.2 used `latest_cosign_time() > merge_deadline`, which one compromised witness
+    could trip with a far-future timestamp); for an unwitnessed one, `now > merge_deadline +
+    skew_ms`. Overdue is an accusation, so it reads a time colluding witnesses can't push later.
+    SPEC O9a's wording should follow (to be raised with the SPEC).
+  - Inclusion proofs longer than 64 hashes are rejected before they are copied
+    (`Receipt::open`, `receipt_status`, `is_entry_zero_of`); a batch text longer than 65 535
+    bytes or with more than seven lines is rejected without collecting its lines.
 - **`api`:** the `add-entry` response is the entry's receipt once its batch is signed (the
   response body's encoding comes with the sequencer).
 
@@ -73,9 +88,14 @@ signatures.
   (`new` for a genesis, `with_binding` for any binding; `sign_body`, `sign_line`,
   `sign_checkpoint`, `verifier`, and `note_signer`, a `signed_note::NoteSigner`);
   `CompositeError`.
-- `WitnessPolicy::from_parts`, `binding`, `genesis_pin`, `bootstrap`; `WitnessError::Binding`.
-- `CosignedCheckpoint::genesis_pin`, `log_algorithms`, `witness_algorithms`,
-  `ignored_signers`.
+- `WitnessPolicy::from_parts`, `binding`, `genesis_pin`, `bootstrap`, `timestamp_authorities`,
+  `k_tsa`.
+- `LogBinding::is_entry_zero_of` (for a tenant without a `Genesis`).
+- `CompositeNoteVerifier::from_vkey` requires the key's name to be the binding's origin
+  (`CompositeError::NameMismatch`).
+- Re-exports of `signed_note`'s `Note`, `NoteError` and `NoteSignature`.
+- `CosignedCheckpoint::genesis_pin`, `binding`, `log_algorithms`, `witness_algorithms`,
+  `ignored_signers`, `earliest_cosign_time`; `Receipt::binding`.
 - `receipt`: `ReceiptBatch` (`to_text`, `from_text`, `sign`, `open`, `check_terms`), `BatchTree`
   (the batch root and per-entry inclusion proofs from a list of leaf hashes),
   `RECEIPT_BATCH_VERSION`.
@@ -83,6 +103,17 @@ signatures.
   and 2; and code 1, kind 1 under the binding of a consensus engine that depends on this crate,
   prefix `stationhouse/engine-tlog/1/`, key-ID domain `stationhouse/key/1`) and
   `tests/vectors/genesis-v1.txt`.
+
+### Validation rules (genesis and `from_parts`)
+
+- Witness public keys and timestamp-authority certificate hashes must be pairwise distinct,
+  across names (one key under two names would fill two of the `k` slots).
+- Witness names (and the names in parsed verifier keys) can't contain control characters.
+- The timestamp-authority phase has no witnesses (`k = 0`, SPEC §7.4).
+- A binding's `ctx_prefix` ends with `/`, and an origin can't start with `/`. Tenants must
+  choose prefixes neither of which is a prefix of the other (documented in `composite`).
+- `Genesis::from_bytes` rejects an input longer than one log entry right after the format byte,
+  and bounds every pre-allocation by the input that remains.
 
 ### Not yet implemented
 

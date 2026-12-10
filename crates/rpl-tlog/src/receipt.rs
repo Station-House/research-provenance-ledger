@@ -50,7 +50,8 @@ use tlog_core::{
 
 use crate::{
     UnixMillis,
-    composite::{CompositeError, LogSigner, SignatureKind},
+    composite::{CompositeError, LogBinding, LogSigner, MAX_BODY_LEN, SignatureKind},
+    genesis::MAX_PROOF_LEN,
     witness::{CosignedCheckpoint, WitnessPolicy},
 };
 
@@ -58,6 +59,7 @@ use crate::{
 pub const RECEIPT_BATCH_VERSION: &str = "rpl-receipt-batch/v1";
 
 /// Why building, signing or opening a receipt failed.
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum ReceiptError {
     /// The signed note failed to parse or build.
@@ -149,13 +151,29 @@ impl ReceiptBatch {
     /// [`ReceiptError::MalformedBatch`].
     pub fn from_text(text: &[u8]) -> Result<Self, ReceiptError> {
         let bad = || ReceiptError::MalformedBatch;
+        // Longer than a composite signature can cover: never a valid batch.
+        if text.len() > MAX_BODY_LEN {
+            return Err(bad());
+        }
         let text = std::str::from_utf8(text).map_err(|_| bad())?;
         let body = text.strip_suffix('\n').ok_or_else(bad)?;
-        let lines: Vec<&str> = body.split('\n').collect();
-        let [version, origin, first, count, root, seq, deadline] = lines[..] else {
+        // Seven lines, read lazily: nothing is allocated for a text with more.
+        let mut lines = body.split('\n');
+        let mut next = || lines.next().ok_or_else(bad);
+        let [version, origin, first, count, root, seq, deadline] = [
+            next()?,
+            next()?,
+            next()?,
+            next()?,
+            next()?,
+            next()?,
+            next()?,
+        ];
+        if lines.next().is_some() || version != RECEIPT_BATCH_VERSION || !valid_origin(origin) {
             return Err(bad());
-        };
-        if version != RECEIPT_BATCH_VERSION || !valid_origin(origin) {
+        }
+        // 32 bytes are 44 base64 characters with padding.
+        if root.len() != 44 {
             return Err(bad());
         }
         let root = BASE64_STANDARD.decode(root).map_err(|_| bad())?;
@@ -337,6 +355,7 @@ impl BatchTree {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Receipt {
     batch: ReceiptBatch,
+    binding: LogBinding,
     genesis_pin: Hash,
     leaf_index: LeafIndex,
     entry_hash: Hash,
@@ -368,11 +387,15 @@ impl Receipt {
             .checked_sub(batch.first_index)
             .filter(|&o| o < batch.count)
             .ok_or(ReceiptError::NotInBatch { index })?;
+        if proof.len() > MAX_PROOF_LEN {
+            return Err(ReceiptError::InvalidProof);
+        }
         let proof = proof.to_vec();
         verify_inclusion_proof(&proof, batch.count, batch.batch_root, offset, entry_hash)
             .map_err(|_| ReceiptError::InvalidProof)?;
         Ok(Self {
             batch,
+            binding: policy.binding().clone(),
             genesis_pin: *policy.genesis_pin(),
             leaf_index: index,
             entry_hash,
@@ -397,6 +420,12 @@ impl Receipt {
     #[must_use]
     pub fn genesis_pin(&self) -> &Hash {
         &self.genesis_pin
+    }
+
+    /// The binding the receipt was opened under (prefix, key-ID domain, origin, pin).
+    #[must_use]
+    pub fn binding(&self) -> &LogBinding {
+        &self.binding
     }
 
     /// The entry's leaf index.
@@ -462,40 +491,59 @@ pub enum ReceiptStatus {
 /// Whether `cp`, with `inclusion` (an inclusion proof of the receipt's leaf in `cp`), includes
 /// the receipted entry; if not, whether its deadline has passed.
 ///
-/// For a witnessed `cp`, [`ReceiptStatus::Overdue`] is returned only when `cp` does not include
-/// the entry **and** witness time has passed the deadline (`cp.latest_cosign_time() >
-/// merge_deadline`), preventing false alarms against older checkpoints. For an unwitnessed `cp`
-/// (no cosignatures), `Overdue` is judged by `now > merge_deadline`; in that case the caller must
-/// ensure `cp` is the latest mirrored checkpoint. A checkpoint of another log (another origin, or
-/// another genesis pin) always yields [`ReceiptStatus::Pending`].
+/// [`ReceiptStatus::Overdue`] accuses the operator, so it is judged on a time that colluding
+/// witnesses can't push later: for a witnessed `cp`, only when `cp` doesn't include the entry
+/// **and**
+///
+/// ```text
+/// cp.earliest_cosign_time() − 1 s > merge_deadline + skew_ms
+/// ```
+///
+/// With fewer than `k` colluding witnesses at least one cosigner is honest, and its timestamp is
+/// no earlier than the earliest; the `− 1 s` covers timestamp rounding (floored seconds, or
+/// round-to-nearest authorities), so the left side is a lower bound on when an honest attester
+/// saw `cp` without the entry. A colluder can only pull the earliest time back (a missed
+/// accusation, a liveness cost), never push it forward (a false one). `skew_ms` is the clock skew
+/// allowed between the sequencer and the attesters (`P_clock_skew`; pass the skew used with
+/// [`Receipt::check_terms`]). For an unwitnessed `cp` (no cosignatures), `Overdue` is judged by
+/// the caller's own clock, `now > merge_deadline + skew_ms`; then the caller must ensure `cp` is
+/// the latest mirrored checkpoint.
+///
+/// This replaces v0.2's `latest_cosign_time() > merge_deadline`, which a single compromised
+/// witness could trip with a far-future timestamp. A checkpoint of another log (any other
+/// [`LogBinding`]: prefix, key-ID domain, origin or pin) always yields [`ReceiptStatus::Pending`],
+/// as does an inclusion proof longer than 64 hashes.
 #[must_use]
 pub fn receipt_status(
     receipt: &Receipt,
     cp: &CosignedCheckpoint,
     inclusion: Option<&[Hash]>,
     now: UnixMillis,
+    skew_ms: u64,
 ) -> ReceiptStatus {
     let head = cp.checkpoint();
-    if receipt.origin() != head.origin || receipt.genesis_pin != *cp.genesis_pin() {
+    if receipt.binding != *cp.binding() || receipt.origin() != head.origin {
         return ReceiptStatus::Pending;
     }
     let included = receipt.leaf_index < head.size
         && inclusion.is_some_and(|proof| {
-            verify_inclusion_proof(
-                &proof.to_vec(),
-                head.size,
-                head.root,
-                receipt.leaf_index,
-                receipt.entry_hash,
-            )
-            .is_ok()
+            proof.len() <= MAX_PROOF_LEN
+                && verify_inclusion_proof(
+                    &proof.to_vec(),
+                    head.size,
+                    head.root,
+                    receipt.leaf_index,
+                    receipt.entry_hash,
+                )
+                .is_ok()
         });
     if included {
         return ReceiptStatus::Included;
     }
-    let past_deadline = match cp.latest_cosign_time() {
-        Some(t) => t > receipt.merge_deadline(),
-        None => now > receipt.merge_deadline(),
+    let bound = u128::from(receipt.merge_deadline()) + u128::from(skew_ms);
+    let past_deadline = match cp.earliest_cosign_time() {
+        Some(t) => u128::from(t.saturating_sub(1000)) > bound,
+        None => u128::from(now) > bound,
     };
     if past_deadline {
         ReceiptStatus::Overdue

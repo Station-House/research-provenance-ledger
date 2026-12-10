@@ -743,7 +743,7 @@ fn code1_checkpoint_and_receipt_end_to_end() {
     .unwrap();
     let inclusion = log.inclusion_proof(2, 3).unwrap();
     assert_eq!(
-        receipt_status(&receipt, &cp, Some(&inclusion), 0),
+        receipt_status(&receipt, &cp, Some(&inclusion), 0, 0),
         ReceiptStatus::Included
     );
 }
@@ -1233,11 +1233,11 @@ fn from_parts_engine_binding_round_trips() {
     assert_eq!(receipt.genesis_pin(), &pin);
     let inclusion = log.inclusion_proof(3, 4).unwrap();
     assert_eq!(
-        receipt_status(&receipt, &cp, Some(&inclusion), 0),
+        receipt_status(&receipt, &cp, Some(&inclusion), 0, 0),
         ReceiptStatus::Included
     );
     assert_eq!(
-        receipt_status(&receipt, &cp, None, 2_001),
+        receipt_status(&receipt, &cp, None, 2_001, 0),
         ReceiptStatus::Overdue
     );
 
@@ -1285,18 +1285,30 @@ fn bindings_separate_signature_spaces() {
             WitnessError::MissingLogSignature
         ));
     }
-    // The note line is the same key (same name and note key ID): it is reported invalid.
-    let both = format!(
-        "{}{}",
-        String::from_utf8(rpl_note.clone()).unwrap(),
-        String::from_utf8(engine_note.clone())
+    // The engine's line is the same key (same name and note key ID): before the valid line it is
+    // reported invalid (and tolerated); after it, it is skipped without verifying again.
+    let line = |note: &[u8]| {
+        String::from_utf8(note.to_vec())
             .unwrap()
             .rsplit_once("\n\n")
             .unwrap()
             .1
+            .to_owned()
+    };
+    let invalid_first = format!(
+        "{}{}",
+        String::from_utf8(engine_note.clone()).unwrap(),
+        line(&rpl_note)
     );
-    let opened = rpl_policy.open(both.as_bytes()).unwrap();
+    let opened = rpl_policy.open(invalid_first.as_bytes()).unwrap();
     assert_eq!(opened.invalid_signers(), &[origin]);
+    let valid_first = format!(
+        "{}{}",
+        String::from_utf8(rpl_note.clone()).unwrap(),
+        line(&engine_note)
+    );
+    let opened = rpl_policy.open(valid_first.as_bytes()).unwrap();
+    assert_eq!(opened.invalid_signers(), &[] as &[String]);
 
     // Receipt batches, both ways.
     let batch = BatchTree::new(&[Hash([5; 32])])
@@ -1396,7 +1408,6 @@ fn bootstrap_phase_rules_from_parts() {
     let ok = [
         parts(&[], 0, &[], 0, Unattested),
         parts(&[], 0, &tsas, 3, Tsa),
-        parts(&witnesses, 2, &tsas, 3, Tsa),
         parts(&witnesses, 2, &[], 0, Witnessed),
         parts(&witnesses, 3, &tsas, 3, Witnessed),
     ];
@@ -1469,6 +1480,15 @@ fn bootstrap_phase_rules_genesis() {
             bootstrap: Tsa,
             ..base.clone()
         },
+        false, // the TSA phase has no witnesses
+    );
+    check_genesis(
+        GenesisParams {
+            witnesses: Vec::new(),
+            k: 0,
+            bootstrap: Tsa,
+            ..base.clone()
+        },
         true,
     );
     check_genesis(
@@ -1483,4 +1503,230 @@ fn bootstrap_phase_rules_genesis() {
     assert_eq!(Unattested.code(), None);
     assert_eq!(Tsa.code(), Some(1));
     assert_eq!(Witnessed.code(), Some(2));
+}
+
+// =========================================================================
+// Review fixes (M1–M4, m1–m7)
+// =========================================================================
+
+#[test]
+fn genesis_decoding_bounds_allocation_and_size() {
+    // 7 bytes claiming 65 535 witnesses: refused as truncated, without reserving for them.
+    assert_eq!(
+        Genesis::from_bytes(&[0x01, 0x01, b'a', 0x00, 0x00, 0xff, 0xff]),
+        Err(GenesisError::Truncated)
+    );
+    assert_eq!(
+        Genesis::from_bytes(&[0x01, 0x01, b'a', 0xff, 0xff]),
+        Err(GenesisError::Truncated)
+    );
+    // Longer than one entry: refused right after the format byte.
+    let mut big = vec![0x01];
+    big.resize(65_536, 0);
+    assert!(matches!(
+        Genesis::from_bytes(&big),
+        Err(GenesisError::InvalidPolicy(_))
+    ));
+    big[0] = 2;
+    assert_eq!(
+        Genesis::from_bytes(&big),
+        Err(GenesisError::UnsupportedFormat(2))
+    );
+}
+
+#[test]
+fn duplicate_witness_keys_and_tsa_certificates_are_rejected() {
+    let base = vector_genesis().params().clone();
+    let mut same_key = base.clone();
+    same_key.witnesses[1].key = same_key.witnesses[0].key.clone();
+    check_genesis(same_key.clone(), false);
+    let mut same_cert = base.clone();
+    same_cert.timestamp_authorities[2].cert_hash = same_cert.timestamp_authorities[0].cert_hash;
+    check_genesis(same_cert, false);
+    // from_parts too.
+    let binding = engine_binding("d.example", Hash([3; 32]));
+    assert!(matches!(
+        WitnessPolicy::from_parts(
+            binding,
+            &same_key.log_keys,
+            &same_key.witnesses,
+            2,
+            &[],
+            0,
+            BootstrapPhase::Witnessed
+        ),
+        Err(WitnessError::InvalidPolicy(_))
+    ));
+}
+
+#[test]
+fn names_with_control_characters_and_binding_delimiters() {
+    let mut bad = vector_genesis().params().clone();
+    bad.witnesses[0].name = "w0\u{1}.example".into();
+    check_genesis(bad, false);
+    let mut bad = vector_genesis().params().clone();
+    bad.witnesses[0].name = "w0\u{7f}.example".into();
+    check_genesis(bad, false);
+    // parse_vkey refuses a control character in the name.
+    let key = vector_key(CODE1);
+    let name = KeyName::new("v\u{1}.example".into()).unwrap();
+    assert!(matches!(
+        parse_vkey(&encode_vkey(&name, key.public_key())),
+        Err(CompositeError::MalformedVerifierKey(_))
+    ));
+    // The binding: a prefix ends with '/', an origin doesn't start with one.
+    let pin = Hash([4; 32]);
+    assert!(matches!(
+        LogBinding::new(
+            b"stationhouse/engine-tlog/1",
+            ENGINE_KEY_ID_DOMAIN,
+            "o.example",
+            pin
+        ),
+        Err(CompositeError::InvalidBinding(_))
+    ));
+    assert!(matches!(
+        LogBinding::new(ENGINE_CTX_PREFIX, ENGINE_KEY_ID_DOMAIN, "/o.example", pin),
+        Err(CompositeError::InvalidBinding(_))
+    ));
+    check_genesis(
+        GenesisParams {
+            origin: "/o.example".into(),
+            ..vector_genesis().params().clone()
+        },
+        false,
+    );
+}
+
+#[test]
+fn receipt_status_compares_the_whole_binding() {
+    // Two tenants sharing origin and pin, separated by prefix and key-ID domain.
+    let origin = "shared.example/log";
+    let pin = record_hash(b"shared leaf 0");
+    let key = composite_key(CODE3, 151);
+    let pk = key.public_key().clone();
+    let rpl_policy = unattested(LogBinding::rpl(origin, pin).unwrap(), &pk);
+    let engine_policy = unattested(engine_binding(origin, pin), &pk);
+    let rpl_signer = LogSigner::with_binding(
+        LogBinding::rpl(origin, pin).unwrap(),
+        composite_key(CODE3, 151),
+        rng(1),
+    );
+    let engine_signer = LogSigner::with_binding(engine_binding(origin, pin), key, rng(2));
+
+    let log = log_of(origin, &[1, 2]);
+    let tree = BatchTree::new(&[log.leaf_hash(1)]).unwrap();
+    let note = tree.batch(origin, 1, 10, 20).sign(&rpl_signer).unwrap();
+    let receipt = Receipt::open(&note, 1, log.leaf_hash(1), &[], &rpl_policy).unwrap();
+    assert_eq!(receipt.binding(), rpl_policy.binding());
+    let inclusion = log.inclusion_proof(1, 2).unwrap();
+
+    let rpl_cp = rpl_policy
+        .open(&rpl_signer.sign_checkpoint(&log.checkpoint()).unwrap())
+        .unwrap();
+    let engine_cp = engine_policy
+        .open(&engine_signer.sign_checkpoint(&log.checkpoint()).unwrap())
+        .unwrap();
+    assert_eq!(rpl_cp.genesis_pin(), engine_cp.genesis_pin());
+    assert_eq!(
+        receipt_status(&receipt, &rpl_cp, Some(&inclusion), 1_000, 0),
+        ReceiptStatus::Included
+    );
+    // Another tenant's checkpoint: Pending, whether it would include or be overdue.
+    assert_eq!(
+        receipt_status(&receipt, &engine_cp, Some(&inclusion), 1_000, 0),
+        ReceiptStatus::Pending
+    );
+    assert_eq!(
+        receipt_status(&receipt, &engine_cp, None, 1_000, 0),
+        ReceiptStatus::Pending
+    );
+    // Proofs longer than 64 hashes are refused before they are copied.
+    let oversized_proof = vec![Hash([0; 32]); 65];
+    assert!(matches!(
+        Receipt::open(&note, 1, log.leaf_hash(1), &oversized_proof, &rpl_policy),
+        Err(ReceiptError::InvalidProof)
+    ));
+    assert_eq!(
+        receipt_status(&receipt, &rpl_cp, Some(&oversized_proof), 0, 0),
+        ReceiptStatus::Pending
+    );
+}
+
+#[test]
+fn oversized_notes_are_refused_early() {
+    let keys = TestKeys::new(ORIGIN, 0, 161);
+    let policy = keys.policy_v1();
+    // A checkpoint text past 65 535 bytes (long extension lines) can't carry a log signature.
+    let cp = log_of(ORIGIN, &[1]).checkpoint();
+    let ext = "x".repeat(1000);
+    let exts: Vec<&str> = (0..70).map(|_| ext.as_str()).collect();
+    let text = tlog_checkpoint::CheckpointText::new(ORIGIN, cp.size, cp.root, &exts)
+        .unwrap()
+        .to_bytes();
+    assert!(text.len() > 65_535);
+    let fake = NoteSignature::new(KeyName::new(ORIGIN.into()).unwrap(), 1, vec![0; 64]);
+    let note = Note::new(&text, std::slice::from_ref(&fake))
+        .unwrap()
+        .to_bytes();
+    assert!(matches!(
+        policy.open(&note),
+        Err(WitnessError::MalformedCheckpoint)
+    ));
+    // A batch text of many short lines is refused without collecting them.
+    let many = format!("rpl-receipt-batch/v1\n{}", "\n".repeat(100_000));
+    assert!(matches!(
+        ReceiptBatch::from_text(many.as_bytes()),
+        Err(ReceiptError::MalformedBatch)
+    ));
+    let lines = format!(
+        "rpl-receipt-batch/v1\n{ORIGIN}\n0\n1\n{}\n7\n8\n",
+        "A".repeat(44)
+    );
+    assert!(ReceiptBatch::from_text(lines.as_bytes()).is_err());
+}
+
+#[test]
+fn from_parts_parity_helpers() {
+    let keys = TestKeys::new(ORIGIN, 0, 171);
+    let g = keys.genesis(0);
+    let policy = keys.policy_v1();
+    assert_eq!(policy.timestamp_authorities(), g.timestamp_authorities());
+    assert_eq!(policy.k_tsa(), 3);
+    // LogBinding::is_entry_zero_of, for a tenant without a Genesis.
+    let pin = record_hash(b"the engine's leaf 0");
+    let binding = engine_binding("e.example", pin);
+    let mut log = MemLog::new("e.example");
+    log.append(b"the engine's leaf 0");
+    log.append(b"x");
+    let cp = log.checkpoint();
+    let proof = log.inclusion_proof(0, 2).unwrap();
+    assert!(binding.is_entry_zero_of(&cp, &proof));
+    assert!(!engine_binding("e.example", Hash([0; 32])).is_entry_zero_of(&cp, &proof));
+    assert!(!binding.is_entry_zero_of(&cp, &vec![Hash([0; 32]); 65]));
+    assert!(!g.is_entry_zero_of(&cp, &vec![Hash([0; 32]); 65]));
+    // from_vkey: the key's name must be the binding's origin.
+    let key = composite_key(CODE3, 171);
+    let other = KeyName::new("not-the-origin.example".into()).unwrap();
+    assert!(matches!(
+        CompositeNoteVerifier::from_vkey(
+            &encode_vkey(&other, key.public_key()),
+            SignatureKind::Checkpoint,
+            &binding
+        ),
+        Err(CompositeError::NameMismatch { .. })
+    ));
+    let own = KeyName::new("e.example".into()).unwrap();
+    assert!(
+        CompositeNoteVerifier::from_vkey(
+            &encode_vkey(&own, key.public_key()),
+            SignatureKind::Checkpoint,
+            &binding
+        )
+        .is_ok()
+    );
+    // Re-exported signed-note types.
+    let _: Option<rpl_tlog::NoteSignature> = None;
+    let _: Option<rpl_tlog::NoteError> = None;
+    let _: Option<rpl_tlog::Note> = None;
 }

@@ -45,25 +45,29 @@
 //! ```
 //!
 //! Lists keep the order they are given in; the order is part of the encoding (and so of the pin).
-//! Decoding is strict: a wrong format byte, a truncated field, an unknown code, a length that
+//! Decoding is strict: an input longer than one log entry (checked right after the format byte,
+//! before anything is allocated), a wrong format byte, a truncated field, an unknown code, a length that
 //! doesn't match its algorithm, or any trailing byte is an error, and a decoded genesis must also
 //! pass the validation below.
 //!
 //! # Validation
 //!
-//! - `origin` is 1 to 128 bytes of printable ASCII (`0x21..=0x7e`) other than `+`. It is the
-//!   checkpoint origin line and also the log key's signed-note key name, which can contain no
-//!   space or `+` (C2SP `signed-note`).
+//! - `origin` is 1 to 128 bytes of printable ASCII (`0x21..=0x7e`) other than `+`, and doesn't
+//!   start with `/`. It is the checkpoint origin line and also the log key's signed-note key name,
+//!   which can contain no space or `+` (C2SP `signed-note`); the `/` rule is the binding's
+//!   ([`crate::LogBinding`]).
 //! - At least one log key; no two with the same public-key bytes (whatever their codes); no two
 //!   with the same signed-note key ID (so each signature line names exactly one key).
 //! - Witness names are valid signed-note key names (non-empty, at most 255 bytes, no whitespace,
-//!   no `+`), pairwise distinct and different from `origin`. With `n` witnesses, `k ≤ n`, and
-//!   `2k > n` when `n > 0` (so `k = 0` exactly when `n = 0`; SPEC §7.4).
+//!   no `+`) without control characters, pairwise distinct and different from `origin`; witness
+//!   keys are pairwise distinct too (one key under two names would fill two slots). With `n`
+//!   witnesses, `k ≤ n`, and `2k > n` when `n > 0` (so `k = 0` exactly when `n = 0`; SPEC §7.4).
 //! - Timestamp-authority names are 1 to 255 bytes of UTF-8 with no control characters, pairwise
-//!   distinct. With `m` authorities, `k_tsa = 0` when `m = 0`, and `3 ≤ k_tsa ≤ m` otherwise
-//!   (`P_k_tsa ≥ 3` is a SPEC hard bound, §7.5).
+//!   distinct, as are their certificate hashes. With `m` authorities, `k_tsa = 0` when `m = 0`,
+//!   and `3 ≤ k_tsa ≤ m` otherwise (`P_k_tsa ≥ 3` is a SPEC hard bound, §7.5).
 //! - The bootstrap phase is consistent: the timestamp-authority phase needs a non-empty authority
-//!   list (so `3 ≤ k_tsa ≤ m`), and the witnessed phase needs `k ≥ 1`. The unattested phase
+//!   list (so `3 ≤ k_tsa ≤ m`) and no witnesses (`k = 0`, SPEC §7.4: witnesses come with the
+//!   cutover), and the witnessed phase needs `k ≥ 1`. The unattested phase
 //!   ([`BootstrapPhase::Unattested`]) isn't allowed in an RPL genesis.
 //! - The encoding fits in one log entry: at most [`crate::api::MAX_ENTRY_LEN`] bytes.
 
@@ -89,6 +93,7 @@ pub const MIN_K_TSA: u16 = 3;
 pub const ML_DSA_44_PUBLIC_KEY_LEN: usize = 1312;
 
 /// A witness's cosignature algorithm.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WitnessAlg {
     /// C2SP `subtree/v1` checkpoint cosignatures with ML-DSA-44 (wire code 1, parameter 0).
@@ -165,6 +170,7 @@ pub struct TimestampAuthority {
 }
 
 /// The bootstrap phase a log starts in (SPEC §7.4).
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BootstrapPhase {
     /// Phase 1: checkpoint time comes from RFC 3161 timestamp authorities (wire value 1). Needs a
@@ -212,6 +218,7 @@ pub struct GenesisParams {
 }
 
 /// Why a genesis entry failed to decode or validate.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum GenesisError {
     /// The bytes end before the encoding does.
@@ -242,16 +249,22 @@ pub struct Genesis {
 // `tlog_core::Hash` is a byte array with derived `PartialEq`, so equality is total.
 impl Eq for Genesis {}
 
-fn valid_key_name(name: &str) -> bool {
-    KeyName::new(name.to_owned()).is_ok()
+/// A signed-note key name (non-empty, at most 255 bytes, no whitespace or `+`) with no control
+/// character: a signed note can't contain one, so such a name could never sign.
+pub(crate) fn valid_key_name(name: &str) -> bool {
+    KeyName::new(name.to_owned()).is_ok() && !name.chars().any(char::is_control)
 }
 
 fn valid_origin(origin: &str) -> bool {
     (1..=MAX_ORIGIN_LEN).contains(&origin.len())
+        && !origin.starts_with('/')
         && origin
             .bytes()
             .all(|b| (0x21..=0x7e).contains(&b) && b != b'+')
 }
+
+/// The most hashes an RFC 6962 inclusion proof can have, for any `u64` tree size.
+pub(crate) const MAX_PROOF_LEN: usize = 64;
 
 fn valid_tsa_name(name: &str) -> bool {
     (1..=255).contains(&name.len()) && !name.chars().any(char::is_control)
@@ -260,7 +273,7 @@ fn valid_tsa_name(name: &str) -> bool {
 fn validate(p: &GenesisParams) -> Result<(), GenesisError> {
     if !valid_origin(&p.origin) {
         return Err(GenesisError::InvalidPolicy(
-            "origin must be 1 to 128 bytes of printable ASCII other than '+'",
+            "origin must be 1 to 128 bytes of printable ASCII other than '+', not starting with '/'",
         ));
     }
     if p.bootstrap == BootstrapPhase::Unattested {
@@ -289,6 +302,7 @@ pub(crate) fn validate_policy(p: &GenesisParams) -> Result<(), &'static str> {
         }
     }
     let mut names = BTreeSet::new();
+    let mut witness_keys = BTreeSet::new();
     for w in &p.witnesses {
         if !valid_key_name(&w.name) {
             return Err("a witness name isn't a valid key name");
@@ -298,6 +312,10 @@ pub(crate) fn validate_policy(p: &GenesisParams) -> Result<(), &'static str> {
         }
         if !names.insert(w.name.as_str()) {
             return Err("duplicate witness name");
+        }
+        // One key under two names would let its holder fill two of the k slots.
+        if !witness_keys.insert(w.key.as_slice()) {
+            return Err("duplicate witness key");
         }
         if w.key.len() != w.alg.public_key_len() {
             return Err("a witness key has the wrong length for its algorithm");
@@ -312,6 +330,7 @@ pub(crate) fn validate_policy(p: &GenesisParams) -> Result<(), &'static str> {
         return Err("2k > n is required");
     }
     let mut tsa_names = BTreeSet::new();
+    let mut tsa_certs = BTreeSet::new();
     for tsa in &p.timestamp_authorities {
         if !valid_tsa_name(&tsa.name) {
             return Err(
@@ -320,6 +339,9 @@ pub(crate) fn validate_policy(p: &GenesisParams) -> Result<(), &'static str> {
         }
         if !tsa_names.insert(tsa.name.as_str()) {
             return Err("duplicate timestamp-authority name");
+        }
+        if !tsa_certs.insert(tsa.cert_hash) {
+            return Err("duplicate timestamp-authority certificate");
         }
     }
     let m = p.timestamp_authorities.len();
@@ -334,6 +356,9 @@ pub(crate) fn validate_policy(p: &GenesisParams) -> Result<(), &'static str> {
     match p.bootstrap {
         BootstrapPhase::TimestampAuthority if m == 0 => {
             Err("the timestamp-authority phase needs timestamp authorities")
+        }
+        BootstrapPhase::TimestampAuthority if n != 0 => {
+            Err("the timestamp-authority phase has no witnesses (SPEC §7.4)")
         }
         BootstrapPhase::Witnessed if k == 0 => Err("the witnessed phase needs k >= 1"),
         BootstrapPhase::Unattested if k != 0 || m != 0 => {
@@ -395,6 +420,14 @@ fn encode(p: &GenesisParams) -> Result<Vec<u8>, GenesisError> {
     }
     Ok(out)
 }
+
+// The fewest bytes one list element takes on the wire, to bound pre-allocation by the input.
+/// A log key: code, length, and the shortest composite public key (2624 bytes).
+const MIN_LOG_KEY_WIRE: usize = 2 + 2 + 2624;
+/// A witness: a 1-byte name with its length, code, parameter, length, and an ML-DSA-44 key.
+const MIN_WITNESS_WIRE: usize = 1 + 1 + 2 + 2 + 2 + ML_DSA_44_PUBLIC_KEY_LEN;
+/// A timestamp authority: a 1-byte name with its length, and the certificate hash.
+const MIN_TSA_WIRE: usize = 1 + 1 + 32;
 
 /// A strict reader over the encoding.
 struct Reader<'a> {
@@ -465,9 +498,15 @@ impl Genesis {
         if format != GENESIS_FORMAT {
             return Err(GenesisError::UnsupportedFormat(format));
         }
+        if bytes.len() > MAX_ENTRY_LEN {
+            return Err(GenesisError::InvalidPolicy(
+                "the genesis doesn't fit in one log entry",
+            ));
+        }
         let origin = r.str8()?;
         let n_log = r.u16()?;
-        let mut log_keys = Vec::with_capacity(usize::from(n_log));
+        let mut log_keys =
+            Vec::with_capacity(usize::from(n_log).min(r.rest.len() / MIN_LOG_KEY_WIRE));
         for _ in 0..n_log {
             let alg = Algorithm::try_from(r.u16()?)
                 .map_err(|_| GenesisError::Malformed("unknown log key algorithm"))?;
@@ -476,7 +515,8 @@ impl Genesis {
             log_keys.push(pk);
         }
         let n_wit = r.u16()?;
-        let mut witnesses = Vec::with_capacity(usize::from(n_wit));
+        let mut witnesses =
+            Vec::with_capacity(usize::from(n_wit).min(r.rest.len() / MIN_WITNESS_WIRE));
         for _ in 0..n_wit {
             let name = r.str8()?;
             let code = r.u16()?;
@@ -492,7 +532,8 @@ impl Genesis {
         }
         let k = r.u16()?;
         let n_tsa = r.u16()?;
-        let mut timestamp_authorities = Vec::with_capacity(usize::from(n_tsa));
+        let mut timestamp_authorities =
+            Vec::with_capacity(usize::from(n_tsa).min(r.rest.len() / MIN_TSA_WIRE));
         for _ in 0..n_tsa {
             let name = r.str8()?;
             let cert_hash = r.array32()?;
@@ -593,8 +634,14 @@ impl Genesis {
     /// non-empty, and the inclusion proof of leaf 0 with leaf hash [`Genesis::pin`] verifies.
     #[must_use]
     pub fn is_entry_zero_of(&self, cp: &Checkpoint, proof: &[Hash]) -> bool {
-        cp.origin == self.params.origin
-            && cp.size > 0
-            && verify_inclusion_proof(&proof.to_vec(), cp.size, cp.root, 0, self.pin).is_ok()
+        is_leaf_zero(&self.params.origin, &self.pin, cp, proof)
     }
+}
+
+/// Whether `proof` shows that `pin` is leaf 0 of `cp`'s tree, for the log `origin`.
+pub(crate) fn is_leaf_zero(origin: &str, pin: &Hash, cp: &Checkpoint, proof: &[Hash]) -> bool {
+    cp.origin == origin
+        && cp.size > 0
+        && proof.len() <= MAX_PROOF_LEN
+        && verify_inclusion_proof(&proof.to_vec(), cp.size, cp.root, 0, *pin).is_ok()
 }

@@ -36,7 +36,7 @@ use tlog_cosignature::SubtreeV1NoteVerifier;
 use crate::{
     UnixMillis,
     checkpoint::Checkpoint,
-    composite::{CompositeError, CompositeNoteVerifier, LogBinding, SignatureKind},
+    composite::{CompositeError, CompositeNoteVerifier, LogBinding, MAX_BODY_LEN, SignatureKind},
     genesis::{
         BootstrapPhase, Genesis, GenesisParams, GenesisWitness, TimestampAuthority, WitnessAlg,
         validate_policy,
@@ -48,6 +48,7 @@ use crate::{
 const SUBTREE_V1_COSIGNATURE_LEN: usize = 8 + 2420;
 
 /// Why a checkpoint note was rejected, or a policy couldn't be built.
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum WitnessError {
     /// The note didn't parse, or a verifier key was invalid.
@@ -95,6 +96,8 @@ type VerifierKey = (KeyName, u32);
 /// Witnesses are identified by key name and counted at most once.
 pub struct WitnessPolicy {
     binding: LogBinding,
+    timestamp_authorities: Vec<TimestampAuthority>,
+    k_tsa: u16,
     origin: String,
     genesis_pin: Hash,
     bootstrap: BootstrapPhase,
@@ -183,12 +186,13 @@ impl WitnessPolicy {
     /// [`BootstrapPhase::Unattested`] is allowed:
     ///
     /// - at least one log key, no duplicate key bytes, no shared signed-note key ID;
-    /// - witness names valid, distinct and not the origin, keys of the right length; `k ≤ n`, and
-    ///   `2k > n` when `n > 0`;
+    /// - witness names valid (no control characters), distinct and not the origin, keys of the
+    ///   right length; `k ≤ n`, and `2k > n` when `n > 0`;
     /// - timestamp-authority names valid and distinct; `k_tsa = 0` with none, `3 ≤ k_tsa ≤ m`
     ///   otherwise;
-    /// - the phase: `TimestampAuthority` needs authorities, `Witnessed` needs `k ≥ 1`, and
-    ///   `Unattested` needs `k = 0` and no authorities.
+    /// - the phase: `TimestampAuthority` needs authorities and no witnesses (`k = 0`),
+    ///   `Witnessed` needs `k ≥ 1`, and `Unattested` needs `k = 0` and no authorities;
+    /// - witness keys and authority certificate hashes are pairwise distinct, across names.
     ///
     /// # Errors
     ///
@@ -253,6 +257,8 @@ impl WitnessPolicy {
         Ok(Self {
             genesis_pin: binding.genesis_pin(),
             binding,
+            timestamp_authorities: timestamp_authorities.to_vec(),
+            k_tsa,
             origin,
             bootstrap,
             log_checkpoint,
@@ -261,6 +267,18 @@ impl WitnessPolicy {
             witness_names,
             k: usize::from(k),
         })
+    }
+
+    /// The timestamp authorities (RFC 3161 token verification comes in a later release).
+    #[must_use]
+    pub fn timestamp_authorities(&self) -> &[TimestampAuthority] {
+        &self.timestamp_authorities
+    }
+
+    /// The number of distinct timestamp authorities a checkpoint's time needs.
+    #[must_use]
+    pub fn k_tsa(&self) -> u16 {
+        self.k_tsa
     }
 
     /// The binding every log signature is verified under.
@@ -330,6 +348,11 @@ impl WitnessPolicy {
     /// Any [`WitnessError`] but `UnsupportedWitnessAlgorithm` and `InvalidPolicy`.
     pub fn open(&self, note_bytes: &[u8]) -> Result<CosignedCheckpoint, WitnessError> {
         let note = Note::from_bytes(note_bytes)?;
+        // A composite signature covers at most 65 535 bytes of text: a longer note can't carry
+        // the log's signature, so reject it before parsing or verifying anything.
+        if note.text().len() > MAX_BODY_LEN {
+            return Err(WitnessError::MalformedCheckpoint);
+        }
         let text = CheckpointText::from_bytes(note.text())
             .map_err(|_| WitnessError::MalformedCheckpoint)?;
         if text.size() == 0 && *text.hash() != EMPTY_HASH {
@@ -345,12 +368,20 @@ impl WitnessPolicy {
         let mut cosign_times: BTreeMap<String, UnixMillis> = BTreeMap::new();
         let mut invalid_set: BTreeSet<String> = BTreeSet::new();
         let mut ignored_set: BTreeSet<String> = BTreeSet::new();
+        let mut verified_log_keys: BTreeSet<VerifierKey> = BTreeSet::new();
         for sig in note.signatures() {
             let key = (sig.name().clone(), sig.id());
             let name = sig.name().as_str();
             if let Some(verifier) = self.log_checkpoint.get(&key) {
+                // Once a log key has verified on this note, its further lines change nothing:
+                // skip them rather than verify again. (Invalid lines before a valid one are still
+                // tolerated, so poisoning can't block a valid signature.)
+                if verified_log_keys.contains(&key) {
+                    continue;
+                }
                 if verifier.verify(note.text(), sig.signature()) {
                     log_algorithms.insert(verifier.algorithm().code());
+                    verified_log_keys.insert(key);
                 } else {
                     invalid_set.insert(name.to_owned());
                 }
@@ -387,6 +418,7 @@ impl WitnessPolicy {
             .collect();
         Ok(CosignedCheckpoint {
             checkpoint: Checkpoint::from_text(&text),
+            binding: self.binding.clone(),
             genesis_pin: self.genesis_pin,
             log_algorithms: log_algorithms
                 .into_iter()
@@ -408,6 +440,7 @@ impl WitnessPolicy {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CosignedCheckpoint {
     checkpoint: Checkpoint,
+    binding: LogBinding,
     genesis_pin: Hash,
     log_algorithms: Vec<Algorithm>,
     cosign_times: BTreeMap<String, UnixMillis>,
@@ -431,6 +464,12 @@ impl CosignedCheckpoint {
     #[must_use]
     pub fn genesis_pin(&self) -> &Hash {
         &self.genesis_pin
+    }
+
+    /// The binding the checkpoint was opened under (prefix, key-ID domain, origin, pin).
+    #[must_use]
+    pub fn binding(&self) -> &LogBinding {
+        &self.binding
     }
 
     /// The algorithms of the log keys whose signature verified, in code order.
@@ -474,6 +513,17 @@ impl CosignedCheckpoint {
     #[must_use]
     pub fn latest_cosign_time(&self) -> Option<UnixMillis> {
         self.cosign_times.values().copied().max()
+    }
+
+    /// The earliest cosignature timestamp, or `None` with no cosignatures.
+    ///
+    /// With fewer than `k` compromised witnesses, at least one cosigner is honest, and its
+    /// timestamp is no earlier than this; so this (less the timestamp's rounding) is a lower bound
+    /// on when the checkpoint was cosigned that colluding witnesses can't push later. Accusations
+    /// rely on it ([`crate::receipt_status`]).
+    #[must_use]
+    pub fn earliest_cosign_time(&self) -> Option<UnixMillis> {
+        self.cosign_times.values().copied().min()
     }
 
     /// The signed note, as received.
