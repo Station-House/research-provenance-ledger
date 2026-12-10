@@ -1,5 +1,5 @@
 //! A tile that doesn't authenticate against the log's signed root (a corrupted or tampered tile
-//! from any party on the path) is a read fault, never a fork: `PublishError::Tiles`, transient
+//! from any party on the path) is a read fault, never a fork: `PublishError::TileRead`, transient
 //! (exit 2), with nothing fetched, sealed or mirrored after it. Tiles that authenticate and show
 //! another root at the mirror head's size are still `PublishError::Inconsistent`, a safety stop
 //! (exit 4).
@@ -29,7 +29,7 @@ fn restore(world: &World, path: &str, bytes: Vec<u8>) {
 
 fn assert_read_fault(err: &PublishError) {
     assert!(
-        matches!(err, PublishError::Tiles(TileError::InconsistentRoot)),
+        matches!(err, PublishError::TileRead(TileError::InconsistentRoot)),
         "{err:?}"
     );
     assert_eq!(err.class(), ErrorClass::Transient, "{err:?}");

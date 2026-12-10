@@ -288,7 +288,7 @@ async fn a_corrupt_tile_is_a_read_fault() {
     assert!(
         matches!(
             err,
-            PublishError::Tiles(rpl_tlog::TileError::InconsistentRoot)
+            PublishError::TileRead(rpl_tlog::TileError::InconsistentRoot)
         ),
         "{err:?}"
     );

@@ -11,7 +11,7 @@ use crate::{
     config::{LogConfig, Options, PublisherConfig},
     error::PublishError,
     io::{Clock, Entropy, Http},
-    log::LogClient,
+    log::{LogClient, tile_error},
     mirror::{HeadUpdate, Mirror, MirrorRefusal},
     tokens::{TokenSet, fetch_tokens},
 };
@@ -496,9 +496,7 @@ async fn verify_sealed<H: Http, C: Clock>(
         inclusion_tiles(index, m_cp.size).map_err(PublishError::Tiles)?,
     )
     .await?;
-    let inclusion = tiles
-        .inclusion_proof(m_cp, index)
-        .map_err(PublishError::Tiles)?;
+    let inclusion = tiles.inclusion_proof(m_cp, index).map_err(tile_error)?;
     let reason = record
         .verify(index, log.policy(), m, &inclusion, &sealed_to_m)
         .err();

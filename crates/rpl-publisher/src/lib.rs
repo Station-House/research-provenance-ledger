@@ -39,7 +39,8 @@
 //! earlier one. A rollback (`size(S) < size(H)`) or a missing proof (tiles authenticated against
 //! the new checkpoint's root that don't prove `H`) is a [`ErrorClass::Safety`] stop before any
 //! token is fetched. A tile that doesn't authenticate is no proof either way: the run stops
-//! with [`ErrorClass::Transient`], and nothing is mirrored after it.
+//! with [`PublishError::TileRead`] ([`ErrorClass::Transient`]), and nothing is mirrored after
+//! it.
 //!
 //! **The mirror never receives a checkpoint whose seal record didn't count.** In a sealing run,
 //! `M` is mirrored only if a scan of **every** entry of `M` from leaf 0 (`rpl-tlog`'s

@@ -67,11 +67,14 @@ fn tile_cap(path: &str) -> usize {
 
 /// A [`TileError`] from tiles the log served and the caller fetched. A tile that doesn't
 /// authenticate against the signed root ([`TileError::InconsistentRoot`]) or a malformed entry
-/// bundle is a read fault, no evidence about the log (any party on the path can corrupt a tile):
-/// [`crate::ErrorClass::Transient`]. Anything else is a planning bug: a safety stop
-/// ([`PublishError::class`]).
-fn tile_error(e: TileError) -> PublishError {
-    PublishError::Tiles(e)
+/// bundle is unauthenticated bytes, a read fault and no evidence about the log (any party on the
+/// path can corrupt a tile): [`PublishError::TileRead`], transient. Anything else is a planning
+/// bug: [`PublishError::Tiles`], a safety stop.
+pub(crate) fn tile_error(e: TileError) -> PublishError {
+    match e {
+        TileError::InconsistentRoot | TileError::MalformedBundle => PublishError::TileRead(e),
+        e => PublishError::Tiles(e),
+    }
 }
 
 impl<'a, H: Http, C: Clock> LogClient<'a, H, C> {
@@ -170,8 +173,9 @@ impl<'a, H: Http, C: Clock> LogClient<'a, H, C> {
     ///
     /// [`PublishError::Rollback`] if `new` is smaller, [`PublishError::Inconsistent`] if no proof
     /// exists (a fork: tiles authenticated against `new`'s root show another root at `old`'s
-    /// size, or different origins), [`PublishError::Tiles`] if a tile doesn't authenticate
-    /// against `new`'s root (a read fault, no verdict: transient) or can't be planned.
+    /// size, or different origins), [`PublishError::TileRead`] if a tile doesn't authenticate
+    /// against `new`'s root (a read fault, no verdict: transient), [`PublishError::Tiles`] if
+    /// the tiles can't be planned.
     pub(crate) async fn prove_extends(
         &self,
         old: &Checkpoint,
@@ -497,5 +501,189 @@ mod tests {
         assert_eq!(message(&[b'x'; 500]).len(), MAX_MESSAGE_CHARS);
         assert_eq!(tile_cap("tile/entries/000"), MAX_BUNDLE_LEN);
         assert_eq!(tile_cap("tile/0/000"), MAX_HASH_TILE_LEN);
+    }
+
+    /// The same tampered tile, the level-0 hash tile every read below needs, is
+    /// [`PublishError::TileRead`] (transient) in each of the three paths that read tiles:
+    /// `prove_extends`, `scan` and `entries`; never `Inconsistent`, `Tiles` or a scan alarm.
+    /// A malformed entry bundle is `TileRead` too. With the tiles intact, each path succeeds.
+    mod tile_reads {
+        use std::{cell::RefCell, collections::BTreeMap};
+
+        use rand::{SeedableRng, rngs::StdRng};
+        use rpl_tlog::{
+            BootstrapPhase, Genesis, GenesisParams, LogSigner, TimestampAuthority,
+            memlog::MemLog,
+            rpl_sig::{Algorithm, SigningKey},
+        };
+
+        use super::*;
+        use crate::{ErrorClass, io::HttpError};
+
+        const ORIGIN: &str = "example.org/rpl-publisher-unit";
+        const URL: &str = "https://log.test";
+
+        struct Tiles(RefCell<BTreeMap<String, Vec<u8>>>);
+
+        impl Http for Tiles {
+            fn get(
+                &self,
+                url: &str,
+                _max_len: usize,
+            ) -> impl Future<Output = Result<HttpResponse, HttpError>> {
+                let path = url.strip_prefix(URL).unwrap().strip_prefix('/').unwrap();
+                let (status, body) = match self.0.borrow().get(path) {
+                    Some(b) => (200, b.clone()),
+                    None => (404, Vec::new()),
+                };
+                core::future::ready(Ok(HttpResponse {
+                    status,
+                    headers: Vec::new(),
+                    body,
+                }))
+            }
+
+            fn post(
+                &self,
+                _url: &str,
+                _content_type: &str,
+                _headers: &[(&str, &str)],
+                _body: &[u8],
+                _max_len: usize,
+            ) -> impl Future<Output = Result<HttpResponse, HttpError>> {
+                // These reads never post; if one did, it fails.
+                core::future::ready(Err(HttpError::Timeout))
+            }
+        }
+
+        struct NeverTimesOut;
+
+        impl Clock for NeverTimesOut {
+            fn now_ms(&self) -> u64 {
+                0
+            }
+
+            async fn sleep_ms(&self, _ms: u64) {
+                std::future::pending::<()>().await;
+            }
+        }
+
+        fn key() -> SigningKey {
+            let alg = Algorithm::MlDsa87SlhDsaSha2_128f;
+            let n = alg.slh_dsa_n();
+            SigningKey::from_seeds(alg, &[5; 32], &vec![6; n], &vec![7; n], &vec![8; n]).unwrap()
+        }
+
+        fn assert_tile_read(err: &PublishError, expected: &TileError, what: &str) {
+            assert!(
+                matches!(
+                    (err, expected),
+                    (
+                        PublishError::TileRead(TileError::InconsistentRoot),
+                        TileError::InconsistentRoot
+                    ) | (
+                        PublishError::TileRead(TileError::MalformedBundle),
+                        TileError::MalformedBundle
+                    )
+                ),
+                "{what}: {err:?}"
+            );
+            assert_eq!(err.class(), ErrorClass::Transient, "{what}");
+            assert_eq!(err.class().exit_code(), 2, "{what}");
+        }
+
+        #[tokio::test]
+        async fn the_same_tampered_tile_is_a_tile_read_in_every_path() {
+            // The genesis's authority pins are never checked here: nothing is sealed.
+            let genesis = Genesis::new(GenesisParams {
+                origin: ORIGIN.into(),
+                log_keys: vec![key().public_key().clone()],
+                witnesses: Vec::new(),
+                k: 0,
+                timestamp_authorities: ["a", "b", "c"]
+                    .iter()
+                    .map(|c| TimestampAuthority::single(format!("tsa-{c}"), [c.as_bytes()[0]; 32]))
+                    .collect(),
+                k_tsa: 3,
+                bootstrap: BootstrapPhase::TimestampAuthority,
+            })
+            .unwrap();
+            let signer = LogSigner::new(&genesis, key(), StdRng::seed_from_u64(1)).unwrap();
+            let log_config = LogConfig::new(URL, ORIGIN, genesis.as_bytes()).unwrap();
+            let options = Options::default();
+            let mut log = MemLog::new(ORIGIN);
+            log.append(genesis.as_bytes());
+            for i in 1..10u8 {
+                log.append(format!("entry {i}").as_bytes());
+            }
+            let size = log.size();
+            let h = log.checkpoint_at(4);
+            let s = log.checkpoint_at(size).clone();
+            let s_cosigned = log_config
+                .policy()
+                .open(&signer.sign_checkpoint(&s).unwrap())
+                .unwrap();
+            let http = Tiles(RefCell::new(log.tiles_for(size).into_iter().collect()));
+            let client = LogClient::new(&log_config, &options, &http, &NeverTimesOut);
+
+            // Intact: every path succeeds.
+            client
+                .prove_extends(&h, &s, &mut TileSet::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                client
+                    .scan(&s_cosigned, &mut TileSet::default())
+                    .await
+                    .unwrap()
+                    .alarms(),
+                []
+            );
+            assert_eq!(
+                client
+                    .entries(&s, 1..3, &mut TileSet::default())
+                    .await
+                    .unwrap(),
+                [b"entry 1".to_vec(), b"entry 2".to_vec()]
+            );
+
+            // The one level-0 hash tile, which all three read, tampered.
+            let hash_tile = consistency_tiles(h.size, s.size).unwrap();
+            assert_eq!(hash_tile, [format!("tile/0/000.p/{size}")]);
+            let bundle = format!("tile/entries/000.p/{size}");
+            for (path, expected) in [
+                (&hash_tile[0], TileError::InconsistentRoot),
+                (&bundle, TileError::MalformedBundle),
+            ] {
+                let original = http.0.borrow()[path].clone();
+                let mut bad = original.clone();
+                if path.starts_with("tile/entries/") {
+                    bad.push(0);
+                } else {
+                    bad[0] ^= 0x01;
+                }
+                http.0.borrow_mut().insert(path.clone(), bad);
+
+                if matches!(expected, TileError::InconsistentRoot) {
+                    // prove_extends reads hash tiles only.
+                    let err = client
+                        .prove_extends(&h, &s, &mut TileSet::default())
+                        .await
+                        .unwrap_err();
+                    assert_tile_read(&err, &expected, &format!("prove_extends, {path}"));
+                }
+                let Err(err) = client.scan(&s_cosigned, &mut TileSet::default()).await else {
+                    panic!("scan over {path} succeeded");
+                };
+                assert_tile_read(&err, &expected, &format!("scan, {path}"));
+                let err = client
+                    .entries(&s, 1..3, &mut TileSet::default())
+                    .await
+                    .unwrap_err();
+                assert_tile_read(&err, &expected, &format!("entries, {path}"));
+
+                http.0.borrow_mut().insert(path.clone(), original);
+            }
+        }
     }
 }
