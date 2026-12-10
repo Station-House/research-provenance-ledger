@@ -10,7 +10,7 @@ use std::{
 use crate::scan_state::{ScanStateEvent, ScanStateStore};
 
 /// The largest state file read: about 40 years of seals every 10 minutes at 32 bytes each.
-/// A larger file is a load error (the run scans from leaf 0).
+/// A larger file is a load error (the run stops, transient: an operator must look).
 pub const MAX_STATE_FILE_LEN: u64 = 64 << 20;
 
 /// A distinct temporary name per save in this process.

@@ -116,3 +116,97 @@ fn options_out_of_range_are_exit_1() {
         }
     }
 }
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=TEST-ONLY",
+            "-c",
+            "user.email=test-only@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+}
+
+fn bootstrap(config: &Path, out: &Path, key: Option<&str>) -> Output {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rpl-publisher"));
+    cmd.args([
+        "bootstrap-worker-state",
+        "--config",
+        config.to_str().unwrap(),
+        "--state-prefix",
+        "rpl-publisher/",
+        "--out",
+        out.to_str().unwrap(),
+    ])
+    .env_remove("STATE_HMAC_KEY");
+    if let Some(k) = key {
+        cmd.env("STATE_HMAC_KEY", k);
+    }
+    cmd.output().unwrap()
+}
+
+/// `bootstrap-worker-state` refuses, writing nothing, without a key, with a short one, and on a
+/// clone that isn't clean; on a clean clone it checks the mirror against the log (unreachable
+/// here: exit 2, nothing written).
+#[test]
+fn bootstrap_worker_state_needs_a_key_and_a_clean_clone() {
+    let tmp = TempDir::new("bootstrap");
+    let clone = tmp.0.join("clone");
+    std::fs::create_dir_all(clone.join("checkpoints")).unwrap();
+    let world = common::World::new();
+    world.add_entries(3);
+    let note = world.note_at(4);
+    std::fs::write(clone.join("checkpoints").join(format!("{:020}", 4)), &note).unwrap();
+    std::fs::write(clone.join("checkpoint"), &note).unwrap();
+    git(&clone, &["init", "-q"]);
+    git(&clone, &["add", "."]);
+    git(&clone, &["commit", "-q", "-m", "TEST-ONLY mirror"]);
+    let config = write_config(&tmp.0, "clone", "");
+    let out = tmp.0.join("out");
+    std::fs::create_dir(&out).unwrap();
+    let key = "TEST-ONLY-state-key-0123456789abcdef";
+
+    let r = bootstrap(&config, &out, None);
+    assert_eq!(r.status.code(), Some(1), "{}", stderr(&r));
+    assert!(stderr(&r).contains("STATE_HMAC_KEY"), "{}", stderr(&r));
+    let r = bootstrap(&config, &out, Some("short"));
+    assert_eq!(r.status.code(), Some(1), "{}", stderr(&r));
+
+    std::fs::write(clone.join("stray"), b"x").unwrap();
+    let r = bootstrap(&config, &out, Some(key));
+    assert_eq!(r.status.code(), Some(1), "{}", stderr(&r));
+    assert!(
+        stderr(&r).contains("isn't a clean checkout"),
+        "{}",
+        stderr(&r)
+    );
+    std::fs::remove_file(clone.join("stray")).unwrap();
+
+    let r = bootstrap(&config, &out, Some(key));
+    assert_eq!(r.status.code(), Some(2), "{}", stderr(&r));
+    assert_eq!(
+        std::fs::read_dir(&out).unwrap().count(),
+        0,
+        "nothing written"
+    );
+
+    // A prefix the Worker would refuse.
+    let r = cli(&[
+        "bootstrap-worker-state",
+        "--config",
+        config.to_str().unwrap(),
+        "--state-prefix",
+        "Upper/",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(r.status.code(), Some(1), "{}", stderr(&r));
+}

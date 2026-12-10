@@ -1646,13 +1646,14 @@ dependencies = [
 
 [[package]]
 name = "rpl-publisher"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "der",
  "fs4",
  "futures-util",
  "getrandom 0.4.4",
+ "hmac",
  "p384",
  "rand 0.10.5",
  "reqwest",

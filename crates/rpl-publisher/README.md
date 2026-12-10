@@ -51,7 +51,9 @@ record, which it re-verifies:
   failure leaves the state at `H`, and a log with an alarm before `H` is scanned in full every
   run. With an empty mirror nothing is saved until the first checkpoint is mirrored. A failed
   save is a warning;
-- no state, a load failure, an undecodable state, a state of another log, another verifier
+- a state that can't be read (a load failure) stops the run (transient, exit 2) rather than
+  scanning from leaf 0, which on a large log one run may not finish;
+- no state, an undecodable state, a state of another log, another verifier
   (`rpl-tlog` or `rpl-tsa` upgraded) or another policy (other keys, authorities, pins or
   `k_tsa`), a state above the mirror's head or with an empty mirror, or a latest seal that
   doesn't re-verify: a scan from leaf 0, reported on stderr (`scan state: not used (...); full
@@ -65,6 +67,21 @@ record, which it re-verifies:
 The state file is trusted like the configuration: whoever can rewrite it can make a resumed scan
 count what a full scan wouldn't. Keep it where only the publisher writes. `check-mirror` never
 reads it and always scans from leaf 0: it is the audit.
+
+### The rolling audit
+
+A host whose runs are bounded (a Worker's CPU time and subrequests) can't scan a large log from
+leaf 0 in one run, so it can't audit its saved state that way. `audit_step` does that scan in
+steps: each step reads against the log's current checkpoint, at most `AuditBounds::max_entries`
+entries (a multiple of 256, so no bundle is read twice), at most `max_seal_records` seal records
+and about `max_tile_fetches` tile fetches, and returns its progress (`AuditState`) for the host to
+keep **apart from** the saved state. A cycle pins its target (the saved state's head when it
+starts), so a busy log can't starve it. Every step proves that the log extends the target and the
+audit's progress (a fork or rollback is a safety stop at once, as is any scan alarm); at the
+target, the counted seals below it must equal the saved state's (and the whole state, if the
+saved head is still the target), else `PublishError::AuditMismatch`, a safety stop. The host
+authenticates both objects (`worker_state`), so whoever can write its storage without the key
+can't make the audit agree with a forged state.
 
 ### A seal lost after the sequencer's floor moved
 
@@ -120,7 +137,19 @@ none of that is built here.
 ```sh
 cargo run -p rpl-publisher --features native -- seal-once --config publisher.toml [--state <file>]
 cargo run -p rpl-publisher --features native -- check-mirror --config publisher.toml
+STATE_HMAC_KEY=... cargo run -p rpl-publisher --features native -- bootstrap-worker-state \
+    --config publisher.toml --state-prefix rpl-publisher/ --out <dir>
 ```
+
+`bootstrap-worker-state` is for the seal publisher Worker (`crates/rpl-publisher-worker`): with
+`mirror_dir` a clean `git clone` of the GitHub mirror, it runs the whole `check-mirror` against it
+and the log, then writes the Worker's `mirror-tip` (the clone's `HEAD` and the head's size) and
+`scan-state` (the state at the mirror's head of the same scan from leaf 0) into `<dir>`,
+authenticated with the Worker's `STATE_HMAC_KEY` (from the environment) for the keys under
+`--state-prefix`, and prints the `wrangler r2 object put` commands. It refuses a clone that isn't
+clean (`git status`), and never overwrites a file in `<dir>`. Use it for a first deployment on a
+mirror that isn't empty, after clearing a safety latch, and after an upgrade that changes the
+scan's verifier (so the Worker never scans a large log from leaf 0 in one invocation).
 
 With `--state <file>`, `seal-once` keeps its seal scan's progress in that file (written to a
 temporary file, synced and renamed over it, then the directory synced; its directory must
@@ -143,8 +172,8 @@ to the largest entry; it reads only and creates nothing.
 | Code | Meaning | What to do |
 |---|---|---|
 | 0 | Success: sealed (including after a floor recovery, printed as `recovered:`), caught up, or idle (a repaired head copy is printed as `repaired:`); `check-mirror`: the mirror verifies | nothing |
-| 1 | Usage or configuration error (including a missing `SEAL_TOKEN`, and any option out of range, for both commands) | fix the configuration |
-| 2 | Transient: the network, an authority (each one's failure is printed), too few valid tokens, the log unavailable (`429`, `5xx`), polling exhausted, no checkpoint past the seal floor in time, an unauthenticated tile (`unauthenticated tile:`, `PublishError::TileRead`: a tile that doesn't authenticate against the log's signed root or a malformed entry bundle; any party on the path can corrupt a tile, so it is no evidence about the log) | nothing; the next run retries. **Page on consecutive exit-2 runs**: while runs keep failing, receipted entries stay unsealed and can pass `P_mmd`, so a persistent transient failure is an operator alert. A persistent `TileRead` won't clear by itself: the log serves tiles as immutable, so caches (a CDN, a proxy) keep a corrupted copy, and an operator must find and purge it (or check the log's storage) before `P_mmd` passes |
+| 1 | Usage or configuration error (including a missing `SEAL_TOKEN`, and any option out of range, for both commands; for `bootstrap-worker-state`, a missing or short `STATE_HMAC_KEY`, a clone that isn't clean, or an existing output file) | fix the configuration |
+| 2 | Transient: a saved scan state that can't be read (`--state`), the network, an authority (each one's failure is printed), too few valid tokens, the log unavailable (`429`, `5xx`), polling exhausted, no checkpoint past the seal floor in time, an unauthenticated tile (`unauthenticated tile:`, `PublishError::TileRead`: a tile that doesn't authenticate against the log's signed root or a malformed entry bundle; any party on the path can corrupt a tile, so it is no evidence about the log) | nothing; the next run retries. **Page on consecutive exit-2 runs**: while runs keep failing, receipted entries stay unsealed and can pass `P_mmd`, so a persistent transient failure is an operator alert. A persistent `TileRead` won't clear by itself: the log serves tiles as immutable, so caches (a CDN, a proxy) keep a corrupted copy, and an operator must find and purge it (or check the log's storage) before `P_mmd` passes |
 | 3 | The sequencer refused the seal (a `4xx`: `409`, `422`, `401`, …) or the nudge | a lone `409` is expected (a concurrent run); a `409` after a floor recovery, repeated `409`s, or any `422` need an operator |
 | 4 | **Safety alarm**: a fork (tiles authenticated against the log's signed root that show another root at the mirror head's size) or rollback against the mirror, a fork or rollback against the saved scan state, a scan alarm, a seal record that doesn't count (with the reason) or isn't the one requested, a bad receipt, a head copy that matches no mirrored entry (or exists with no entries: `seal-once` refuses to overwrite it, `check-mirror` reports it) | page a person; nothing was mirrored after the alarm (a run's step-4 catch-up may have mirrored a fully verified `S` before it), and every later run stops the same way until it is resolved |
 | 5 | The mirror couldn't be opened (a missing directory), read or written, refused the update, or is locked by another run; `check-mirror`: also a head copy that is missing or an earlier entry (an interrupted publish) | check the mirror's storage; a stale head copy is repaired by the next `seal-once` |
@@ -271,8 +300,9 @@ detect a rewrite of what they pinned, nothing more.
   head on another branch than the mirror and a tampered saved root stop (safety); a stale
   checkpoint below `H` is a rollback and one at `H` is idle, as without state; a tampered tile on
   the resumed path is `TileRead`, never a fork; nothing saved after an alarm; an undecodable
-  state, a load failure, another log's, verifier's or policy's state, one above the mirror's head
-  or with an empty mirror, and a latest seal that doesn't re-verify mean a full scan; a failed
+  state, another log's, verifier's or policy's state, one above the mirror's head
+  or with an empty mirror, and a latest seal that doesn't re-verify mean a full scan; a load
+  failure stops the run (transient); a failed
   save is reported, not fatal. `src/file_state.rs`'s unit tests: a missing file, a round trip,
   no temporary file left, an oversized file, a missing directory, a path naming no file, and a
   temporary file the save didn't create is left alone.
@@ -290,7 +320,18 @@ detect a rewrite of what they pinned, nothing more.
   followed (the token never reaches the target); the cap on an announced length and on a chunked
   body; a timeout; transport errors without the URL.
 - `tests/cli.rs`: exit 5 for a missing mirror directory (nothing created) and exit 1 for options
-  out of range, for both commands, before any network request.
+  out of range, for both commands, before any network request; `bootstrap-worker-state` without a
+  key, with a short one, on a clone that isn't clean, or with a bad prefix (exit 1), and on a clean
+  clone with the log unreachable (exit 2), writing nothing.
+- `tests/audit.rs`: the rolling audit: a cycle in one-bundle steps reads every bundle once and
+  ends at the state of a scan from leaf 0; the seal-record and tile-fetch bounds cut steps short
+  and every step still progresses; the target stays pinned while the saved state moves on; a
+  rewritten state (a counted seal dropped) is `AuditMismatch`, also after the state moved on; a
+  fork against the target or the audit's own progress and an alarm below the target are safety
+  stops; progress of another verifier restarts the cycle, a state of another verifier waits;
+  `AuditState`'s strict encoding; `check_mirror_with_state` gives the saved state at the head.
+  `src/worker_state.rs`'s unit tests: a tag verifies only for its key, object name and bytes;
+  short keys refused; `MirrorTip`'s strict encoding.
 - `tests/e2e.rs` (ignored; `crates/rpl-log-worker/scripts/e2e.sh` runs it): the CLI seals a
   `wrangler dev` sequencer with TEST-ONLY authorities served by the test on loopback, the mirror
   re-verifies, and a second run is a no-op; then, with the Worker's TEST-ONLY hook, a seal is lost

@@ -219,7 +219,9 @@ impl<'a, H: Http, C: Clock> LogClient<'a, H, C> {
 
     /// Scans every entry of `cp`'s tree from leaf 0 ([`SealScanner::scan_tiles`]): fetches all
     /// the entry bundles and their hash tiles, then whatever tiles the scan still asks for (the
-    /// log's roots at seal records' sizes).
+    /// log's roots at seal records' sizes). (The unit tests' full scan; the publisher scans with
+    /// [`LogClient::scan_to`].)
+    #[cfg(test)]
     pub(crate) async fn scan(
         &self,
         cp: &CosignedCheckpoint,
@@ -247,7 +249,7 @@ impl<'a, H: Http, C: Clock> LogClient<'a, H, C> {
     /// [`PublishError::ScanStateFork`] if `proof` doesn't prove that `cp` extends the saved head
     /// (a safety stop); [`PublishError::Scan`] with [`SealError::ScanStateMismatch`] or
     /// [`SealError::ScanStatePolicyMismatch`] if the state is another log's, verifier's or
-    /// policy's (the caller scans from leaf 0); otherwise as [`LogClient::scan`].
+    /// policy's (the caller scans from leaf 0); otherwise as [`LogClient::scan_to`].
     pub(crate) async fn scan_from(
         &self,
         state: &SealScanState,
@@ -305,8 +307,7 @@ impl<'a, H: Http, C: Clock> LogClient<'a, H, C> {
     ///
     /// # Errors
     ///
-    /// As [`LogClient::scan`]: a tile that doesn't authenticate is
-    /// [`PublishError::TileRead`].
+    /// A tile that doesn't authenticate is [`PublishError::TileRead`].
     pub(crate) async fn scan_to(
         &self,
         scan: &mut SealScanner<'a>,
@@ -338,7 +339,7 @@ impl<'a, H: Http, C: Clock> LogClient<'a, H, C> {
         Err(PublishError::ScanFailed("too many tile rounds".into()))
     }
 
-    /// Entries `range` of `cp`, from tiles already fetched by [`LogClient::scan`] (fetching any
+    /// Entries `range` of `cp`, from tiles already fetched by a scan (fetching any
     /// that are missing).
     pub(crate) async fn entries(
         &self,
