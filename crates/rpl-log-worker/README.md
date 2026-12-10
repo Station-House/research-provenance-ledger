@@ -234,6 +234,10 @@ RPL_GENESIS_FILE=.dev/genesis.bin npx wrangler -e dev dev       # local only (Mi
   format 2 (`rpl-tlog` 0.4.0); regenerate `genesis.dev.bin` with
   `cargo run -p rpl-ops -- genesis --params crates/rpl-log-worker/genesis.dev.json --out
   crates/rpl-log-worker/genesis.dev.bin --force`.
+- **Transitive dependencies.** Since `rpl-tlog` 0.4.0 depends on `rpl-tsa` (for the genesis's
+  timestamp-authority pins), the Worker's build includes the `RustCrypto` crates `rsa`, `p384`, `x509-cert`
+  and `der`, which it doesn't use; they could be put behind an `rpl-tlog` feature later if the
+  bundle size matters.
 - **Stable Rust, `panic = abort`.** Azul builds with `--panic-unwind` and legacy exception
   handling, which need nightly. This crate builds on stable without them: a panic aborts the
   isolate, and the Durable Objects recover from their storage (Azul's sequencer is built to

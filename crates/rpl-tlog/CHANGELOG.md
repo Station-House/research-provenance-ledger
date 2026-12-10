@@ -32,13 +32,15 @@ later release.
   The signature is generalised from `cp: &CosignedCheckpoint` to `cp: &impl AttestedTimes`: a call
   with a `&CosignedCheckpoint` compiles unchanged (only a use as a function pointer would need a
   type annotation). *Migration:* none in code; results change where witnesses' times disagree.
-  Without attestations (`k = 0`), `Overdue` is still the caller's clock past the deadline: the
-  local stall alarm, now documented as the caller's job.
+  **Without attestations (`k = 0`), `Overdue` still falls back to the caller's own clock** past
+  the deadline: that is the local stall alarm, not evidence, now documented loudly and available
+  on its own as `local_overdue_alarm` (below).
 - **`time::committed_before`** is generalised the same way (`&impl AttestedTimes`), with the same
   semantics for a `CosignedCheckpoint`.
 - **New dependency:** `rpl-tsa` 0.1.0 (path dependency, re-exported as `rpl_tlog::rpl_tsa`), for
-  `PinnedAuthority` and its limits; it brings RustCrypto's `rsa`, `p384`, `x509-cert` and `der`
-  into the tree. The `wasm32` build is unaffected.
+  `PinnedAuthority` and the authority-list limits. It brings RustCrypto's `rsa`, `p384`,
+  `x509-cert` and `der` into the tree, including the sequencer Worker's; they could be put behind
+  a feature later. The `wasm32` builds are unaffected.
 
 ### Unchanged
 
@@ -60,11 +62,13 @@ keep their signatures.
   `lower_median`; each returns `None` with no attestations. The O23 property (the lower middle lies
   between honest times when `2f < k ≤ m`) is checked exhaustively for `m ≤ 7`; the Lean proof of
   O23 follows.
+- **`local_overdue_alarm(receipt, now, skew_ms)`**: the relying party's local stall alarm,
+  `now > merge_deadline + skew_ms` on the caller's clock (SPEC §7.1); never third-party evidence.
 - **`receipt_status_with_leaf`**: also returns `Overdue` immediately when the seal holds another
   entry at the receipt's leaf index (given that leaf hash and its inclusion proof), even before
   the deadline (SPEC §7.1).
 - `impl rpl_tsa::PinnedAuthority for TimestampAuthority`; `genesis::MAX_TSA_PINS` (4) and
-  `genesis::MAX_TSAS` (64).
+  `genesis::MAX_TSAS` (64, SPEC §7.8's `m ≤ 64`), which are `rpl-tsa`'s own limits.
 - Documentation: one organisation per authority (D55) can't be checked in code; the genesis
   documentation records each entry's operator. The cutover `ParamChange` out of the
   timestamp-authority phase is still out of scope.
@@ -72,7 +76,8 @@ keep their signatures.
 ### Not in this release
 
 Counting a seal's RFC 3161 tokens (D57): the token record and the window rule of spec v0.3.4 are
-being redesigned, so no TSA-attested seal type exists yet; a seal in the timestamp-authority
+being redesigned (the earlier window design is kept for reference on the branch
+`rust/tlog-d57-window`), so no TSA-attested seal type exists yet; a seal in the timestamp-authority
 phase opens with `WitnessPolicy::open` (`k = 0`) and carries no attestation times.
 
 ### `rpl-ops` and `rpl-log-worker`
