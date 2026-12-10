@@ -31,8 +31,9 @@ deployment.
                                          ▼             │
                 ┌────────────────────────────────────────────────────────┐
                 │ Sequencer DO (GenericSequencer, one per log)           │
-                │  /seal: one at a time; checks, signs kind 3, writes    │
-                │   the seal floor, then adds the record to the pool     │
+                │  /seal: one at a time (and one record in the pool);    │
+                │   checks, signs kind 3, writes the seal floor, then    │
+                │   adds the record to the pool (a detached task)        │
                 │  initialize: empty log → genesis is the pool's first   │
                 │  alarm every P_batch (p_batch_millis):                 │
                 │   1. retry a pending receipt-batch callback            │
@@ -105,7 +106,11 @@ pool**, and answers with the record's receipt once its round is sequenced.
 
 **Monotonicity.** The log never holds two seal records whose sizes don't strictly increase: one
 seal request runs at a time (a concurrent one is `409`, not queued), the floor is durable before
-the record can be sequenced, and any later request with `size(S) ≤ floor` is `409`. If the
+the record can be sequenced, and any later request with `size(S) ≤ floor` is `409`. The append
+runs as a task detached from the HTTP request and holds a **pool latch** until the record has
+left Azul's pool (sequenced, or dropped by a failed round): if the operator's request times out
+or disconnects while the record waits for its round, every `/seal` stays `409` until that round
+has run, so two seal records are never in one pool. If the
 isolate dies between the floor write and sequencing, or the append fails, that seal is lost and
 the operator takes a later, larger one: a missing seal only delays, while a duplicate would be
 self-verifying evidence of misbehaviour. **`POST /add-entry` refuses any entry that starts with
@@ -132,7 +137,7 @@ public authorities (37.1 KB measured) makes a record of about 54.4 KB, with 11 K
 | | `401`: missing or wrong token (`SUBMIT_TOKEN` doesn't open it), or `SEAL_TOKEN` unset (fails closed) |
 | | `404`: the genesis isn't in the timestamp-authority phase |
 | | `400`: not a well-formed `rpl-seal-request/v1` of 1 to 65 535 bytes |
-| | `409`: another seal is in progress, `size(S)` is not above the seal floor (a duplicate or smaller seal), or the log has no checkpoint yet |
+| | `409`: another seal is in progress, the last seal record is still waiting for its sequencing round, `size(S)` is not above the seal floor (a duplicate or smaller seal), or the log has no checkpoint yet |
 | | `413`: the record would exceed `max_entry_size` |
 | | `422`: another origin, `size(S)` 0 or beyond the tree, `S`'s root isn't the log's, an invalid token, an authority twice, more tokens than authorities, or fewer than `P_k_tsa` |
 | | `503` without `rpl-leaf-index`: the floor couldn't be written (nothing appended), or the append failed after the floor moved (take a later seal); `500`: internal error |
@@ -293,10 +298,12 @@ RPL_GENESIS_FILE=.dev/genesis.bin npx wrangler -e dev dev       # local only (Mi
   format 2 (`rpl-tlog` 0.4.0); regenerate `genesis.dev.bin` with
   `cargo run -p rpl-ops -- genesis --params crates/rpl-log-worker/genesis.dev.json --out
   crates/rpl-log-worker/genesis.dev.bin --force`.
-- **Transitive dependencies.** Since `rpl-tlog` 0.4.0 depends on `rpl-tsa` (for the genesis's
-  timestamp-authority pins), the Worker's build includes the `RustCrypto` crates `rsa`, `p384`, `x509-cert`
-  and `der`, which it doesn't use; they could be put behind an `rpl-tlog` feature later if the
-  bundle size matters.
+- **Transitive dependencies.** `rpl-tlog` depends on `rpl-tsa`, so the Worker's build includes
+  the `RustCrypto` crates `rsa`, `p384`, `x509-cert` and `der`. `POST /seal` uses them in the
+  timestamp-authority phase: the Sequencer verifies every token of a seal request
+  (`rpl_tlog::SealRequest::check_for_append`, through `rpl_tsa::verify_token`). Only a build
+  for a witnessed-phase-only log could do without them (behind an `rpl-tlog` feature, if the
+  bundle size ever matters).
 - **Stable Rust, `panic = abort`.** Azul builds with `--panic-unwind` and legacy exception
   handling, which need nightly. This crate builds on stable without them: a panic aborts the
   isolate, and the Durable Objects recover from their storage (Azul's sequencer is built to

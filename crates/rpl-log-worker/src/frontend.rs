@@ -115,7 +115,8 @@ fn internal(e: impl std::fmt::Display) -> AxumResponse {
     plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n")
 }
 
-/// Whether `headers` carry exactly one `Authorization: Bearer <SUBMIT_TOKEN>`, compared in constant time
+/// Whether `headers` carry exactly one `Authorization: Bearer <token>`, where `<token>` is the
+/// route's secret (`SUBMIT_TOKEN` or `SEAL_TOKEN`), compared in constant time
 /// (over SHA-256 digests, so the comparison doesn't leak the token's length either). Fails
 /// closed: with the secret unset or empty, nothing is authorized.
 fn authorized(headers: &HeaderMap, expected: Option<&str>) -> bool {

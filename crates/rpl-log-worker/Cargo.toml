@@ -22,7 +22,8 @@ serde_json = "1.0"
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["json", "matched-path"] }
 base64.workspace = true
-futures-util = { version = "0.3", default-features = false }
+# `std` for `FutureExt::shared`: `/seal`'s detached append, awaited by the request.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 generic_log_worker.workspace = true
 # The composite signer's hedged randomness: `getrandom::SysRng`, from the Workers runtime's
 # `crypto.getRandomValues` on wasm32 (`wasm_js`).

@@ -22,7 +22,10 @@ use worker::*;
 use crate::{
     CONFIG, RplLogEntry, RplSequenceMetadata,
     batch_writer::{BatchStore, Round, write_receipt_batch},
-    seal::{Appender, FloorStore, SEAL_ENDPOINT, SEAL_FLOOR_KEY, SealGate, Sealer, parse_floor},
+    seal::{
+        Appender, Detach, FloorStore, SEAL_ENDPOINT, SEAL_FLOOR_KEY, SealGate, Sealer, Task,
+        parse_floor,
+    },
     signer::{RplCheckpointSource, RplSigner, build_signer},
 };
 
@@ -30,7 +33,8 @@ type Inner = GenericSequencer<RplLogEntry, RplSequenceMetadata, RplCheckpointSou
 
 /// A running sequencer: Azul's, plus what `/seal` needs.
 struct Running {
-    seq: Inner,
+    /// Shared with `/seal`'s detached appends ([`PoolAppender`]).
+    seq: Rc<Inner>,
     signer: Rc<RplSigner>,
     policy: Rc<WitnessPolicy>,
     store: R2Store,
@@ -86,7 +90,7 @@ impl DurableObject for Sequencer {
             checkpoint_callback_on_idle: false,
         };
         Sequencer(Ok(Running {
-            seq: GenericSequencer::new(state, env, config),
+            seq: Rc::new(GenericSequencer::new(state, env, config)),
             signer,
             policy,
             store,
@@ -119,7 +123,8 @@ impl Running {
             gate: &self.gate,
             store: &self.store,
             floor: &DoFloor(&self.storage),
-            appender: &PoolAppender(&self.seq),
+            appender: &PoolAppender(Rc::clone(&self.seq)),
+            detach: &SpawnLocal,
             signer: &self.signer,
             policy: &self.policy,
             max_entry_size: usize::try_from(CONFIG.max_entry_size).unwrap_or(usize::MAX),
@@ -176,30 +181,53 @@ impl FloorStore for DoFloor<'_> {
 
 /// Adds a seal record to Azul's pool through its own `add_entry` path (as the frontend would,
 /// but from inside the Durable Object), and waits for its round.
-struct PoolAppender<'a>(&'a Inner);
+///
+/// Azul's `add_entry` resolves only once the entry has left the pool: with its metadata when
+/// its round is sequenced, or with an error (`429`) when the pool was full (never added) or
+/// the round failed (the entries are dropped). Until then it waits, across skipped rounds
+/// (`max_sequence_skips`) and a stalled checkpoint callback. That is what `/seal`'s pool latch
+/// relies on ([`crate::seal`]).
+struct PoolAppender(Rc<Inner>);
 
-impl Appender for PoolAppender<'_> {
-    async fn append(&self, entry: Vec<u8>) -> std::result::Result<RplSequenceMetadata, String> {
-        let pending = TlogTilesPendingLogEntry { data: entry };
-        let blob = PendingLogEntryBlob {
-            lookup_key: pending.lookup_key(),
-            data: serialize(&pending).map_err(|e| e.to_string())?,
-        };
-        let req = Request::new_with_init(
-            &format!("http://fake_url.com{ENTRY_ENDPOINT}"),
-            &RequestInit {
-                method: Method::Post,
-                body: Some(serialize(&blob).map_err(|e| e.to_string())?.into()),
-                ..Default::default()
-            },
-        )
-        .map_err(|e| e.to_string())?;
-        let mut resp = self.0.fetch(req).await.map_err(|e| e.to_string())?;
-        match resp.status_code() {
-            200 => deserialize(&resp.bytes().await.map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string()),
-            code => Err(format!("the sequencer answered {code}")),
+impl Appender for PoolAppender {
+    fn append(
+        &self,
+        entry: Vec<u8>,
+    ) -> impl Future<Output = std::result::Result<RplSequenceMetadata, String>> + 'static {
+        let seq = Rc::clone(&self.0);
+        async move {
+            let pending = TlogTilesPendingLogEntry { data: entry };
+            let blob = PendingLogEntryBlob {
+                lookup_key: pending.lookup_key(),
+                data: serialize(&pending).map_err(|e| e.to_string())?,
+            };
+            let req = Request::new_with_init(
+                &format!("http://fake_url.com{ENTRY_ENDPOINT}"),
+                &RequestInit {
+                    method: Method::Post,
+                    body: Some(serialize(&blob).map_err(|e| e.to_string())?.into()),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            let mut resp = seq.fetch(req).await.map_err(|e| e.to_string())?;
+            match resp.status_code() {
+                200 => deserialize(&resp.bytes().await.map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string()),
+                code => Err(format!("the sequencer answered {code}")),
+            }
         }
+    }
+}
+
+/// Runs `/seal`'s append on the Durable Object's event loop, detached from the request: it
+/// keeps running if the request is dropped, for as long as the object lives (an evicted object
+/// loses its pool and the latch together).
+struct SpawnLocal;
+
+impl Detach for SpawnLocal {
+    fn detach(&self, task: Task) {
+        wasm_bindgen_futures::spawn_local(task);
     }
 }
 

@@ -6,7 +6,8 @@
 //!
 //! Every failure means no append (and nothing signed):
 //!
-//! 1. no other seal is in progress in this Durable Object ([`SealGate`]);
+//! 1. no other seal is in progress in this Durable Object, and no earlier seal record is still
+//!    waiting in the pool for its sequencing round ([`SealGate`]);
 //! 2. the genesis is in the timestamp-authority phase;
 //! 3. the body is a well-formed `rpl-seal-request/v1` (`rpl_tlog::seal`);
 //! 4. `size(S)` is above the persisted **seal floor** (the size of the last seal record this
@@ -30,19 +31,35 @@
 //! - **One at a time.** A Durable Object runs one isolate, and [`SealGate`] admits one seal
 //!   request at a time: a second request while one is in flight (across all of its awaits,
 //!   including the wait for its sequencing round) is refused with `409`, never queued.
+//! - **One record in the pool at a time, even if its request is dropped.** Once the floor is
+//!   written, the append runs as a **detached** task ([`Detach`]) that owns the gate's pool latch
+//!   ([`SealGate`]'s `pooled`): the latch is set before the record can enter the pool and
+//!   released only when the append itself completes, which Azul signals only once the entry has
+//!   left the pool: sequenced (its round committed), or never pooled or dropped by a failed
+//!   round (an error). The HTTP request awaits the same task but doesn't own it, so a request
+//!   that times out or disconnects leaves the latch set, and every `/seal` is refused with `409`
+//!   until that record's round has run, however long it waits (a round that skips a partial tile
+//!   under `max_sequence_skips`, or a stalled checkpoint callback, keeps it closed). So two seal
+//!   records are never in one pool, and their log order is their append order, whatever order
+//!   Azul drains a pool in.
 //! - **Floor first.** The floor is written, and the write awaited, before the record enters the
 //!   pool; a request with `size(S) ≤ floor` is refused. So once a record for a size can be in
-//!   the pool, no later request for that or a smaller size gets past step 4.
+//!   the pool, no later request for that or a smaller size gets past step 4. With the latch,
+//!   any later record enters a later pool, after this one is sequenced or gone: logged sizes
+//!   strictly increase.
 //! - **Crashes.** If the isolate dies after the floor write and before the record is sequenced
 //!   (the pool is in memory), the record is lost and the floor has moved: the operator takes a
 //!   later, larger seal. A missing seal only delays; a duplicate would be a misbehaviour proof.
-//!   If the floor write fails, nothing is appended. If the Durable Object's storage were lost,
+//!   The pool and the latch are both in memory, so a restart loses both together: no record is
+//!   left in a pool without its latch. If the floor write fails, nothing is appended. If the Durable Object's storage were lost,
 //!   Azul's sequencer refuses to run at all (its checkpoint is kept in the same storage).
 //! - **Nothing else appends seal records.** `POST /add-entry` refuses any entry that starts with
 //!   `rpl-seal-record/` (`rpl_tlog::seal::is_reserved_entry`), so a copy of a valid record can't be
 //!   resubmitted as a duplicate.
 
-use std::{cell::Cell, future::Future};
+use std::{cell::Cell, future::Future, pin::Pin, rc::Rc};
+
+use futures_util::FutureExt as _;
 
 use rpl_tlog::{
     Checkpoint, LogSigner, SealError, SealRequest, WitnessPolicy,
@@ -71,8 +88,23 @@ pub(crate) trait FloorStore {
 
 /// Adds an entry to the sequencer's pool and waits for its sequencing round.
 pub(crate) trait Appender {
-    /// The entry's metadata once sequenced, or why it wasn't.
-    fn append(&self, entry: Vec<u8>) -> impl Future<Output = Result<RplSequenceMetadata, String>>;
+    /// The entry's metadata once sequenced, or why it wasn't. The future owns what it needs
+    /// (`'static`): it runs detached from the request ([`Detach`]). It must complete only once
+    /// the entry is no longer in the pool: sequenced, never added, or dropped by a failed round.
+    fn append(
+        &self,
+        entry: Vec<u8>,
+    ) -> impl Future<Output = Result<RplSequenceMetadata, String>> + 'static;
+}
+
+/// A task, run to completion independently of the request that started it.
+pub(crate) type Task = Pin<Box<dyn Future<Output = ()>>>;
+
+/// Runs tasks detached from the request: the Durable Object's event loop
+/// (`wasm_bindgen_futures::spawn_local`), so a dropped request doesn't drop the append.
+pub(crate) trait Detach {
+    /// Starts `task`; it keeps running if the request that started it is dropped.
+    fn detach(&self, task: Task);
 }
 
 /// The floor as Durable Object storage holds it: a decimal string (a JS number can't hold every
@@ -116,30 +148,57 @@ fn refuse(status: u16, message: impl std::fmt::Display) -> Refusal {
     }
 }
 
-/// Admits one seal request at a time (a Durable Object runs one isolate, so a [`Cell`] is
-/// enough; the guard releases it however the request ends).
+/// Admits one seal request at a time, and none while a seal record is in the pool (a Durable
+/// Object runs one isolate, so [`Cell`]s are enough).
+///
+/// Two latches: `busy`, held by the request ([`SealPass`], released however the request
+/// ends), and `pooled`, held by the detached append ([`PoolHold`], released only when the
+/// append completes, that is when the record has left the pool). A request is admitted only
+/// when both are clear.
 #[derive(Debug, Default)]
 pub(crate) struct SealGate {
     busy: Cell<bool>,
+    pooled: Rc<Cell<bool>>,
 }
 
-/// Holds the [`SealGate`] until dropped.
+/// Holds the [`SealGate`]'s request latch until dropped.
 pub(crate) struct SealPass<'a>(&'a SealGate);
 
+/// Holds the [`SealGate`]'s pool latch until dropped: owned by the detached append.
+pub(crate) struct PoolHold(Rc<Cell<bool>>);
+
 impl SealGate {
-    /// The pass, or `None` if a seal is in progress.
-    pub(crate) fn try_enter(&self) -> Option<SealPass<'_>> {
-        if self.busy.replace(true) {
-            None
-        } else {
-            Some(SealPass(self))
+    /// The pass, or the `409` refusal if a seal is in progress or a seal record is still in the
+    /// pool.
+    pub(crate) fn try_enter(&self) -> Result<SealPass<'_>, Refusal> {
+        if self.pooled.get() {
+            return Err(refuse(
+                409,
+                "a seal record is still waiting for its sequencing round; retry",
+            ));
         }
+        if self.busy.replace(true) {
+            return Err(refuse(409, "another seal is in progress; retry"));
+        }
+        Ok(SealPass(self))
+    }
+
+    /// Sets the pool latch, before a record can enter the pool.
+    fn hold_pool(&self) -> PoolHold {
+        self.pooled.set(true);
+        PoolHold(Rc::clone(&self.pooled))
     }
 }
 
 impl Drop for SealPass<'_> {
     fn drop(&mut self) {
         self.0.busy.set(false);
+    }
+}
+
+impl Drop for PoolHold {
+    fn drop(&mut self) {
+        self.0.set(false);
     }
 }
 
@@ -209,9 +268,9 @@ async fn log_consistency<S: BatchStore>(
         .map_err(|e| refuse(500, format!("the log's tiles: {e}")))
 }
 
-/// What a seal needs: the gate, the bucket (tiles and checkpoint), the floor, the pool, the log
-/// signer, the genesis policy and the entry limit.
-pub(crate) struct Sealer<'a, S, F, A, R> {
+/// What a seal needs: the gate, the bucket (tiles and checkpoint), the floor, the pool, the
+/// detached runner, the log signer, the genesis policy and the entry limit.
+pub(crate) struct Sealer<'a, S, F, A, D, R> {
     /// One seal at a time.
     pub gate: &'a SealGate,
     /// The public bucket: the log's tiles and checkpoint.
@@ -220,6 +279,8 @@ pub(crate) struct Sealer<'a, S, F, A, R> {
     pub floor: &'a F,
     /// The sequencer's pool.
     pub appender: &'a A,
+    /// Runs the append detached from the request.
+    pub detach: &'a D,
     /// The log signer (kind 3).
     pub signer: &'a LogSigner<R>,
     /// The genesis policy.
@@ -228,33 +289,33 @@ pub(crate) struct Sealer<'a, S, F, A, R> {
     pub max_entry_size: usize,
 }
 
-impl<S: BatchStore, F: FloorStore, A: Appender, R: CryptoRng> Sealer<'_, S, F, A, R> {
+impl<S: BatchStore, F: FloorStore, A: Appender, D: Detach, R: CryptoRng> Sealer<'_, S, F, A, D, R> {
     /// Handles one `POST /seal` body (see the [module documentation](self)): returns the
     /// appended record and its metadata, or the refusal.
     ///
     /// # Errors
     ///
-    /// `404` outside the timestamp-authority phase; `409` while another seal is in progress, for
-    /// `size(S) ≤` the floor, or for a log with no checkpoint; `400` for a malformed body; `422`
+    /// `404` outside the timestamp-authority phase; `409` while another seal is in progress or
+    /// an earlier seal record is still in the pool, for `size(S) ≤` the floor, or for a log with
+    /// no checkpoint; `400` for a malformed body; `422`
     /// for a request the log refuses (origin, size, root, tokens); `413` for a record over
     /// `max_entry_size`; `503` when the floor can't be written (nothing appended) or the append
     /// fails after the floor moved (take a later seal); `500` for an internal failure.
     pub(crate) async fn seal(&self, body: &[u8]) -> Result<SealOutcome, Refusal> {
-        let Some(_pass) = self.gate.try_enter() else {
-            return Err(refuse(409, "another seal is in progress; retry"));
-        };
+        let _pass = self.gate.try_enter()?;
         self.seal_exclusive(body).await
     }
 
     async fn seal_exclusive(&self, body: &[u8]) -> Result<SealOutcome, Refusal> {
         let Self {
+            gate,
             store,
             floor,
             appender,
+            detach,
             signer,
             policy,
             max_entry_size,
-            ..
         } = *self;
         if policy.bootstrap() != BootstrapPhase::TimestampAuthority {
             return Err(refuse(
@@ -324,7 +385,21 @@ impl<S: BatchStore, F: FloorStore, A: Appender, R: CryptoRng> Sealer<'_, S, F, A
                 format!("writing the seal floor failed, nothing appended: {e}"),
             )
         })?;
-        let metadata = appender.append(record.clone()).await.map_err(|e| {
+        // From here the record can be in the pool. The append runs detached, owning the pool
+        // latch until it completes (the record has left the pool), so a dropped request can't
+        // reopen /seal while the record waits for its round. No await separates the floor
+        // write above from starting the task.
+        let hold = gate.hold_pool();
+        let append = appender.append(record.clone());
+        let task = async move {
+            let result = append.await;
+            drop(hold);
+            result
+        }
+        .boxed_local()
+        .shared();
+        detach.detach(Box::pin(task.clone().map(drop)));
+        let metadata = task.await.map_err(|e| {
             refuse(
                 503,
                 format!(
@@ -342,7 +417,7 @@ mod tests {
     use std::{
         cell::RefCell,
         collections::BTreeMap,
-        pin::Pin,
+        rc::Weak,
         task::{Context, Poll, Waker},
     };
 
@@ -382,8 +457,29 @@ mod tests {
         }
     }
 
-    /// The log, its bucket (tiles and checkpoint), its floor and its pool, in memory.
+    type Slot = Rc<RefCell<Option<Result<RplSequenceMetadata, String>>>>;
+
+    /// Waits until its slot is filled (by a round).
+    struct Waiting(Slot);
+
+    impl Future for Waiting {
+        type Output = Result<RplSequenceMetadata, String>;
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let filled = self.0.borrow_mut().take();
+            if let Some(r) = filled {
+                Poll::Ready(r)
+            } else {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+    }
+
+    /// The log, its bucket (tiles and checkpoint), its floor, its pool and the detached tasks,
+    /// in memory. Like Azul's, the pool's entries wait for a round; by default every append
+    /// runs one at once, and with `manual_rounds` the test runs them ([`Fake::run_round`]).
     struct Fake {
+        me: Weak<Fake>,
         policy: WitnessPolicy,
         signer: LogSigner<TestRng>,
         log: RefCell<MemLog>,
@@ -391,7 +487,11 @@ mod tests {
         floor: RefCell<Option<String>>,
         floor_fails: Cell<bool>,
         append_fails: Cell<bool>,
+        /// The entries sequenced, in log order.
         appended: RefCell<Vec<Vec<u8>>>,
+        pool: RefCell<Vec<(Vec<u8>, Slot)>>,
+        manual_rounds: Cell<bool>,
+        tasks: RefCell<Vec<Task>>,
         gate: SealGate,
     }
 
@@ -427,27 +527,34 @@ mod tests {
     }
 
     impl Appender for Fake {
-        async fn append(&self, entry: Vec<u8>) -> Result<RplSequenceMetadata, String> {
-            YieldOnce(false).await;
-            if self.append_fails.get() {
-                return Err("pool full".into());
+        fn append(
+            &self,
+            entry: Vec<u8>,
+        ) -> impl Future<Output = Result<RplSequenceMetadata, String>> + 'static {
+            let me = self.me.upgrade().unwrap();
+            async move {
+                YieldOnce(false).await;
+                if me.append_fails.get() {
+                    return Err("pool full".into());
+                }
+                let slot = Slot::default();
+                me.pool.borrow_mut().push((entry, Rc::clone(&slot)));
+                if !me.manual_rounds.get() {
+                    me.run_round();
+                }
+                Waiting(slot).await
             }
-            self.appended.borrow_mut().push(entry.clone());
-            let mut log = self.log.borrow_mut();
-            let old = log.size();
-            let leaf_index = log.append(&entry);
-            drop(log);
-            self.publish();
-            Ok(RplSequenceMetadata {
-                leaf_index,
-                timestamp: 1,
-                old_tree_size: old,
-            })
+        }
+    }
+
+    impl Detach for Fake {
+        fn detach(&self, task: Task) {
+            self.tasks.borrow_mut().push(task);
         }
     }
 
     impl Fake {
-        fn new(phase: BootstrapPhase) -> Self {
+        fn new(phase: BootstrapPhase) -> Rc<Self> {
             let key: SigningKey = fast_key(31);
             let mut params = GenesisParams {
                 origin: crate::CONFIG.origin.clone(),
@@ -480,7 +587,8 @@ mod tests {
             for i in 1..12u8 {
                 log.append(format!("entry {i}").as_bytes());
             }
-            let fake = Self {
+            let fake = Rc::new_cyclic(|me| Self {
+                me: me.clone(),
                 policy,
                 signer,
                 log: RefCell::new(log),
@@ -489,10 +597,38 @@ mod tests {
                 floor_fails: Cell::new(false),
                 append_fails: Cell::new(false),
                 appended: RefCell::default(),
+                pool: RefCell::default(),
+                manual_rounds: Cell::new(false),
+                tasks: RefCell::default(),
                 gate: SealGate::default(),
-            };
+            });
             fake.publish();
             fake
+        }
+
+        /// A sequencing round: the pool's entries, in order, are appended and published, and
+        /// their waiters get their metadata.
+        fn run_round(&self) {
+            let entries = std::mem::take(&mut *self.pool.borrow_mut());
+            let old = self.log.borrow().size();
+            for (entry, slot) in entries {
+                let leaf_index = self.log.borrow_mut().append(&entry);
+                self.appended.borrow_mut().push(entry);
+                *slot.borrow_mut() = Some(Ok(RplSequenceMetadata {
+                    leaf_index,
+                    timestamp: 1,
+                    old_tree_size: old,
+                }));
+            }
+            self.publish();
+        }
+
+        /// Polls the detached tasks once each, as the event loop would; drops finished ones.
+        fn drive(&self) {
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut tasks = std::mem::take(&mut *self.tasks.borrow_mut());
+            tasks.retain_mut(|t| t.as_mut().poll(&mut cx).is_pending());
+            self.tasks.borrow_mut().extend(tasks);
         }
 
         /// Writes the log's tiles and signed checkpoint to the bucket, as a round does.
@@ -527,12 +663,13 @@ mod tests {
             .unwrap()
         }
 
-        fn sealer(&self, max_entry_size: usize) -> Sealer<'_, Self, Self, Self, TestRng> {
+        fn sealer(&self, max_entry_size: usize) -> Sealer<'_, Self, Self, Self, Self, TestRng> {
             Sealer {
                 gate: &self.gate,
                 store: self,
                 floor: self,
                 appender: self,
+                detach: self,
                 signer: &self.signer,
                 policy: &self.policy,
                 max_entry_size,
@@ -551,6 +688,20 @@ mod tests {
 
         fn status(&self, body: &[u8]) -> u16 {
             self.seal(body).unwrap_err().status
+        }
+
+        /// The log-order scan of the whole log, against its current checkpoint.
+        fn scan(&self) -> SealScanner<'_> {
+            let log = self.log.borrow();
+            let m = self
+                .policy
+                .open(&self.signer.sign_checkpoint(&log.checkpoint()).unwrap())
+                .unwrap();
+            let mut tiles = TileSet::default();
+            for (p, b) in log.tiles_for(log.size()) {
+                tiles.insert(p, b);
+            }
+            SealScanner::scan_tiles(&self.policy, &m, &tiles).unwrap()
         }
 
         fn floor(&self) -> Option<u64> {
@@ -637,6 +788,198 @@ mod tests {
         // The gate is released after a refusal too.
         assert_eq!(f.status(&f.body(8, ABC)), 409);
         assert!(f.seal(&f.body(9, ABC)).is_ok());
+    }
+
+    /// M1: a request dropped after its record entered the pool leaves `/seal` closed until that
+    /// record's round has run; then it opens again, and the log's seal sizes still increase.
+    #[test]
+    fn a_dropped_request_keeps_seal_closed_until_its_round() {
+        let f = Fake::new(BootstrapPhase::TimestampAuthority);
+        f.manual_rounds.set(true);
+        {
+            let body = f.body(4, ABC);
+            let mut fut = std::pin::pin!(f.seal_async(&body));
+            let mut cx = Context::from_waker(Waker::noop());
+            for _ in 0..1_000 {
+                if !f.pool.borrow().is_empty() {
+                    break;
+                }
+                assert!(fut.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(f.pool.borrow().len(), 1, "the record is in the pool");
+            assert_eq!(f.floor(), Some(4));
+            // The request is dropped here (a timeout or a disconnect).
+        }
+        // Bounded polling, so a regression fails instead of waiting forever for a round.
+        let closed = |f: &Fake| {
+            let body = f.body(7, ABC);
+            let mut fut = std::pin::pin!(f.seal_async(&body));
+            let mut cx = Context::from_waker(Waker::noop());
+            let r = (0..1_000)
+                .find_map(|_| match fut.as_mut().poll(&mut cx) {
+                    Poll::Ready(r) => Some(r),
+                    Poll::Pending => None,
+                })
+                .expect("a second seal was admitted while the first is in the pool")
+                .unwrap_err();
+            assert_eq!(r.status, 409);
+            assert!(r.message.contains("sequencing round"), "{}", r.message);
+        };
+        closed(&f);
+        // However long the round waits (skipped rounds, a stalled callback), it stays closed.
+        for _ in 0..10 {
+            f.drive();
+            closed(&f);
+        }
+        assert_eq!(f.pool.borrow().len(), 1);
+        assert_eq!(*f.appended.borrow(), Vec::<Vec<u8>>::new());
+        // The round runs; the detached append completes and releases the latch.
+        f.run_round();
+        f.drive();
+        assert!(f.tasks.borrow().is_empty());
+        assert_eq!(f.appended.borrow().len(), 1);
+        f.manual_rounds.set(false);
+        let out = f.seal(&f.body(7, ABC)).unwrap();
+        assert_eq!(f.appended.borrow().len(), 2);
+        assert_eq!(f.appended.borrow()[1], out.record);
+        // Both count, in order, with no alarm.
+        f.log.borrow_mut().append(b"cover");
+        let scan = f.scan();
+        let sizes: Vec<u64> = scan.counted().iter().map(|s| s.checkpoint().size).collect();
+        assert_eq!(sizes, [4, 7]);
+        assert_eq!(scan.alarms(), []);
+    }
+
+    /// M1: an append that fails (a full pool: nothing pooled) releases the latch too.
+    #[test]
+    fn a_failed_append_releases_the_pool_latch() {
+        let f = Fake::new(BootstrapPhase::TimestampAuthority);
+        f.append_fails.set(true);
+        assert_eq!(f.status(&f.body(4, ABC)), 503);
+        f.append_fails.set(false);
+        assert!(f.seal(&f.body(5, ABC)).is_ok());
+    }
+
+    /// m4: `size(S)` equal to the log's size (no tile needed: the root is the head's own).
+    #[test]
+    fn a_seal_of_the_whole_log() {
+        let f = Fake::new(BootstrapPhase::TimestampAuthority);
+        let size = f.log.borrow().size();
+        let forged = Fake::body_over(
+            &Checkpoint {
+                root: rpl_tlog::Hash([5; 32]),
+                ..f.cp(size)
+            },
+            ABC,
+        );
+        assert_eq!(f.status(&forged), 422);
+        assert_eq!(f.floor(), None);
+        let out = f.seal(&f.body(size, ABC)).unwrap();
+        assert_eq!(out.metadata.leaf_index, size);
+        assert_eq!(
+            SealRecord::from_bytes(&out.record).unwrap().checkpoint(),
+            &f.cp(size)
+        );
+    }
+
+    /// m4: a log of more than one tile; seals inside the first tile, at its edge and past it.
+    #[test]
+    fn seals_in_a_multi_tile_log() {
+        let f = Fake::new(BootstrapPhase::TimestampAuthority);
+        for i in 0..300u32 {
+            f.log.borrow_mut().append(format!("bulk {i}").as_bytes());
+        }
+        f.publish();
+        for size in [100, 256, 257, 300] {
+            let forged = Fake::body_over(
+                &Checkpoint {
+                    root: rpl_tlog::Hash([5; 32]),
+                    ..f.cp(size)
+                },
+                ABC,
+            );
+            assert_eq!(f.status(&forged), 422, "forged root at {size}");
+            f.seal(&f.body(size, ABC)).unwrap();
+        }
+        f.log.borrow_mut().append(b"cover");
+        let scan = f.scan();
+        let sizes: Vec<u64> = scan.counted().iter().map(|s| s.checkpoint().size).collect();
+        assert_eq!(sizes, [100, 256, 257, 300]);
+        assert_eq!(scan.alarms(), []);
+    }
+
+    /// m4: the Worker trusts neither its bucket's hash tiles nor its checkpoint object: a
+    /// corrupted tile or a checkpoint that doesn't open under the genesis fails closed.
+    #[test]
+    fn corrupted_tiles_and_forged_checkpoints_fail_closed() {
+        let f = Fake::new(BootstrapPhase::TimestampAuthority);
+        for i in 0..300u32 {
+            f.log.borrow_mut().append(format!("bulk {i}").as_bytes());
+        }
+        f.publish();
+        let head = f.log.borrow().size();
+        // Every hash tile the root and consistency checks read, corrupted in turn.
+        for size in [4, 257] {
+            let mut paths = tiles::root_tiles(size, head).unwrap();
+            paths.extend(tiles::consistency_tiles(size, head).unwrap());
+            paths.sort();
+            paths.dedup();
+            assert_ne!(paths, Vec::<String>::new());
+            for path in paths {
+                let saved = f.objects.borrow()[&path].clone();
+                let mut bad = saved.clone();
+                bad[0] ^= 1;
+                f.objects.borrow_mut().insert(path.clone(), bad);
+                let r = f.seal(&f.body(size, ABC)).unwrap_err();
+                assert_eq!(r.status, 500, "size {size}, {path}: {}", r.message);
+                f.objects.borrow_mut().insert(path, saved);
+            }
+        }
+        // A checkpoint signed by another key, a checkpoint of another log, and junk.
+        let other_key: SigningKey = fast_key(32);
+        let other = Genesis::new(GenesisParams {
+            origin: crate::CONFIG.origin.clone(),
+            log_keys: vec![other_key.public_key().clone()],
+            witnesses: vec![],
+            k: 0,
+            timestamp_authorities: tsa::authorities(),
+            k_tsa: 3,
+            bootstrap: BootstrapPhase::TimestampAuthority,
+        })
+        .unwrap();
+        let other_signer = LogSigner::new(
+            &other,
+            other_key,
+            getrandom::rand_core::UnwrapErr(getrandom::SysRng),
+        )
+        .unwrap();
+        let cp = f.log.borrow().checkpoint();
+        let wrong_key = other_signer.sign_checkpoint(&cp).unwrap();
+        let saved = f.objects.borrow()["checkpoint"].clone();
+        for (what, note) in [
+            ("another key", wrong_key),
+            ("junk", b"not a checkpoint\n".to_vec()),
+            ("truncated", saved[..saved.len() - 10].to_vec()),
+        ] {
+            f.objects.borrow_mut().insert("checkpoint".into(), note);
+            let r = f.seal(&f.body(4, ABC)).unwrap_err();
+            assert_eq!(r.status, 500, "{what}: {}", r.message);
+        }
+        // A checkpoint for a forged root, signed by the log's own key, doesn't match the
+        // tiles: refused too.
+        let forged = Checkpoint {
+            root: rpl_tlog::Hash([6; 32]),
+            ..cp
+        };
+        f.objects.borrow_mut().insert(
+            "checkpoint".into(),
+            f.signer.sign_checkpoint(&forged).unwrap(),
+        );
+        assert_eq!(f.status(&f.body(4, ABC)), 500);
+        f.objects.borrow_mut().insert("checkpoint".into(), saved);
+        assert_eq!(*f.appended.borrow(), Vec::<Vec<u8>>::new());
+        assert_eq!(f.floor(), None);
+        assert!(f.seal(&f.body(4, ABC)).is_ok());
     }
 
     #[test]
