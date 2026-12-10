@@ -40,7 +40,7 @@ pub const SUBMIT_TOKEN_SECRET: &str = "SUBMIT_TOKEN";
 pub const LEAF_INDEX_HEADER: &str = "rpl-leaf-index";
 
 /// The content type of a wire receipt.
-pub const RECEIPT_CONTENT_TYPE: &str = "application/vnd.rpl-receipt.v1";
+pub const RECEIPT_CONTENT_TYPE: &str = "application/vnd.rpl-entry-receipt.v1";
 
 #[event(start)]
 fn start() {

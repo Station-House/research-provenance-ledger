@@ -4,7 +4,7 @@
 //! `POST <prefix>/add-entry` with the entry's bytes as the body returns `200` and the entry's
 //! receipt once its sequencing batch is signed: the signed `rpl-receipt-batch/v1` note, the
 //! entry's leaf index and leaf hash, and its inclusion proof into the batch root, in the wire
-//! format `rpl-receipt/v1` ([`crate::receipt::Receipt::from_wire`] parses and verifies it). It
+//! format `rpl-entry-receipt/v1` ([`crate::receipt::Receipt::from_wire`] parses and verifies it). It
 //! returns `400` for an empty entry or one over the sequencer's size limit (at most
 //! [`MAX_ENTRY_LEN`]), and `429` or `503` when the sequencer sheds load or the receipt isn't
 //! readable yet (retry with backoff; no receipt, so no fault). The sequencer

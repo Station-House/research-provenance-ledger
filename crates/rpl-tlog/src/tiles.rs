@@ -238,8 +238,15 @@ pub fn leaf_hash_tiles(range: Range<u64>, size: u64) -> Result<Vec<TilePath>, Ti
         return Err(TileError::InvalidRange);
     }
     stored_hash_count(size)?;
-    let indexes: Vec<u64> = range.map(|i| stored_hash_index(0, i)).collect();
-    record_hash_tiles(size, |reader| reader.read_hashes(&indexes))
+    // Every leaf of a level-0 tile maps to the same hash tile and parent chain, so one
+    // representative per touched tile records the same tiles (as in `entry_tiles`), in
+    // O(range / 256) rather than O(range).
+    let first_tile = range.start >> TlogTile::HEIGHT;
+    let last_tile = (range.end - 1) >> TlogTile::HEIGHT;
+    let rep_indexes: Vec<u64> = (first_tile..=last_tile)
+        .map(|n| stored_hash_index(0, (n << TlogTile::HEIGHT).max(range.start)))
+        .collect();
+    record_hash_tiles(size, |reader| reader.read_hashes(&rep_indexes))
 }
 
 /// Fetched tiles, from which proofs and entries are computed.

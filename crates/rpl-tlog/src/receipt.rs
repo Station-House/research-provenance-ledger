@@ -39,13 +39,13 @@
 //! are `SHA-256(0x01 ‖ left ‖ right)`. Entry `i`'s inclusion proof is the RFC 9162 §2.1.3 audit
 //! path for leaf `i − first_index` in that tree. [`BatchTree`] builds both.
 //!
-//! # The receipt wire format (`rpl-receipt/v1`)
+//! # The receipt wire format (`rpl-entry-receipt/v1`)
 //!
 //! How one entry's receipt travels, for example as the sequencer's `add-entry` response body
 //! ([`Receipt::to_wire`], [`Receipt::from_wire`], [`ReceiptWire`]):
 //!
 //! ```text
-//! rpl-receipt/v1
+//! rpl-entry-receipt/v1
 //! <leaf_index>
 //! <base64 entry_hash>
 //! <n>
@@ -77,7 +77,7 @@
 //! Parsing ([`ReceiptWire::from_bytes`]) checks only this syntax; opening
 //! ([`ReceiptWire::open`], [`Receipt::from_wire`]) then verifies the batch note's kind-2 log
 //! signature against a [`WitnessPolicy`] and the inclusion proof into the batch root, exactly as
-//! [`Receipt::open`] does. `crates/rpl-tlog/tests/vectors/receipt-wire-v1.txt` holds a full
+//! [`Receipt::open`] does. `crates/rpl-tlog/tests/vectors/entry-receipt-v1.txt` holds a full
 //! vector.
 
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -100,7 +100,7 @@ use crate::{
 pub const RECEIPT_BATCH_VERSION: &str = "rpl-receipt-batch/v1";
 
 /// The first line of a wire receipt ([`ReceiptWire`]).
-pub const RECEIPT_WIRE_VERSION: &str = "rpl-receipt/v1";
+pub const RECEIPT_WIRE_VERSION: &str = "rpl-entry-receipt/v1";
 
 /// The most proof hashes a wire receipt carries: the longest RFC 9162 inclusion proof in a tree
 /// of up to `u64::MAX` leaves, and the bound [`Receipt::open`] applies.
@@ -147,7 +147,7 @@ pub enum ReceiptError {
     /// The inclusion proof doesn't lead from the entry's leaf hash to the batch root.
     #[error("invalid inclusion proof into the batch root")]
     InvalidProof,
-    /// The bytes don't conform to the receipt wire format (`rpl-receipt/v1`).
+    /// The bytes don't conform to the receipt wire format (`rpl-entry-receipt/v1`).
     #[error("malformed wire receipt")]
     MalformedWire,
 }
@@ -536,7 +536,7 @@ impl Receipt {
 }
 
 impl Receipt {
-    /// This receipt in the wire format (`rpl-receipt/v1`, see the
+    /// This receipt in the wire format (`rpl-entry-receipt/v1`, see the
     /// [module documentation](self)): the entry's index, leaf hash and inclusion proof, then the
     /// signed batch note exactly as it was opened.
     #[must_use]
@@ -562,7 +562,7 @@ impl Receipt {
     }
 }
 
-/// A receipt in the wire format (`rpl-receipt/v1`, see the [module documentation](self)),
+/// A receipt in the wire format (`rpl-entry-receipt/v1`, see the [module documentation](self)),
 /// parsed but not verified: what the sequencer assembles and sends, and what a client parses
 /// before [`ReceiptWire::open`].
 #[derive(Clone, Debug, PartialEq)]

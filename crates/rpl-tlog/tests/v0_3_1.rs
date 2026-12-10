@@ -1,4 +1,4 @@
-//! Tests for v0.3.1 (additive): the receipt wire format `rpl-receipt/v1`, with test vectors, and
+//! Tests for v0.3.1 (additive): the receipt wire format `rpl-entry-receipt/v1`, with test vectors, and
 //! reading leaf hashes from hash tiles (`tiles::leaf_hash_tiles`, `TileSet::leaf_hashes`).
 
 mod common;
@@ -127,7 +127,7 @@ fn receipt_wire_test_vector() {
     let (batch, tree, note) = vector_batch_note(&genesis);
     let (_, wire) = vector_wire();
     let mut file = String::from(
-        "# rpl-tlog rpl-receipt/v1 wire receipt test vector. See crates/rpl-tlog/src/receipt.rs.\n\
+        "# rpl-tlog rpl-entry-receipt/v1 wire receipt test vector. See crates/rpl-tlog/src/receipt.rs.\n\
          # Hex unless named otherwise. The batch note is signed with sign_deterministic by the\n\
          # composite-v1 vector key (code 1; see composite-v1.txt); the log signs hedged, so only\n\
          # verification is portable. The receipt is entry 6's, offset 1 of the batch 5..8.\n\n",
@@ -153,11 +153,11 @@ fn receipt_wire_test_vector() {
     )
     .unwrap();
     writeln!(file, "sha256_wire_receipt: {}", hex(&Sha256::digest(&wire))).unwrap();
-    check_vector_file("receipt-wire-v1.txt", &file);
+    check_vector_file("entry-receipt-v1.txt", &file);
 
     // The header, spelled out.
     let header = format!(
-        "rpl-receipt/v1\n6\n{}\n2\n{}\n{}\n\n",
+        "rpl-entry-receipt/v1\n6\n{}\n2\n{}\n{}\n\n",
         BASE64_STANDARD.encode(record_hash(&vector_entries()[1]).0),
         BASE64_STANDARD.encode(record_hash(&vector_entries()[0]).0),
         BASE64_STANDARD.encode(record_hash(&vector_entries()[2]).0),
@@ -255,14 +255,24 @@ fn receipt_wire_parsing_is_strict() {
     malformed(b"");
     malformed(&wire[..10]);
     // Header lines.
-    malformed(&edit(&wire, b"rpl-receipt/v1\n", b"rpl-receipt/v2\n"));
-    malformed(&edit(&wire, b"rpl-receipt/v1\n", b"rpl-receipt-batch/v1\n"));
+    malformed(&edit(&wire, b"rpl-entry-receipt/v1\n", b"rpl-receipt/v2\n"));
+    // The retired v0.2 name is not this format.
+    malformed(&edit(&wire, b"rpl-entry-receipt/v1\n", b"rpl-receipt/v1\n"));
+    malformed(&edit(
+        &wire,
+        b"rpl-entry-receipt/v1\n",
+        b"rpl-receipt-batch/v1\n",
+    ));
     malformed(&edit(&wire, b"\n6\n", b"\n06\n"));
     malformed(&edit(&wire, b"\n6\n", b"\n+6\n"));
     malformed(&edit(&wire, b"\n6\n", b"\n\n"));
     malformed(&edit(&wire, b"\n6\n", b"\n18446744073709551616\n"));
     malformed(&edit(&wire, b"\n6\n", b"\n6 \n"));
-    malformed(&edit(&wire, b"rpl-receipt/v1\n", b"rpl-receipt/v1\r\n"));
+    malformed(&edit(
+        &wire,
+        b"rpl-entry-receipt/v1\n",
+        b"rpl-entry-receipt/v1\r\n",
+    ));
     malformed(&edit(&wire, b"\n2\n", b"\n02\n"));
     malformed(&edit(&wire, b"\n2\n", b"\n3\n"));
     malformed(&edit(&wire, b"\n2\n", b"\n1\n"));
@@ -446,6 +456,15 @@ fn leaf_hashes_from_hash_tiles() {
             ));
         }
     }
+    // A wide range plans in O(range / 256): one tile per 256 leaves plus their parents.
+    let wide = leaf_hash_tiles(0..(1u64 << 24), 1u64 << 24).unwrap();
+    assert!(
+        (65_536..=65_536 + 300).contains(&wide.len()),
+        "{}",
+        wide.len()
+    );
+    let narrow = leaf_hash_tiles(5..(1u64 << 20), 1u64 << 20).unwrap();
+    assert!(narrow.iter().any(|p| p == "tile/0/000"));
     for (range, size) in [(0..0u64, 5u64), (3..3, 5), (4..6, 5), (5..6, 5)] {
         assert!(matches!(
             leaf_hash_tiles(range.clone(), size),

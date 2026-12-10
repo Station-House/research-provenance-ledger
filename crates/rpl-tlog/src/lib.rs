@@ -28,7 +28,7 @@
 //!   overdue timer);
 //! - [`time`]: what a cosigned checkpoint proves about time (the strict beacon-margin check);
 //! - [`receipt`]: per-batch signed receipts (`rpl-receipt-batch/v1`), per-entry inclusion proofs
-//!   into the batch root, the per-entry receipt wire format (`rpl-receipt/v1`), term checks, and
+//!   into the batch root, the per-entry receipt wire format (`rpl-entry-receipt/v1`), term checks, and
 //!   the maximum merge delay;
 //! - [`mirror`]: the checkpoint mirror's interface;
 //! - [`tiles`]: reading a tiled log through any tile source;

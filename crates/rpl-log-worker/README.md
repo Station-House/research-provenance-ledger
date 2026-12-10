@@ -51,7 +51,7 @@ deployment.
 
 | Request | Response |
 |---|---|
-| `POST /add-entry`, body the raw entry bytes (`application/octet-stream`), header `Authorization: Bearer <token>` | `200`, body the entry's receipt in the wire format `rpl-receipt/v1` (content type `application/vnd.rpl-receipt.v1`), header `rpl-leaf-index` |
+| `POST /add-entry`, body the raw entry bytes (`application/octet-stream`), header `Authorization: Bearer <token>` | `200`, body the entry's receipt in the wire format `rpl-entry-receipt/v1` (content type `application/vnd.rpl-entry-receipt.v1`), header `rpl-leaf-index` |
 | | `400`: empty, or longer than `max_entry_size` |
 | | `401`: missing or wrong token, or `SUBMIT_TOKEN` unset (fails closed) |
 | | `429`: the sequencer's pool is full (Azul's `RateLimited`); retry later |
@@ -77,7 +77,7 @@ Every sequencing round `[old_size, new_size)` with at least one entry gets one `
 timestamp, and `merge_deadline = sequenced_at + p_mmd_millis` (checked addition). An empty round
 writes no batch. The batch is signed with the log's key (kind 2) and stored with its leaf hashes.
 
-**The wire receipt** is `rpl-tlog`'s `rpl-receipt/v1`: a header (`rpl-receipt/v1`, the leaf index,
+**The wire receipt** is `rpl-tlog`'s `rpl-entry-receipt/v1`: a header (`rpl-entry-receipt/v1`, the leaf index,
 the base64 entry hash, `n`, `n` base64 proof hashes), an empty line, then the signed batch note
 verbatim. `rpl_tlog::Receipt::from_wire(bytes, &WitnessPolicy::from_genesis(&genesis))` parses
 and verifies it; `rpl-tlog`'s `receipt` module documentation is normative.
