@@ -23,8 +23,10 @@ to a scan from leaf 0.
 - `audit_step` (`audit` module): **the rolling audit** of the saved scan state, a scan from leaf 0
   in bounded steps (`AuditBounds`: entries per step, a multiple of 256 so no bundle is read twice;
   seal records verified per step, a hard bound; tile fetches per step, checked at bundle
-  boundaries), its progress an `AuditState` (`rpl-publisher-audit-state/v1`) the host keeps
-  apart from the saved state. A cycle pins its target (the saved state's head when it starts);
+  boundaries; a `max_entries` near `u64::MAX` saturates), its progress an `AuditState`
+  (`rpl-publisher-audit-state/v1`: the target, the cycle's start, the time of the last step that
+  made progress, `AuditState::last_progress_ms`, for a host's stall alert, and the scan) the host
+  keeps apart from the saved state. A cycle pins its target (the saved state's head when it starts);
   every step reads against the log's current checkpoint and proves it extends the target and the
   progress (a fork or rollback: a safety stop at once, as is any scan alarm); at the target it
   proves the log extends the saved state's current head and compares the counted seals below the
@@ -35,12 +37,15 @@ to a scan from leaf 0.
 - `worker_state`: a Worker host's state objects (`scan-state`, `audit-scan-state`,
   `mirror-tip`), authenticated with HMAC-SHA256 under a host secret (`StateKey`, at least 32
   bytes), domain-separated by the object's full key, verified in constant time
-  (`seal_object`, `open_object`); `MirrorTip` (a verified mirror commit and its head's size).
-- The CLI's `bootstrap-worker-state --config <file.toml> --state-prefix <prefix> --out <dir>`:
-  on a clean `git clone` of a GitHub mirror (`mirror_dir`), the whole `check-mirror`, then the
-  Worker's `mirror-tip` and `scan-state` objects, authenticated with `STATE_HMAC_KEY`, for the
-  operator to upload (a first deployment on an existing mirror, after a safety latch, after a
-  verifier upgrade).
+  (`seal_object`, `open_object`); `MirrorTip` (a verified mirror commit and its head's size);
+  `key_material` and `StateKey::from_secret`, the one rule for a stored key (exactly one
+  trailing `\n` or `\r\n` dropped, nothing else), which the Worker and the CLI both apply.
+- The CLI's `bootstrap-worker-state --config <file.toml> --state-prefix <prefix> --out <dir>
+  [--state-key-file <file>]`: on a clean `git clone` of a GitHub mirror (`mirror_dir`; untracked
+  and ignored files refused), the whole `check-mirror`, then the Worker's `mirror-tip` and
+  `scan-state` objects, authenticated with `STATE_HMAC_KEY` (from the key file, at most 4096
+  bytes, else the environment), for the operator to upload (a first deployment on an existing
+  mirror, after a safety latch, after a verifier upgrade).
 - Dependencies: `hmac` 0.13 and `sha2` 0.11 (both already in the workspace, wasm32-clean).
 
 ## 0.2.0 (2026-12-10)

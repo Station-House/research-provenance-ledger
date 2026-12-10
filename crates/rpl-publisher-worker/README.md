@@ -58,12 +58,20 @@ on, nothing but those paths may change.
   - each commit read with `GET /commits/{sha}`, its files checked against a **strict
     allowlist**: at most one `checkpoints/<20 digits>`, `added` (not renamed), above every entry
     so far; `checkpoint`, `added` or `modified`. Anything else (a deletion, a modified entry, any
-    other path) is a safety stop, as is a file list that may be partial (a `Link: rel="next"`,
-    300 files or more, or none) or a commit larger than the publisher writes. `/compare` is never
-    used (it truncates its file list silently and shows only the net diff);
+    other path, a commit that changes nothing) is a safety stop, as is a file list that may be
+    partial (a `Link` with relation `next`, quoted or not, 300 files or more, or none) or a commit
+    larger than the publisher writes. `/compare` is never used (it truncates its file list
+    silently and shows only the net diff);
+  - **every entry a walked commit adds** is read where it was added and must be a regular file
+    holding a note that opens under the genesis policy (the log's signature) as a checkpoint of
+    the size its path names. Junk, an unsigned or foreign-signed note, a note of another size, an
+    oversize file or a symlink, at an intermediate size or the largest, is a safety stop. One
+    request per intermediate entry; the largest entry's bytes are reused at the tip, so a
+    one-commit catch-up costs nothing extra;
   - at the tip, `checkpoint` and `checkpoints/<the largest>` must be regular files and
-    byte-identical; a copy that isn't the largest entry (including an oversize one, judged from
-    its size in the tree) is `ForeignHeadCopy`, a safety stop.
+    byte-identical, and the entry must open under the genesis policy; a copy that isn't the
+    largest entry (including an oversize one, judged from its size in the tree) is
+    `ForeignHeadCopy`, a safety stop.
 
   Then the head is the largest entry, literally, and the rest of the run reads from that commit
   (a branch that moves meanwhile is `TipMoved`, retried); a commit the Worker makes from it is
@@ -77,10 +85,12 @@ on, nothing but those paths may change.
   redacted from every error and never logged.
 
 **What this closes.** A GitHub-only writer (a leaked push token, with the branch protection on)
-can't delete or rewrite a mirrored checkpoint, roll the head back, hide an entry above the head or
-point the copy elsewhere without the next run latching. What remains is SPEC §7.3's residual:
-between two runs the tip's files can be wrong for readers, who verify every note; earlier
-checkpoints survive in earlier commits.
+can't delete or rewrite a mirrored checkpoint, roll the head back, hide an entry above the head,
+point the copy elsewhere, or plant an entry the log didn't sign without the next run latching.
+What remains is SPEC §7.3's residual: such a writer can mirror a genuine log-signed checkpoint
+that was never sealed (from the log's `GET /checkpoint`), which `rpl-publisher check-mirror`
+reports (`MirroredWithoutSeal`); and between two runs the tip's files can be wrong for readers,
+who verify every note; earlier checkpoints survive in earlier commits.
 
 **Limit:** `history()` (`check_mirror`, audits only) lists `checkpoints/` and fails closed past
 GitHub's listing limit (100 000 entries or 7 MB). Audit a large mirror from a clone with
@@ -131,8 +141,9 @@ level.
 **Page on any error-level line from this Worker** (Workers Logs or Logpush). They are exactly:
 `SAFETY STOP`, `STOPPED`, `ALERT: N consecutive failed runs` (with `P_seal` = 10 min and
 `P_mmd` = 60 min, three failures leave about half of `P_mmd` to act), `ALERT: the state bucket
-can't be read`, and `ALERT: the rolling audit` (its state can't be read or doesn't decode, or a
-cycle has run longer than `audit.alert_after_hours`).
+can't be read`, and `ALERT: the rolling audit` (its state can't be read or doesn't decode, no
+step has made progress for `audit.stall_alert_hours`, or a cycle has run past its size-scaled
+budget; see the rolling audit below).
 
 Overlapping triggers (a run longer than `P_seal`) are safe: the mirror's compare-and-swap lets
 one publish win, either run saves only a scan state for a checkpoint the mirror holds, and a
@@ -157,11 +168,19 @@ rebuild the state). On a fresh, clean clone of the mirror branch, with a `publis
 `mirror_dir` is the clone:
 
 ```sh
-STATE_HMAC_KEY=<the Worker's key> rpl-publisher bootstrap-worker-state --config publisher.toml \
+umask 077                                  # the key file and the objects: owner-only
+# the Worker's key in a file (never on the command line, so not in the shell's history)
+rpl-publisher bootstrap-worker-state --config publisher.toml --state-key-file <key file> \
     --state-prefix rpl-publisher/ --out <empty dir>
 wrangler r2 object put <bucket>/rpl-publisher/mirror-tip --file <dir>/mirror-tip --remote
 wrangler r2 object put <bucket>/rpl-publisher/scan-state --file <dir>/scan-state --remote
 ```
+
+Without `--state-key-file` it reads the environment variable `STATE_HMAC_KEY`. **The key rule:**
+the Worker and the CLI both drop exactly one trailing `\n` or `\r\n` from the stored key and
+nothing else (`rpl_publisher::worker_state::key_material`), so a key file written by
+`openssl rand -hex 32 > key` and the same key put with `wrangler secret put` without the newline
+give the same key. A key file over 4096 bytes is refused.
 
 It runs the whole `check-mirror` (every entry against the log, a scan from leaf 0, the copy) and
 writes the clone's `HEAD` with the head's size as the verified commit, and the scan's state at the
@@ -186,9 +205,22 @@ and any fork or scan alarm latches at once. At the target the counted seals belo
 the saved state's, or the run latches (`the rolling audit disagrees`). With the defaults (4096 entries,
 64 seal records, 128 fetches) a step reads at most 16 bundles, so a cycle reads up to about 590 000
 entries a day; on a slow log where half the entries are seal records, the 64-record bound binds
-and a cycle reads about 18 000 entries a day. A cycle running longer than `audit.alert_after_hours` (168)
-pages on every trigger; an audit state that can't be read pages and skips the step; one that
-doesn't decode pages and restarts the cycle.
+and a cycle reads about 9 000 seal records (about 18 000 entries) a day. Two alerts page on
+every trigger:
+
+- **the stall timer:** no step has made progress for `audit.stall_alert_hours` (6). Every
+  successful run makes one, whatever the log's size, so 6 hours (36 missed steps) means the
+  audit itself is failing or its progress can't be saved, while sealing goes on;
+- **the cycle budget:** a cycle has run longer than `max(audit.alert_after_hours, 2 × expected)`
+  hours, where `expected` is the steps its target needs at least (its size over `max_entries`,
+  or its counted seals over `max_seal_records`, whichever is more) times 10 minutes, rounded up
+  to an hour. The floor, `alert_after_hours` (24), is for small logs; the budget grows with the
+  log, so a large log never pages for its size alone (a fixed 168 hours would have paged forever
+  past about 64 000 seals, some 15 months at a seal every 10 minutes).
+
+An audit state that can't be read pages and skips the step; one that doesn't decode pages and
+restarts the cycle. One gap: if no step has ever saved progress, there is no time to measure a
+stall from; each failed step still logs a warning.
 
 ## Configuration
 
@@ -214,7 +246,8 @@ of one environment are built against the same genesis.
         "max_entries": 4096,                       // a multiple of 256
         "max_seal_records": 64,
         "max_tile_fetches": 128,
-        "alert_after_hours": 168                   // page when a cycle runs longer
+        "alert_after_hours": 24,                   // the cycle budget's floor, in hours
+        "stall_alert_hours": 6                     // page when no step has progressed this long
     },
     "alert_after_failures": 3,
     "test_only_fake_github": false                 // TEST-ONLY; refused without the feature
@@ -223,7 +256,8 @@ of one environment are built against the same genesis.
 
 Secrets (`wrangler secret put`): `SEAL_TOKEN` (the sequencer's `POST /seal` and
 `POST /seal/nudge`), `GITHUB_TOKEN` (the mirror's push token) and `STATE_HMAC_KEY` (at least 32
-bytes, for example `openssl rand -hex 32`; keep a copy for the bootstrap). Outside
+bytes after the key rule above, for example `openssl rand -hex 32`; keep a copy, in a file with
+mode `0600`, for the bootstrap). Outside
 `DEPLOY_ENV=dev`, `build.rs` refuses any API base but `https://api.github.com` and a log URL that
 isn't `https://`.
 

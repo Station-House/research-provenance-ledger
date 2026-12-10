@@ -137,17 +137,22 @@ none of that is built here.
 ```sh
 cargo run -p rpl-publisher --features native -- seal-once --config publisher.toml [--state <file>]
 cargo run -p rpl-publisher --features native -- check-mirror --config publisher.toml
-STATE_HMAC_KEY=... cargo run -p rpl-publisher --features native -- bootstrap-worker-state \
-    --config publisher.toml --state-prefix rpl-publisher/ --out <dir>
+umask 077
+cargo run -p rpl-publisher --features native -- bootstrap-worker-state \
+    --config publisher.toml --state-prefix rpl-publisher/ --out <dir> --state-key-file <key file>
 ```
 
 `bootstrap-worker-state` is for the seal publisher Worker (`crates/rpl-publisher-worker`): with
 `mirror_dir` a clean `git clone` of the GitHub mirror, it runs the whole `check-mirror` against it
 and the log, then writes the Worker's `mirror-tip` (the clone's `HEAD` and the head's size) and
 `scan-state` (the state at the mirror's head of the same scan from leaf 0) into `<dir>`,
-authenticated with the Worker's `STATE_HMAC_KEY` (from the environment) for the keys under
-`--state-prefix`, and prints the `wrangler r2 object put` commands. It refuses a clone that isn't
-clean (`git status`), and never overwrites a file in `<dir>`. Use it for a first deployment on a
+authenticated with the Worker's `STATE_HMAC_KEY` for the keys under `--state-prefix`, and prints
+the `wrangler r2 object put` commands. The key comes from `--state-key-file` (at most 4096 bytes;
+preferred, as nothing then reaches the shell's history or the process's environment), else from
+the environment variable `STATE_HMAC_KEY`; either way exactly one trailing `\n` or `\r\n` is
+dropped and nothing else, the rule the Worker applies to its secret
+(`worker_state::key_material`). It refuses a clone that isn't clean (`git status`, untracked and
+ignored files included), and never overwrites a file in `<dir>`. Use it for a first deployment on a
 mirror that isn't empty, after clearing a safety latch, and after an upgrade that changes the
 scan's verifier (so the Worker never scans a large log from leaf 0 in one invocation).
 
@@ -172,7 +177,7 @@ to the largest entry; it reads only and creates nothing.
 | Code | Meaning | What to do |
 |---|---|---|
 | 0 | Success: sealed (including after a floor recovery, printed as `recovered:`), caught up, or idle (a repaired head copy is printed as `repaired:`); `check-mirror`: the mirror verifies | nothing |
-| 1 | Usage or configuration error (including a missing `SEAL_TOKEN`, and any option out of range, for both commands; for `bootstrap-worker-state`, a missing or short `STATE_HMAC_KEY`, a clone that isn't clean, or an existing output file) | fix the configuration |
+| 1 | Usage or configuration error (including a missing `SEAL_TOKEN`, and any option out of range, for both commands; for `bootstrap-worker-state`, a key missing, unreadable, over 4096 bytes in a file, or short, a clone that isn't clean, or an existing output file) | fix the configuration |
 | 2 | Transient: a saved scan state that can't be read (`--state`), the network, an authority (each one's failure is printed), too few valid tokens, the log unavailable (`429`, `5xx`), polling exhausted, no checkpoint past the seal floor in time, an unauthenticated tile (`unauthenticated tile:`, `PublishError::TileRead`: a tile that doesn't authenticate against the log's signed root or a malformed entry bundle; any party on the path can corrupt a tile, so it is no evidence about the log) | nothing; the next run retries. **Page on consecutive exit-2 runs**: while runs keep failing, receipted entries stay unsealed and can pass `P_mmd`, so a persistent transient failure is an operator alert. A persistent `TileRead` won't clear by itself: the log serves tiles as immutable, so caches (a CDN, a proxy) keep a corrupted copy, and an operator must find and purge it (or check the log's storage) before `P_mmd` passes |
 | 3 | The sequencer refused the seal (a `4xx`: `409`, `422`, `401`, …) or the nudge | a lone `409` is expected (a concurrent run); a `409` after a floor recovery, repeated `409`s, or any `422` need an operator |
 | 4 | **Safety alarm**: a fork (tiles authenticated against the log's signed root that show another root at the mirror head's size) or rollback against the mirror, a fork or rollback against the saved scan state, a scan alarm, a seal record that doesn't count (with the reason) or isn't the one requested, a bad receipt, a head copy that matches no mirrored entry (or exists with no entries: `seal-once` refuses to overwrite it, `check-mirror` reports it) | page a person; nothing was mirrored after the alarm (a run's step-4 catch-up may have mirrored a fully verified `S` before it), and every later run stops the same way until it is resolved |
@@ -322,7 +327,10 @@ detect a rewrite of what they pinned, nothing more.
 - `tests/cli.rs`: exit 5 for a missing mirror directory (nothing created) and exit 1 for options
   out of range, for both commands, before any network request; `bootstrap-worker-state` without a
   key, with a short one, on a clone that isn't clean, or with a bad prefix (exit 1), and on a clean
-  clone with the log unreachable (exit 2), writing nothing.
+  clone with the log unreachable (exit 2), writing nothing; and a whole `bootstrap-worker-state`
+  against the offline test log served on loopback: the objects open under the key for their
+  names, the key from a file (with its newline) and from the environment give identical objects,
+  an ignored stray file and an oversize key file are refused.
 - `tests/audit.rs`: the rolling audit: a cycle in one-bundle steps reads every bundle once and
   ends at the state of a scan from leaf 0; the seal-record and tile-fetch bounds cut steps short
   and every step still progresses; the target stays pinned while the saved state moves on; a

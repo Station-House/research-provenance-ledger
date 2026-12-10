@@ -19,11 +19,15 @@ D61). Local development only: nothing is deployed.
   commit the last run verified, a first-parent walk to the tip of at most `MAX_CATCHUP_COMMITS`
   (32) commits, each checked with `GET /commits/{sha}` against a strict allowlist (one new
   `checkpoints/<20 digits>`, `added`, above every entry so far; `checkpoint`, `added` or
-  `modified`; a file list that may be partial fails closed), then at the tip `checkpoint`
-  byte-identical to `checkpoints/<the largest>`, both regular files. Any violation (a deletion, a
-  modified or renamed entry, an entry not above the head, another path, a merge, a chain too long,
-  a verified commit that isn't an ancestor, a foreign or oversize copy, a missing entry or copy)
-  is a safety stop before the core runs. With no verified commit the mirror must be empty (from
+  `modified`; a commit that changes nothing, or a file list that may be partial, fails closed),
+  every added entry, intermediate or largest, read where it was added and opened under the
+  genesis policy as a checkpoint of its path's size (the largest one's bytes reused at the tip),
+  then at the tip `checkpoint` byte-identical to `checkpoints/<the largest>`, both regular files.
+  Any violation (a deletion, a modified or renamed entry, an entry not above the head, an entry
+  that isn't a regular file holding a log-signed note of its size, another path, a merge, a chain
+  too long, a verified commit that isn't an ancestor, a foreign or oversize copy, a missing entry
+  or copy) is a safety stop before the core runs. A contents-API answer that isn't JSON is a
+  fault to retry, never evidence. With no verified commit the mirror must be empty (from
   its root tree alone), and that commit is recorded; a non-empty mirror needs the operator's
   `rpl-publisher bootstrap-worker-state`.
 - Host I/O (`src/host.rs`): `FetchHttp` (`rpl_publisher::Http` and the mirror's `GitHubHttp`
@@ -33,7 +37,8 @@ D61). Local development only: nothing is deployed.
   `rpl_publisher::OsEntropy` (`getrandom`'s `wasm_js` backend).
 - The state in a dedicated R2 bucket (`publisher_state`): the scan state, the rolling audit's
   progress and the verified commit, each **authenticated** with HMAC-SHA256 under the Worker
-  secret `STATE_HMAC_KEY` (a bad tag is a safety stop); the safety latch and the consecutive
+  secret `STATE_HMAC_KEY` (one trailing line ending dropped, as `bootstrap-worker-state` drops
+  it; a bad tag is a safety stop); the safety latch and the consecutive
   failure count. A state object that can't be read is a counted failure, never a scan from leaf 0
   (`rpl-publisher` 0.2.1's `ScanStateUnreadable`).
 - The safety latch: a safety error writes `<prefix>stopped`; every later trigger only logs until
@@ -43,7 +48,9 @@ D61). Local development only: nothing is deployed.
   step of a scan from leaf 0 (`audit` in the config: entries, seal records and tile fetches per
   step), its target pinned at the saved state's head when a cycle starts, its progress in
   `audit-scan-state`, never in `scan-state`; a disagreement, a fork or an alarm latches; an
-  unreadable, undecodable or stale (`alert_after_hours`) audit pages.
+  unreadable or undecodable audit state pages, as does an audit with no progress for
+  `stall_alert_hours` (6) or a cycle past its budget, `max(alert_after_hours (24), 2 × the hours
+  its target's size needs)`.
 - `config.<DEPLOY_ENV>.json` embedded and validated by `build.rs` against the sequencer's genesis
   (`RPL_PUBLISHER_CONFIG_FILE`, `RPL_GENESIS_FILE`); outside `DEPLOY_ENV=dev`, the mirror's API
   base must be `https://api.github.com` and the log's URL `https://`; the TEST-ONLY
