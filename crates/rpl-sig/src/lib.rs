@@ -76,7 +76,7 @@
 //! `SK.seed` and `SK.prf` (this crate enables their `zeroize` features, at a cost of about 17 % of
 //! native signing time and 2 to 3 % in wasm). Secret-key encodings come back as [`Zeroizing`]
 //! buffers. Not covered: transient values inside the `ml-dsa` and `slh-dsa` crates while signing
-//! (for example ML-DSA's mask `y`, the seed copies made during key generation, and per-chain
+//! (for example ML-DSA's mask `y`, the seed copies and the one transient stack copy of the expanded key made during key generation, before it is boxed, and per-chain
 //! WOTS+ / FORS secrets), which those crates don't zeroize.
 //!
 //! ## Randomness

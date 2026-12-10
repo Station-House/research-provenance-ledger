@@ -21,6 +21,13 @@ pub(crate) struct MlKey(Box<ExpandedSigningKey<P87>>);
 // `ExpandedSigningKey` zeroizes itself on drop (the `zeroize` feature), and dropping the box drops it.
 impl ZeroizeOnDrop for MlKey {}
 
+// Compile-time guard: the marker impl above is sound only while `ml-dsa`'s `zeroize` feature makes
+// the expanded key zeroize itself on drop. Dropping that feature fails compilation here.
+const _: () = {
+    const fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<ExpandedSigningKey<P87>>();
+};
+
 /// `sigDecode` (FIPS 204, Algorithm 27): `HintBitUnpack`'s checks and the `‖z‖∞ < γ₁ − β` bound,
 /// plus a re-encoding check that rules out any other non-canonical encoding.
 fn decode_signature_strict(sig: &[u8; ML_SIG_LEN]) -> Option<Signature<P87>> {

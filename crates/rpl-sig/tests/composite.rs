@@ -78,7 +78,7 @@ fn sizes_match_fips_204_and_205() {
 /// The composite signature is exactly `ML-DSA-87.Sign(sk1, M, ctx) ‖ SLH-DSA.Sign(sk2, M, ctx)`,
 /// computed independently with the `RustCrypto` crates' pure, context-string APIs: no pre-hash and
 /// no framing of `M`.
-#[cfg(feature = "rustcrypto")]
+#[cfg(all(feature = "rustcrypto-ml-dsa", feature = "rustcrypto-slh-dsa"))]
 #[test]
 fn composite_is_the_concatenation_of_pure_fips_signatures() {
     fn check<S: slh_dsa::ParameterSet>(alg: Algorithm) {
