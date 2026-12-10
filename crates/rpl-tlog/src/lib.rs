@@ -9,7 +9,8 @@
 //! The log signs with a post-quantum **composite** key (ML-DSA-87 and SLH-DSA, both of which must
 //! verify, through [`rpl_sig`]), and witnesses cosign with C2SP `subtree/v1` (ML-DSA-44); Ed25519
 //! counts for nothing (D51). Every log signature is bound to the log's **genesis** entry, which
-//! pins its keys and policies.
+//! pins its keys and policies. Another tenant whose leaf 0 is its own genesis record runs its log
+//! on the same code through [`WitnessPolicy::from_parts`] and its own [`LogBinding`].
 //!
 //! Every log built on this crate stores **opaque entries** after its genesis: what an entry means
 //! is the application's business (the ledger's records, or any other tenant's). The crate is
@@ -72,7 +73,7 @@ pub use client::{
     Alarm, ClientSnapshot, ClientState, CompareError, CompareVerdict, ConsistencyProofs, Gate,
     MissingProof, ProofCache, ServeOutcome,
 };
-pub use composite::{CompositeError, CompositeNoteVerifier, LogSigner, SignatureKind};
+pub use composite::{CompositeError, CompositeNoteVerifier, LogBinding, LogSigner, SignatureKind};
 pub use genesis::{
     BootstrapPhase, Genesis, GenesisError, GenesisParams, GenesisWitness, TimestampAuthority,
     WitnessAlg,

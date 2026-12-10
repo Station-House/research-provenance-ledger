@@ -6,8 +6,10 @@
 //! authorities), and says which bootstrap phase the log starts in. Its canonical encoding
 //! ([`Genesis::to_bytes`]) is the log's entry 0, and its **pin** ([`Genesis::pin`]) is that
 //! entry's `tlog-tiles` leaf hash, `record_hash(bytes) = SHA-256(0x00 ‖ bytes)`. Every log
-//! signature binds the pin through its context string ([`crate::composite`]), so a signature made
-//! under one genesis never verifies under another, even with the same key and origin.
+//! signature binds the pin through its context string ([`crate::composite`], with RPL's
+//! [`crate::LogBinding::rpl`]), so a signature made under one genesis never verifies under
+//! another, even with the same key and origin. A log whose leaf 0 is some other genesis record
+//! skips this module and configures its verifier with [`crate::WitnessPolicy::from_parts`].
 //!
 //! Parameter changes after genesis (`ParamChange`, SPEC §7.5, including the cutover from the
 //! timestamp-authority phase) are out of scope for this module and this release: a verifier is
@@ -60,6 +62,9 @@
 //! - Timestamp-authority names are 1 to 255 bytes of UTF-8 with no control characters, pairwise
 //!   distinct. With `m` authorities, `k_tsa = 0` when `m = 0`, and `3 ≤ k_tsa ≤ m` otherwise
 //!   (`P_k_tsa ≥ 3` is a SPEC hard bound, §7.5).
+//! - The bootstrap phase is consistent: the timestamp-authority phase needs a non-empty authority
+//!   list (so `3 ≤ k_tsa ≤ m`), and the witnessed phase needs `k ≥ 1`. The unattested phase
+//!   ([`BootstrapPhase::Unattested`]) isn't allowed in an RPL genesis.
 //! - The encoding fits in one log entry: at most [`crate::api::MAX_ENTRY_LEN`] bytes.
 
 use std::collections::BTreeSet;
@@ -159,22 +164,30 @@ pub struct TimestampAuthority {
     pub cert_hash: [u8; 32],
 }
 
-/// The bootstrap phase the log starts in (SPEC §7.4).
+/// The bootstrap phase a log starts in (SPEC §7.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BootstrapPhase {
-    /// Phase 1: checkpoint time comes from RFC 3161 timestamp authorities (wire value 1).
+    /// Phase 1: checkpoint time comes from RFC 3161 timestamp authorities (wire value 1). Needs a
+    /// non-empty authority list with `3 ≤ k_tsa ≤` its length.
     TimestampAuthority,
-    /// Phases 2 and 3: checkpoint time comes from witness cosignatures (wire value 2).
+    /// Phases 2 and 3: checkpoint time comes from witness cosignatures (wire value 2). Needs
+    /// `k ≥ 1` (with `2k > n`).
     Witnessed,
+    /// No witnesses and no timestamp authorities: time evidence comes only from the client's
+    /// checkpoint cache and the mirror. Needs `k = 0` and no authorities. **Not allowed in an RPL
+    /// genesis** (SPEC §7.2 and §7.4 start RPL in the timestamp-authority phase), so it has no
+    /// genesis wire value; only [`crate::WitnessPolicy::from_parts`] accepts it.
+    Unattested,
 }
 
 impl BootstrapPhase {
-    /// The wire value.
+    /// The genesis wire value, or `None` for [`BootstrapPhase::Unattested`].
     #[must_use]
-    pub const fn code(self) -> u8 {
+    pub const fn code(self) -> Option<u8> {
         match self {
-            Self::TimestampAuthority => 1,
-            Self::Witnessed => 2,
+            Self::TimestampAuthority => Some(1),
+            Self::Witnessed => Some(2),
+            Self::Unattested => None,
         }
     }
 }
@@ -250,83 +263,84 @@ fn validate(p: &GenesisParams) -> Result<(), GenesisError> {
             "origin must be 1 to 128 bytes of printable ASCII other than '+'",
         ));
     }
-    if p.log_keys.is_empty() {
+    if p.bootstrap == BootstrapPhase::Unattested {
         return Err(GenesisError::InvalidPolicy(
-            "at least one log key is required",
+            "an RPL genesis can't start unattested",
         ));
     }
-    let log_name =
-        KeyName::new(p.origin.clone()).map_err(|_| GenesisError::InvalidPolicy("bad origin"))?;
+    validate_policy(p).map_err(GenesisError::InvalidPolicy)
+}
+
+/// The policy rules a genesis and [`crate::WitnessPolicy::from_parts`] share: everything but the
+/// genesis's own origin rule, its ban on [`BootstrapPhase::Unattested`] and its size limit.
+pub(crate) fn validate_policy(p: &GenesisParams) -> Result<(), &'static str> {
+    if p.log_keys.is_empty() {
+        return Err("at least one log key is required");
+    }
+    let log_name = KeyName::new(p.origin.clone()).map_err(|_| "the origin isn't a key name")?;
     let mut key_bytes = BTreeSet::new();
     let mut note_ids = BTreeSet::new();
     for key in &p.log_keys {
         if !key_bytes.insert(key.as_bytes()) {
-            return Err(GenesisError::InvalidPolicy("duplicate log key"));
+            return Err("duplicate log key");
         }
         if !note_ids.insert(composite::note_key_id(&log_name, key)) {
-            return Err(GenesisError::InvalidPolicy(
-                "two log keys share a signed-note key ID",
-            ));
+            return Err("two log keys share a signed-note key ID");
         }
     }
     let mut names = BTreeSet::new();
     for w in &p.witnesses {
         if !valid_key_name(&w.name) {
-            return Err(GenesisError::InvalidPolicy(
-                "a witness name isn't a valid key name",
-            ));
+            return Err("a witness name isn't a valid key name");
         }
         if w.name == p.origin {
-            return Err(GenesisError::InvalidPolicy(
-                "a witness can't share the log's name",
-            ));
+            return Err("a witness can't share the log's name");
         }
         if !names.insert(w.name.as_str()) {
-            return Err(GenesisError::InvalidPolicy("duplicate witness name"));
+            return Err("duplicate witness name");
         }
         if w.key.len() != w.alg.public_key_len() {
-            return Err(GenesisError::InvalidPolicy(
-                "a witness key has the wrong length for its algorithm",
-            ));
+            return Err("a witness key has the wrong length for its algorithm");
         }
     }
     let n = p.witnesses.len();
     let k = usize::from(p.k);
     if k > n {
-        return Err(GenesisError::InvalidPolicy(
-            "k exceeds the number of witnesses",
-        ));
+        return Err("k exceeds the number of witnesses");
     }
     if n > 0 && 2 * k <= n {
-        return Err(GenesisError::InvalidPolicy("2k > n is required"));
+        return Err("2k > n is required");
     }
     let mut tsa_names = BTreeSet::new();
     for tsa in &p.timestamp_authorities {
         if !valid_tsa_name(&tsa.name) {
-            return Err(GenesisError::InvalidPolicy(
+            return Err(
                 "a timestamp-authority name must be 1 to 255 bytes without control characters",
-            ));
+            );
         }
         if !tsa_names.insert(tsa.name.as_str()) {
-            return Err(GenesisError::InvalidPolicy(
-                "duplicate timestamp-authority name",
-            ));
+            return Err("duplicate timestamp-authority name");
         }
     }
     let m = p.timestamp_authorities.len();
     let k_tsa = usize::from(p.k_tsa);
     if m == 0 {
         if k_tsa != 0 {
-            return Err(GenesisError::InvalidPolicy(
-                "k_tsa must be 0 with no timestamp authorities",
-            ));
+            return Err("k_tsa must be 0 with no timestamp authorities");
         }
     } else if p.k_tsa < MIN_K_TSA || k_tsa > m {
-        return Err(GenesisError::InvalidPolicy(
-            "3 <= k_tsa <= the number of timestamp authorities is required",
-        ));
+        return Err("3 <= k_tsa <= the number of timestamp authorities is required");
     }
-    Ok(())
+    match p.bootstrap {
+        BootstrapPhase::TimestampAuthority if m == 0 => {
+            Err("the timestamp-authority phase needs timestamp authorities")
+        }
+        BootstrapPhase::Witnessed if k == 0 => Err("the witnessed phase needs k >= 1"),
+        BootstrapPhase::Unattested if k != 0 || m != 0 => {
+            Err("the unattested phase needs no witnesses and no timestamp authorities")
+        }
+        _ => Ok(()),
+    }
 }
 
 fn put_str8(out: &mut Vec<u8>, s: &str) -> Result<(), GenesisError> {
@@ -371,7 +385,9 @@ fn encode(p: &GenesisParams) -> Result<Vec<u8>, GenesisError> {
         out.extend_from_slice(&tsa.cert_hash);
     }
     out.extend_from_slice(&p.k_tsa.to_be_bytes());
-    out.push(p.bootstrap.code());
+    out.push(p.bootstrap.code().ok_or(GenesisError::InvalidPolicy(
+        "an RPL genesis can't start unattested",
+    ))?);
     if out.len() > MAX_ENTRY_LEN {
         return Err(GenesisError::InvalidPolicy(
             "the genesis doesn't fit in one log entry",

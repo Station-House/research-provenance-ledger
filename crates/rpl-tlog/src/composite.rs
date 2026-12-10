@@ -3,20 +3,38 @@
 //!
 //! The log signs with an [`rpl_sig`] composite key: ML-DSA-87 and SLH-DSA, both of which must
 //! verify. Code 1 (ML-DSA-87 + SLH-DSA-SHA2-128s) is the log's key; codes 2 and 3 verify only when
-//! a genesis lists such a key. Every signature binds the algorithm, the purpose (`kind`), the
-//! exact key, the log's origin and its genesis pin, so it can't be replayed across purposes,
-//! keys, logs or geneses.
+//! a genesis (or [`crate::WitnessPolicy::from_parts`]) lists such a key. Every signature binds the
+//! algorithm, the purpose (`kind`), the exact key, and the log's [`LogBinding`] (context prefix,
+//! origin and genesis pin), so it can't be replayed across purposes, keys, logs, geneses, or
+//! tenants that use different prefixes.
 //!
 //! This page is the normative description, precise enough for an independent implementation;
 //! `crates/rpl-tlog/tests/vectors/composite-v1.txt` holds full test vectors (and `genesis-v1.txt`
 //! a genesis encoding with its pin).
 //!
-//! # RPL key ID
+//! # The binding
+//!
+//! A log's signatures are bound by four parameters ([`LogBinding`]):
+//!
+//! | Parameter | RPL ([`LogBinding::rpl`]) | Requirement |
+//! |---|---|---|
+//! | `ctx_prefix` | `"stationhouse/rpl/1/"` | non-empty |
+//! | `key_id_domain` | `"stationhouse/rpl-key/1"` | non-empty, no `0x00` byte |
+//! | `origin` | the genesis origin | a signed-note key name; it is the log key's name in notes |
+//! | `genesis_pin` | [`crate::Genesis::pin`] | 32 bytes: the tlog-tiles leaf hash of leaf 0 |
+//!
+//! with `len(ctx_prefix) + len(origin) + 32 ≤ 255`. Another tenant running a log on this crate
+//! (whose leaf 0 is its own genesis record) uses its own values; a consensus engine that depends on
+//! this crate uses `ctx_prefix = "stationhouse/engine-tlog/1/"` and `key_id_domain =
+//! "stationhouse/key/1"`. Distinct prefixes keep the tenants' signature spaces apart even with
+//! the same key, origin and pin.
+//!
+//! # Key ID
 //!
 //! A 32-byte identifier of a composite public key `pk` of algorithm code `alg`:
 //!
 //! ```text
-//! key_id = SHA-256("stationhouse/rpl-key/1" ‖ 0x00 ‖ u16be(alg) ‖ u16be(len(pk)) ‖ pk)
+//! key_id = SHA-256(key_id_domain ‖ 0x00 ‖ u16be(alg) ‖ u16be(len(pk)) ‖ pk)
 //! ```
 //!
 //! # Signed message and context
@@ -26,16 +44,16 @@
 //!
 //! ```text
 //! M   = u8(1) ‖ u16be(alg) ‖ u16be(kind) ‖ key_id[32] ‖ u16be(len(body)) ‖ body
-//! ctx = "stationhouse/rpl/1/" ‖ origin ‖ genesis_pin[32]
+//! ctx = ctx_prefix ‖ origin ‖ genesis_pin[32]
 //! ```
 //!
 //! - `kind` is [`SignatureKind`]: **1** for checkpoint note text, **2** for receipt-batch note
-//!   text (`rpl-receipt-batch/v1`, [`crate::receipt`]).
+//!   text (`rpl-receipt-batch/v1`, [`crate::receipt`]). Both use the same `ctx`.
 //! - `body` is the signed note's text: every byte up to and including the text's final newline,
 //!   without the blank line that separates it from the signatures.
-//! - `origin` is the log's origin line (1 to 128 bytes; no length prefix is needed, since
-//!   `genesis_pin` has a fixed length), and `genesis_pin` is [`crate::Genesis::pin`]. `ctx` is
-//!   therefore at most 179 bytes, within `rpl-sig`'s 255.
+//! - No length prefix separates `ctx`'s parts: within one tenant the prefix is fixed and
+//!   `genesis_pin` has a fixed length, so `origin` is determined. RPL's `ctx` is at most
+//!   19 + 128 + 32 = 179 bytes.
 //! - Signing is `rpl_sig::SigningKey::sign(M, ctx, rng)` (hedged); verification is
 //!   `rpl_sig::verify(alg, pk, M, ctx, sig)`.
 //!
@@ -76,8 +94,10 @@
 //! SHA-256(sig) = 1a44db33c75b47c3ed88e1e8759407f818525fc52779cc8c1e4e84231d10888c
 //! ```
 //!
-//! The vector file has every value in full (the public key, `M`, the signature, the verifier key
-//! and the signed note), and a second vector for code 3 and kind 2. Both halves of each signature
+//! These are RPL's binding. The vector file has every value in full (the public key, `M`, the
+//! signature, the verifier key and the signed note), a second vector for code 3 and kind 2, and a
+//! third for code 1 and kind 1 under the engine binding (`ctx_prefix =
+//! "stationhouse/engine-tlog/1/"`, `key_id_domain = "stationhouse/key/1"`). Both halves of each signature
 //! also verify under OpenSSL's ML-DSA-87 and SLH-DSA with the same `M` and `ctx`.
 
 use std::{fmt, sync::Mutex};
@@ -92,14 +112,14 @@ use tlog_core::Hash;
 
 use crate::{checkpoint::Checkpoint, genesis::Genesis};
 
-/// The RPL key ID's domain label.
-pub const KEY_ID_LABEL: &[u8] = b"stationhouse/rpl-key/1";
+/// RPL's key-ID domain (its [`LogBinding`]'s `key_id_domain`).
+pub const RPL_KEY_ID_DOMAIN: &[u8] = b"stationhouse/rpl-key/1";
 
 /// The signed message's version byte.
 pub const MESSAGE_VERSION: u8 = 1;
 
-/// The context string's prefix.
-pub const CONTEXT_PREFIX: &[u8] = b"stationhouse/rpl/1/";
+/// RPL's context-string prefix (its [`LogBinding`]'s `ctx_prefix`).
+pub const RPL_CONTEXT_PREFIX: &[u8] = b"stationhouse/rpl/1/";
 
 /// The signed-note signature type byte for long identifiers (C2SP `signed-note`).
 pub const SIGNATURE_TYPE_LONG: u8 = 0xff;
@@ -159,6 +179,9 @@ pub enum CompositeError {
     /// The checkpoint isn't a valid checkpoint text.
     #[error("malformed checkpoint")]
     MalformedCheckpoint,
+    /// A [`LogBinding`] is invalid.
+    #[error("invalid log binding: {0}")]
+    InvalidBinding(&'static str),
     /// Building the signed note failed.
     #[error("signed note: {0}")]
     Note(#[from] NoteError),
@@ -170,23 +193,29 @@ impl From<rpl_sig::Error> for CompositeError {
     }
 }
 
-/// The RPL key ID of `key`: `SHA-256("stationhouse/rpl-key/1" ‖ 0x00 ‖ u16be(alg) ‖
-/// u16be(len(pk)) ‖ pk)`.
+/// The 32-byte key ID of `key` in the key-ID domain `domain`: `SHA-256(domain ‖ 0x00 ‖
+/// u16be(alg) ‖ u16be(len(pk)) ‖ pk)`.
 ///
 /// # Panics
 ///
 /// Never: composite public keys are at most 2640 bytes.
 #[must_use]
-pub fn rpl_key_id(key: &PublicKey) -> [u8; 32] {
+pub fn key_id(domain: &[u8], key: &PublicKey) -> [u8; 32] {
     let pk = key.as_bytes();
     let len = u16::try_from(pk.len()).expect("composite public keys are shorter than 64 KiB");
     let mut h = Sha256::new();
-    h.update(KEY_ID_LABEL);
+    h.update(domain);
     h.update([0u8]);
     h.update(key.algorithm().code().to_be_bytes());
     h.update(len.to_be_bytes());
     h.update(pk);
     h.finalize().into()
+}
+
+/// The RPL key ID of `key`: [`key_id`] in the domain [`RPL_KEY_ID_DOMAIN`].
+#[must_use]
+pub fn rpl_key_id(key: &PublicKey) -> [u8; 32] {
+    key_id(RPL_KEY_ID_DOMAIN, key)
 }
 
 /// The signed message `M = u8(1) ‖ u16be(alg) ‖ u16be(kind) ‖ key_id[32] ‖ u16be(len(body)) ‖
@@ -212,14 +241,126 @@ pub fn signed_message(
     Ok(m)
 }
 
-/// The context string `ctx = "stationhouse/rpl/1/" ‖ origin ‖ genesis_pin[32]`.
+/// The context string `ctx = ctx_prefix ‖ origin ‖ genesis_pin[32]`.
 #[must_use]
-pub fn context(origin: &str, genesis_pin: &Hash) -> Vec<u8> {
-    let mut ctx = Vec::with_capacity(CONTEXT_PREFIX.len() + origin.len() + 32);
-    ctx.extend_from_slice(CONTEXT_PREFIX);
+pub fn context(ctx_prefix: &[u8], origin: &str, genesis_pin: &Hash) -> Vec<u8> {
+    let mut ctx = Vec::with_capacity(ctx_prefix.len() + origin.len() + 32);
+    ctx.extend_from_slice(ctx_prefix);
     ctx.extend_from_slice(origin.as_bytes());
     ctx.extend_from_slice(&genesis_pin.0);
     ctx
+}
+
+/// What every signature of one log is bound to: the context-string prefix, the log's origin and
+/// its genesis pin (together `ctx = ctx_prefix ‖ origin ‖ genesis_pin`), and the key-ID domain
+/// that derives each log key's 32-byte key ID.
+///
+/// RPL's binding is [`LogBinding::rpl`]; another tenant running a log on this crate (with its own
+/// genesis record as leaf 0) supplies its own prefix, domain and pin through [`LogBinding::new`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogBinding {
+    ctx_prefix: Vec<u8>,
+    key_id_domain: Vec<u8>,
+    origin: String,
+    genesis_pin: [u8; 32],
+}
+
+impl LogBinding {
+    /// A binding with the context prefix `ctx_prefix`, key-ID domain `key_id_domain`, origin
+    /// `origin` and genesis pin `genesis_pin` (the tlog-tiles leaf hash of the log's leaf 0,
+    /// taken as given).
+    ///
+    /// # Errors
+    ///
+    /// [`CompositeError::InvalidBinding`] if `ctx_prefix` is empty; `key_id_domain` is empty or
+    /// contains a `0x00` byte (it is followed by one in the key ID); `origin` isn't a valid
+    /// signed-note key name (non-empty, no whitespace or `+`) or contains a control character; or
+    /// `ctx` would exceed 255 bytes (`len(ctx_prefix) + len(origin) + 32 > 255`, the FIPS 204 and
+    /// FIPS 205 context limit).
+    pub fn new(
+        ctx_prefix: &[u8],
+        key_id_domain: &[u8],
+        origin: &str,
+        genesis_pin: Hash,
+    ) -> Result<Self, CompositeError> {
+        let bad = CompositeError::InvalidBinding;
+        if ctx_prefix.is_empty() {
+            return Err(bad("empty context prefix"));
+        }
+        if key_id_domain.is_empty() || key_id_domain.contains(&0) {
+            return Err(bad(
+                "the key-ID domain must be non-empty and contain no 0x00 byte",
+            ));
+        }
+        if KeyName::new(origin.to_owned()).is_err() || origin.chars().any(char::is_control) {
+            return Err(bad("the origin must be a valid signed-note key name"));
+        }
+        if ctx_prefix.len() + origin.len() + 32 > rpl_sig::MAX_CONTEXT_LEN {
+            return Err(bad("the context string would exceed 255 bytes"));
+        }
+        Ok(Self {
+            ctx_prefix: ctx_prefix.to_vec(),
+            key_id_domain: key_id_domain.to_vec(),
+            origin: origin.to_owned(),
+            genesis_pin: genesis_pin.0,
+        })
+    }
+
+    /// RPL's binding for `origin` and `genesis_pin`: prefix [`RPL_CONTEXT_PREFIX`], key-ID domain
+    /// [`RPL_KEY_ID_DOMAIN`].
+    ///
+    /// # Errors
+    ///
+    /// As [`LogBinding::new`].
+    pub fn rpl(origin: &str, genesis_pin: Hash) -> Result<Self, CompositeError> {
+        Self::new(RPL_CONTEXT_PREFIX, RPL_KEY_ID_DOMAIN, origin, genesis_pin)
+    }
+
+    /// The context-string prefix.
+    #[must_use]
+    pub fn ctx_prefix(&self) -> &[u8] {
+        &self.ctx_prefix
+    }
+
+    /// The key-ID domain.
+    #[must_use]
+    pub fn key_id_domain(&self) -> &[u8] {
+        &self.key_id_domain
+    }
+
+    /// The log's origin, which is also its key name in notes.
+    #[must_use]
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// The genesis pin.
+    #[must_use]
+    pub fn genesis_pin(&self) -> Hash {
+        Hash(self.genesis_pin)
+    }
+
+    /// The context string `ctx_prefix ‖ origin ‖ genesis_pin`.
+    #[must_use]
+    pub fn context(&self) -> Vec<u8> {
+        context(&self.ctx_prefix, &self.origin, &self.genesis_pin())
+    }
+
+    /// The 32-byte key ID of `key` in this binding's domain.
+    #[must_use]
+    pub fn key_id(&self, key: &PublicKey) -> [u8; 32] {
+        key_id(&self.key_id_domain, key)
+    }
+
+    /// The log's key name in notes.
+    ///
+    /// # Panics
+    ///
+    /// Never: [`LogBinding::new`] checked the origin is a valid key name.
+    #[must_use]
+    pub fn key_name(&self) -> KeyName {
+        KeyName::new(self.origin.clone()).expect("checked in LogBinding::new")
+    }
 }
 
 /// The signed-note identifier of `alg`: `"stationhouse.ai/rpl/composite-v1/" ‖ decimal(code)`.
@@ -305,15 +446,15 @@ pub fn parse_vkey(vkey: &str) -> Result<(KeyName, PublicKey), CompositeError> {
     Ok((name, key))
 }
 
-/// Verifies the log's composite signatures of one [`SignatureKind`] in signed notes, bound to one
-/// log's origin and genesis pin.
+/// Verifies the log's composite signatures of one [`SignatureKind`] in signed notes, under one
+/// [`LogBinding`].
 #[derive(Clone)]
 pub struct CompositeNoteVerifier {
     name: KeyName,
     key: PublicKey,
     kind: SignatureKind,
     ctx: Vec<u8>,
-    rpl_key_id: [u8; 32],
+    log_key_id: [u8; 32],
     note_key_id: u32,
 }
 
@@ -329,20 +470,13 @@ impl fmt::Debug for CompositeNoteVerifier {
 }
 
 impl CompositeNoteVerifier {
-    /// A verifier for `key`'s signatures of `kind`, named `name` in notes, for the log `origin`
-    /// with genesis pin `genesis_pin`.
+    /// A verifier for `key`'s signatures of `kind`, named `name` in notes, under `binding`.
     #[must_use]
-    pub fn new(
-        name: KeyName,
-        key: PublicKey,
-        kind: SignatureKind,
-        origin: &str,
-        genesis_pin: &Hash,
-    ) -> Self {
+    pub fn new(name: KeyName, key: PublicKey, kind: SignatureKind, binding: &LogBinding) -> Self {
         let note_key_id = note_key_id(&name, &key);
         Self {
-            rpl_key_id: rpl_key_id(&key),
-            ctx: context(origin, genesis_pin),
+            log_key_id: binding.key_id(&key),
+            ctx: binding.context(),
             name,
             key,
             kind,
@@ -358,11 +492,10 @@ impl CompositeNoteVerifier {
     pub fn from_vkey(
         vkey: &str,
         kind: SignatureKind,
-        origin: &str,
-        genesis_pin: &Hash,
+        binding: &LogBinding,
     ) -> Result<Self, CompositeError> {
         let (name, key) = parse_vkey(vkey)?;
-        Ok(Self::new(name, key, kind, origin, genesis_pin))
+        Ok(Self::new(name, key, kind, binding))
     }
 
     /// The key.
@@ -383,16 +516,16 @@ impl CompositeNoteVerifier {
         self.kind
     }
 
-    /// The key's RPL key ID.
+    /// The key's 32-byte key ID in the binding's domain.
     #[must_use]
-    pub fn rpl_key_id(&self) -> &[u8; 32] {
-        &self.rpl_key_id
+    pub fn log_key_id(&self) -> &[u8; 32] {
+        &self.log_key_id
     }
 
     /// Whether `sig` is a valid composite signature of `kind` over `body`.
     #[must_use]
     pub fn verify_body(&self, body: &[u8], sig: &[u8]) -> bool {
-        let Ok(m) = signed_message(self.key.algorithm(), self.kind, &self.rpl_key_id, body) else {
+        let Ok(m) = signed_message(self.key.algorithm(), self.kind, &self.log_key_id, body) else {
             return false;
         };
         self.key.verify(&m, &self.ctx, sig).is_ok()
@@ -418,7 +551,7 @@ impl NoteVerifier for CompositeNoteVerifier {
     }
 }
 
-/// The log's signer: one composite key, bound to one genesis.
+/// The log's signer: one composite key, under one [`LogBinding`].
 ///
 /// Signing is hedged, with randomness from `R` (held behind a mutex, since
 /// [`NoteSigner::sign`] takes `&self`). Construct it once: building an `rpl_sig::SigningKey`
@@ -426,10 +559,9 @@ impl NoteVerifier for CompositeNoteVerifier {
 pub struct LogSigner<R> {
     key: SigningKey,
     name: KeyName,
-    origin: String,
-    genesis_pin: Hash,
+    binding: LogBinding,
     ctx: Vec<u8>,
-    rpl_key_id: [u8; 32],
+    log_key_id: [u8; 32],
     note_key_id: u32,
     rng: Mutex<R>,
 }
@@ -445,7 +577,8 @@ impl<R> fmt::Debug for LogSigner<R> {
 }
 
 impl<R: CryptoRng> LogSigner<R> {
-    /// A signer for `genesis`'s log with `key`, which must be one of the genesis's log keys.
+    /// A signer for `genesis`'s log (RPL's binding) with `key`, which must be one of the
+    /// genesis's log keys.
     ///
     /// # Errors
     ///
@@ -454,19 +587,28 @@ impl<R: CryptoRng> LogSigner<R> {
         if !genesis.log_keys().contains(key.public_key()) {
             return Err(CompositeError::KeyNotInGenesis);
         }
-        let name = KeyName::new(genesis.origin().to_owned())
-            .map_err(|_| CompositeError::KeyNotInGenesis)?;
-        let pin = genesis.pin();
-        Ok(Self {
+        Ok(Self::with_binding(
+            LogBinding::rpl(genesis.origin(), genesis.pin())?,
+            key,
+            rng,
+        ))
+    }
+
+    /// A signer under any `binding` (for a log configured with
+    /// [`crate::WitnessPolicy::from_parts`]). The caller makes sure `key` is one of the log's
+    /// keys; a signature by any other key simply won't verify.
+    #[must_use]
+    pub fn with_binding(binding: LogBinding, key: SigningKey, rng: R) -> Self {
+        let name = binding.key_name();
+        Self {
             note_key_id: note_key_id(&name, key.public_key()),
-            rpl_key_id: rpl_key_id(key.public_key()),
-            ctx: context(genesis.origin(), &pin),
-            origin: genesis.origin().to_owned(),
-            genesis_pin: pin,
+            log_key_id: binding.key_id(key.public_key()),
+            ctx: binding.context(),
             name,
+            binding,
             key,
             rng: Mutex::new(rng),
-        })
+        }
     }
 
     /// The key name in notes: the log's origin.
@@ -487,10 +629,16 @@ impl<R: CryptoRng> LogSigner<R> {
         self.key.public_key()
     }
 
+    /// The binding the signer signs under.
+    #[must_use]
+    pub fn binding(&self) -> &LogBinding {
+        &self.binding
+    }
+
     /// The genesis pin the signer binds.
     #[must_use]
-    pub fn genesis_pin(&self) -> &Hash {
-        &self.genesis_pin
+    pub fn genesis_pin(&self) -> Hash {
+        self.binding.genesis_pin()
     }
 
     /// The verifier for this signer's signatures of `kind`.
@@ -500,8 +648,7 @@ impl<R: CryptoRng> LogSigner<R> {
             self.name.clone(),
             self.key.public_key().clone(),
             kind,
-            &self.origin,
-            &self.genesis_pin,
+            &self.binding,
         )
     }
 
@@ -511,7 +658,7 @@ impl<R: CryptoRng> LogSigner<R> {
     ///
     /// [`CompositeError::BodyTooLong`], or [`CompositeError::Signature`] if signing fails.
     pub fn sign_body(&self, kind: SignatureKind, body: &[u8]) -> Result<Vec<u8>, CompositeError> {
-        let m = signed_message(self.key.algorithm(), kind, &self.rpl_key_id, body)?;
+        let m = signed_message(self.key.algorithm(), kind, &self.log_key_id, body)?;
         let mut rng = self
             .rng
             .lock()
@@ -544,9 +691,9 @@ impl<R: CryptoRng> LogSigner<R> {
     /// [`CompositeError::OriginMismatch`], [`CompositeError::MalformedCheckpoint`] (including an
     /// empty tree whose root isn't the empty hash), or a signing error.
     pub fn sign_checkpoint(&self, cp: &Checkpoint) -> Result<Vec<u8>, CompositeError> {
-        if cp.origin != self.origin {
+        if cp.origin != self.binding.origin() {
             return Err(CompositeError::OriginMismatch {
-                expected: self.origin.clone(),
+                expected: self.binding.origin().to_owned(),
                 got: cp.origin.clone(),
             });
         }

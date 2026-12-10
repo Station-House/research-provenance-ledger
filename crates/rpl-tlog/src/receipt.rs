@@ -2,8 +2,9 @@
 //! (SPEC §7.1, O9a).
 //!
 //! The sequencer accepts entries in batches. For each batch it signs one **receipt batch**
-//! (`rpl-receipt-batch/v1`, a C2SP signed note with a kind-2 composite log signature,
-//! [`crate::composite`]) over the batch's Merkle root, and each entry's [`Receipt`] is that signed
+//! (`rpl-receipt-batch/v1`, a C2SP signed note with a kind-2 composite log signature under the
+//! log's [`crate::LogBinding`], the same `ctx` as its checkpoints, [`crate::composite`]) over the
+//! batch's Merkle root, and each entry's [`Receipt`] is that signed
 //! batch plus the entry's index, its leaf hash and an inclusion proof into the batch root. This
 //! keeps the slow SLH-DSA signing off each entry's path. The receipt is the sequencer's signed
 //! promise that the entry has its leaf index and will be in a mirrored checkpoint by

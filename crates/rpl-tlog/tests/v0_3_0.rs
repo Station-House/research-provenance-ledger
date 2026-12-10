@@ -9,11 +9,12 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use ed25519_dalek::SigningKey as Ed25519Key;
 use rpl_tlog::{
     BatchTree, BootstrapPhase, Checkpoint, CompositeNoteVerifier, Genesis, GenesisError,
-    GenesisParams, GenesisWitness, Hash, KeyName, LogSigner, Receipt, ReceiptBatch, ReceiptError,
-    ReceiptStatus, SignatureKind, TimestampAuthority, WitnessAlg, WitnessError, WitnessPolicy,
+    GenesisParams, GenesisWitness, Hash, KeyName, LogBinding, LogSigner, Receipt, ReceiptBatch,
+    ReceiptError, ReceiptStatus, SignatureKind, TimestampAuthority, WitnessAlg, WitnessError,
+    WitnessPolicy,
     composite::{
-        self, CompositeError, encode_vkey, note_identifier, note_key_id, parse_vkey, rpl_key_id,
-        signed_message,
+        self, CompositeError, RPL_CONTEXT_PREFIX, encode_vkey, note_identifier, note_key_id,
+        parse_vkey, rpl_key_id, signed_message,
     },
     memlog::MemLog,
     receipt_status, record_hash,
@@ -50,6 +51,14 @@ fn vector_key(alg: Algorithm) -> SigningKey {
     let n = alg.slh_dsa_n();
     let xi: [u8; 32] = seq(0x00, 32).try_into().unwrap();
     SigningKey::from_seeds(alg, &xi, &seq(0x20, n), &seq(0x30, n), &seq(0x40, n)).unwrap()
+}
+
+const ENGINE_CTX_PREFIX: &[u8] = b"stationhouse/engine-tlog/1/";
+const ENGINE_KEY_ID_DOMAIN: &[u8] = b"stationhouse/key/1";
+
+/// The binding a consensus engine running its own log on this crate uses.
+fn engine_binding(origin: &str, pin: Hash) -> LogBinding {
+    LogBinding::new(ENGINE_CTX_PREFIX, ENGINE_KEY_ID_DOMAIN, origin, pin).unwrap()
 }
 
 fn vectors_path(name: &str) -> PathBuf {
@@ -235,6 +244,15 @@ fn genesis_policy_validation() {
             k: 0,
             ..base.clone()
         },
+        false, // the witnessed phase needs k >= 1
+    );
+    check(
+        GenesisParams {
+            witnesses: Vec::new(),
+            k: 0,
+            bootstrap: BootstrapPhase::TimestampAuthority,
+            ..base.clone()
+        },
         true,
     );
     check(
@@ -404,12 +422,13 @@ fn genesis_pin_is_stable_and_is_entry_zero() {
 // Composite signatures: vectors and encodings
 // =========================================================================
 
-fn vector_block(alg: Algorithm, kind: SignatureKind, origin: &str, body: &[u8]) -> String {
+fn vector_block(alg: Algorithm, kind: SignatureKind, binding: &LogBinding, body: &[u8]) -> String {
     let key = vector_key(alg);
-    let pin = Hash([0xa5; 32]);
-    let key_id = rpl_key_id(key.public_key());
+    let origin = binding.origin();
+    let pin = binding.genesis_pin();
+    let key_id = binding.key_id(key.public_key());
     let m = signed_message(alg, kind, &key_id, body).unwrap();
-    let ctx = composite::context(origin, &pin);
+    let ctx = binding.context();
     let sig = key.sign_deterministic(&m, &ctx).unwrap();
     assert!(rpl_sig::verify(alg, key.public_key().as_bytes(), &m, &ctx, &sig).is_ok());
     let name = KeyName::new(origin.into()).unwrap();
@@ -418,17 +437,19 @@ fn vector_block(alg: Algorithm, kind: SignatureKind, origin: &str, body: &[u8]) 
         .unwrap()
         .to_bytes();
     let verifier =
-        CompositeNoteVerifier::new(name.clone(), key.public_key().clone(), kind, origin, &pin);
+        CompositeNoteVerifier::new(name.clone(), key.public_key().clone(), kind, binding);
     assert!(verifier.verify(body, &sig));
     let n = alg.slh_dsa_n();
     format!(
-        "alg_code: {}\n\
+        "ctx_prefix: {}\n\
+         key_id_domain: {}\n\
+         alg_code: {}\n\
          seed_xi: {}\n\
          seed_slh_sk_seed: {}\n\
          seed_slh_sk_prf: {}\n\
          seed_slh_pk_seed: {}\n\
          public_key: {}\n\
-         rpl_key_id: {}\n\
+         key_id: {}\n\
          origin: {origin}\n\
          genesis_pin: {}\n\
          kind: {}\n\
@@ -443,6 +464,8 @@ fn vector_block(alg: Algorithm, kind: SignatureKind, origin: &str, body: &[u8]) 
          sha256_public_key: {}\n\
          sha256_message: {}\n\
          sha256_signature: {}\n",
+        String::from_utf8_lossy(binding.ctx_prefix()),
+        String::from_utf8_lossy(binding.key_id_domain()),
         alg.code(),
         hex(&seq(0x00, 32)),
         hex(&seq(0x20, n)),
@@ -473,17 +496,27 @@ fn composite_test_vectors() {
         "rpl-receipt-batch/v1\n{origin}\n0\n1\n{}\n1000\n2000\n",
         BASE64_STANDARD.encode([0u8; 32])
     );
+    let rpl = LogBinding::rpl(origin, Hash([0xa5; 32])).unwrap();
+    let engine = engine_binding(origin, Hash([0xa5; 32]));
     let file = format!(
         "# rpl-tlog composite-v1 signature test vectors. See crates/rpl-tlog/src/composite.rs.\n\
          # Hex unless named otherwise. Signatures are from sign_deterministic (FIPS 204 rnd = 0,\n\
          # FIPS 205 opt_rand = PK.seed); the log signs hedged, so only verification is portable.\n\
-         \n{}\n{}",
-        vector_block(CODE1, SignatureKind::Checkpoint, origin, cp_body.as_bytes()),
+         # ctx_prefix and key_id_domain are text; the first two vectors are RPL's binding, the\n\
+         # third a consensus engine's (another tenant of this crate).\n\
+         \n{}\n{}\n{}",
+        vector_block(CODE1, SignatureKind::Checkpoint, &rpl, cp_body.as_bytes()),
         vector_block(
             CODE3,
             SignatureKind::ReceiptBatch,
-            origin,
+            &rpl,
             batch_body.as_bytes()
+        ),
+        vector_block(
+            CODE1,
+            SignatureKind::Checkpoint,
+            &engine,
+            cp_body.as_bytes()
         ),
     );
     check_vector_file("composite-v1.txt", &file);
@@ -499,7 +532,7 @@ fn composite_test_vectors() {
         cp_body.as_bytes(),
     )
     .unwrap();
-    let ctx = composite::context(origin, &pin);
+    let ctx = composite::context(RPL_CONTEXT_PREFIX, origin, &pin);
     let name = KeyName::new(origin.into()).unwrap();
     assert_eq!(
         sha256_hex(key.public_key().as_bytes()),
@@ -551,7 +584,7 @@ fn composite_encodings_by_hand() {
     ));
     assert!(signed_message(CODE1, SignatureKind::Checkpoint, &id, &vec![0; 65_535]).is_ok());
     // ctx.
-    let ctx = composite::context("o.example", &Hash([9; 32]));
+    let ctx = composite::context(RPL_CONTEXT_PREFIX, "o.example", &Hash([9; 32]));
     let mut want = b"stationhouse/rpl/1/o.example".to_vec();
     want.extend_from_slice(&[9; 32]);
     assert_eq!(ctx, want);
@@ -641,10 +674,10 @@ fn composite_signer_and_verifier_in_notes() {
     assert!(format!("{signer:?}").contains("LogSigner"));
     let vkey = encode_vkey(signer.name(), signer.public_key());
     let verifier =
-        CompositeNoteVerifier::from_vkey(&vkey, SignatureKind::Checkpoint, g.origin(), &g.pin())
+        CompositeNoteVerifier::from_vkey(&vkey, SignatureKind::Checkpoint, signer.binding())
             .unwrap();
     assert_eq!(verifier.key_id(), signer.key_id());
-    assert_eq!(verifier.rpl_key_id(), &rpl_key_id(signer.public_key()));
+    assert_eq!(verifier.log_key_id(), &rpl_key_id(signer.public_key()));
     assert_eq!(verifier.extract_timestamp_millis(&[]).unwrap(), None);
     let text = text_of(&log_of(g.origin(), &[1]).checkpoint()).to_bytes();
     let mut note = Note::new(&text, &[]).unwrap();
@@ -764,11 +797,14 @@ fn cross_log_replay_is_rejected() {
         name.clone(),
         pk.clone(),
         SignatureKind::Checkpoint,
-        ORIGIN,
-        &pin,
+        &LogBinding::rpl(ORIGIN, pin).unwrap(),
     );
-    let elsewhere =
-        CompositeNoteVerifier::new(name, pk, SignatureKind::Checkpoint, OTHER_ORIGIN, &pin);
+    let elsewhere = CompositeNoteVerifier::new(
+        name,
+        pk,
+        SignatureKind::Checkpoint,
+        &LogBinding::rpl(OTHER_ORIGIN, pin).unwrap(),
+    );
     assert!(here.verify_body(&text, &sig));
     assert!(!elsewhere.verify_body(&text, &sig));
     // A genesis for another origin with the same key doesn't open this log's checkpoints.
@@ -1139,4 +1175,312 @@ fn receipt_batch_text_is_strict() {
         overflow.sign(&keys.bound(0).signer),
         Err(ReceiptError::MalformedBatch)
     ));
+}
+
+// =========================================================================
+// from_parts: a log whose leaf 0 is another tenant's genesis record
+// =========================================================================
+
+/// An Unattested policy (no witnesses, no timestamp authorities) for `key` under `binding`.
+fn unattested(binding: LogBinding, key: &rpl_sig::PublicKey) -> WitnessPolicy {
+    WitnessPolicy::from_parts(
+        binding,
+        std::slice::from_ref(key),
+        &[],
+        0,
+        &[],
+        0,
+        BootstrapPhase::Unattested,
+    )
+    .unwrap()
+}
+
+#[test]
+fn from_parts_engine_binding_round_trips() {
+    let origin = "engine.example/log";
+    // The engine computes its pin over its own genesis record; it is taken as given.
+    let pin = record_hash(b"an engine genesis record, in the engine's own format");
+    let key = composite_key(CODE1, 101);
+    let pk = key.public_key().clone();
+    let policy = unattested(engine_binding(origin, pin), &pk);
+    assert_eq!(policy.genesis_pin(), &pin);
+    assert_eq!(policy.binding().ctx_prefix(), ENGINE_CTX_PREFIX);
+    assert_eq!((policy.k(), policy.n()), (0, 0));
+    assert_eq!(policy.bootstrap(), BootstrapPhase::Unattested);
+    let signer = LogSigner::with_binding(engine_binding(origin, pin), key, rng(101));
+    assert_eq!(signer.genesis_pin(), pin);
+
+    // Checkpoints round-trip.
+    let mut log = MemLog::new(origin);
+    log.append(b"an engine genesis record, in the engine's own format");
+    for e in 1..4u8 {
+        log.append(&[e]);
+    }
+    let cp = policy
+        .open(&signer.sign_checkpoint(&log.checkpoint()).unwrap())
+        .unwrap();
+    assert_eq!(cp.checkpoint(), &log.checkpoint());
+    assert_eq!(cp.log_algorithms(), &[CODE1]);
+    assert_eq!(cp.genesis_pin(), &pin);
+    assert_eq!(cp.latest_cosign_time(), None);
+    assert_eq!(log.leaf_hash(0), pin);
+
+    // Receipts round-trip, with the same binding.
+    let leaves = [log.leaf_hash(1), log.leaf_hash(2), log.leaf_hash(3)];
+    let tree = BatchTree::new(&leaves).unwrap();
+    let note = tree.batch(origin, 1, 1_000, 2_000).sign(&signer).unwrap();
+    let receipt = Receipt::open(&note, 3, leaves[2], &tree.proof(2).unwrap(), &policy).unwrap();
+    assert_eq!(receipt.genesis_pin(), &pin);
+    let inclusion = log.inclusion_proof(3, 4).unwrap();
+    assert_eq!(
+        receipt_status(&receipt, &cp, Some(&inclusion), 0),
+        ReceiptStatus::Included
+    );
+    assert_eq!(
+        receipt_status(&receipt, &cp, None, 2_001),
+        ReceiptStatus::Overdue
+    );
+
+    // The key ID is the engine's: SHA-256("stationhouse/key/1" ‖ 0x00 ‖ u16be alg ‖ u16be len ‖ pk).
+    let mut h = Sha256::new();
+    h.update(b"stationhouse/key/1\x00\x00\x01");
+    h.update(2624u16.to_be_bytes());
+    h.update(pk.as_bytes());
+    assert_eq!(signer.binding().key_id(&pk).to_vec(), h.finalize().to_vec());
+    let ctx = signer.binding().context();
+    assert!(ctx.starts_with(b"stationhouse/engine-tlog/1/engine.example/log"));
+    assert!(ctx.ends_with(&pin.0));
+}
+
+#[test]
+fn bindings_separate_signature_spaces() {
+    let origin = "shared.example/log";
+    let pin = record_hash(b"one leaf 0 for both");
+    let key = composite_key(CODE3, 111);
+    let pk = key.public_key().clone();
+    let rpl = LogBinding::rpl(origin, pin).unwrap();
+    let engine = engine_binding(origin, pin);
+    // Same prefix, another key-ID domain: also a separate space (the key ID is in M).
+    let domain_only =
+        LogBinding::new(RPL_CONTEXT_PREFIX, ENGINE_KEY_ID_DOMAIN, origin, pin).unwrap();
+    let rpl_policy = unattested(rpl.clone(), &pk);
+    let engine_policy = unattested(engine.clone(), &pk);
+    let domain_policy = unattested(domain_only, &pk);
+    let rpl_signer = LogSigner::with_binding(rpl, composite_key(CODE3, 111), rng(1));
+    let engine_signer = LogSigner::with_binding(engine, key, rng(2));
+
+    let cp = log_of(origin, &[1, 2]).checkpoint();
+    let rpl_note = rpl_signer.sign_checkpoint(&cp).unwrap();
+    let engine_note = engine_signer.sign_checkpoint(&cp).unwrap();
+    assert!(rpl_policy.open(&rpl_note).is_ok());
+    assert!(engine_policy.open(&engine_note).is_ok());
+    for (policy, note) in [
+        (&rpl_policy, &engine_note),
+        (&engine_policy, &rpl_note),
+        (&domain_policy, &rpl_note),
+        (&domain_policy, &engine_note),
+    ] {
+        assert!(matches!(
+            policy.open(note).unwrap_err(),
+            WitnessError::MissingLogSignature
+        ));
+    }
+    // The note line is the same key (same name and note key ID): it is reported invalid.
+    let both = format!(
+        "{}{}",
+        String::from_utf8(rpl_note.clone()).unwrap(),
+        String::from_utf8(engine_note.clone())
+            .unwrap()
+            .rsplit_once("\n\n")
+            .unwrap()
+            .1
+    );
+    let opened = rpl_policy.open(both.as_bytes()).unwrap();
+    assert_eq!(opened.invalid_signers(), &[origin]);
+
+    // Receipt batches, both ways.
+    let batch = BatchTree::new(&[Hash([5; 32])])
+        .unwrap()
+        .batch(origin, 0, 1, 2);
+    let rpl_batch = batch.sign(&rpl_signer).unwrap();
+    let engine_batch = batch.sign(&engine_signer).unwrap();
+    assert!(ReceiptBatch::open(&rpl_batch, &rpl_policy).is_ok());
+    assert!(ReceiptBatch::open(&engine_batch, &engine_policy).is_ok());
+    assert!(matches!(
+        ReceiptBatch::open(&engine_batch, &rpl_policy),
+        Err(ReceiptError::MissingLogSignature)
+    ));
+    assert!(matches!(
+        ReceiptBatch::open(&rpl_batch, &engine_policy),
+        Err(ReceiptError::MissingLogSignature)
+    ));
+
+    // from_genesis is from_parts with RPL's binding: the same policy opens the same notes.
+    let keys = TestKeys::new(ORIGIN, 3, 121);
+    let g = keys.genesis(2);
+    let p = g.params();
+    let by_parts = WitnessPolicy::from_parts(
+        LogBinding::rpl(g.origin(), g.pin()).unwrap(),
+        &p.log_keys,
+        &p.witnesses,
+        p.k,
+        &p.timestamp_authorities,
+        p.k_tsa,
+        p.bootstrap,
+    )
+    .unwrap();
+    let note = keys.note(2, &log_of(ORIGIN, &[7]).checkpoint(), &[0, 1], 5_000);
+    assert_eq!(
+        by_parts.open(&note).unwrap(),
+        keys.policy(2).open(&note).unwrap()
+    );
+}
+
+#[test]
+fn log_binding_validation_and_ctx_limit() {
+    let pin = Hash([1; 32]);
+    // 27 + 196 + 32 = 255 fits; one more byte doesn't.
+    let fits = "o".repeat(255 - ENGINE_CTX_PREFIX.len() - 32);
+    let b = LogBinding::new(ENGINE_CTX_PREFIX, ENGINE_KEY_ID_DOMAIN, &fits, pin).unwrap();
+    assert_eq!(b.context().len(), 255);
+    let key = composite_key(CODE3, 131);
+    let signer = LogSigner::with_binding(b, key, rng(3));
+    assert!(signer.sign_body(SignatureKind::Checkpoint, b"x\n").is_ok());
+    let over = format!("{fits}o");
+    for (prefix, domain, origin) in [
+        (ENGINE_CTX_PREFIX, ENGINE_KEY_ID_DOMAIN, over.as_str()),
+        (&b""[..], ENGINE_KEY_ID_DOMAIN, "o.example"),
+        (ENGINE_CTX_PREFIX, &b""[..], "o.example"),
+        (ENGINE_CTX_PREFIX, &b"stationhouse\x00key"[..], "o.example"),
+        (ENGINE_CTX_PREFIX, ENGINE_KEY_ID_DOMAIN, ""),
+        (ENGINE_CTX_PREFIX, ENGINE_KEY_ID_DOMAIN, "a b"),
+        (ENGINE_CTX_PREFIX, ENGINE_KEY_ID_DOMAIN, "a+b"),
+        (ENGINE_CTX_PREFIX, ENGINE_KEY_ID_DOMAIN, "a\u{1}b"),
+    ] {
+        assert!(
+            matches!(
+                LogBinding::new(prefix, domain, origin, pin),
+                Err(CompositeError::InvalidBinding(_))
+            ),
+            "{origin:?}"
+        );
+    }
+    // The RPL binding's longest origin (128 bytes) gives a 179-byte ctx.
+    let rpl = LogBinding::rpl(&"o".repeat(128), pin).unwrap();
+    assert_eq!(rpl.context().len(), 179);
+}
+
+#[test]
+fn bootstrap_phase_rules_from_parts() {
+    use BootstrapPhase::{TimestampAuthority as Tsa, Unattested, Witnessed};
+    let pk = composite_key(CODE3, 141).public_key().clone();
+    let witnesses: Vec<GenesisWitness> = (0..3u8)
+        .map(|i| GenesisWitness {
+            name: format!("w{i}.example"),
+            alg: WitnessAlg::SubtreeV1MlDsa44,
+            key: mldsa44_public(&mldsa44_key(0x90 + i)),
+        })
+        .collect();
+    let tsas = common::tsas();
+    let parts = |w: &[GenesisWitness], k: u16, t: &[TimestampAuthority], k_tsa: u16, phase| {
+        WitnessPolicy::from_parts(
+            engine_binding("p.example", Hash([2; 32])),
+            std::slice::from_ref(&pk),
+            w,
+            k,
+            t,
+            k_tsa,
+            phase,
+        )
+    };
+    let ok = [
+        parts(&[], 0, &[], 0, Unattested),
+        parts(&[], 0, &tsas, 3, Tsa),
+        parts(&witnesses, 2, &tsas, 3, Tsa),
+        parts(&witnesses, 2, &[], 0, Witnessed),
+        parts(&witnesses, 3, &tsas, 3, Witnessed),
+    ];
+    for r in ok {
+        assert!(r.is_ok(), "{r:?}");
+    }
+    let bad = [
+        parts(&[], 0, &tsas, 3, Unattested), // unattested with authorities
+        parts(&witnesses, 2, &[], 0, Unattested), // unattested with witnesses
+        parts(&[], 0, &[], 0, Tsa),          // TSA phase without authorities
+        parts(&[], 0, &tsas, 2, Tsa),        // k_tsa below the hard bound
+        parts(&[], 0, &tsas, 4, Tsa),        // k_tsa above m
+        parts(&[], 0, &[], 0, Witnessed),    // witnessed with k = 0
+        parts(&witnesses, 1, &[], 0, Witnessed), // 2k <= n
+        parts(&witnesses, 4, &[], 0, Witnessed), // k > n
+    ];
+    for r in bad {
+        assert!(matches!(r, Err(WitnessError::InvalidPolicy(_))), "{r:?}");
+    }
+    assert!(matches!(
+        WitnessPolicy::from_parts(
+            engine_binding("p.example", Hash([2; 32])),
+            &[],
+            &[],
+            0,
+            &[],
+            0,
+            Unattested
+        ),
+        Err(WitnessError::InvalidPolicy(_))
+    ));
+    let composite_witness = [GenesisWitness {
+        name: "c.example".into(),
+        alg: WitnessAlg::Composite(CODE1),
+        key: composite_key(CODE1, 5).public_key().as_bytes().to_vec(),
+    }];
+    assert!(matches!(
+        parts(&composite_witness, 1, &[], 0, Witnessed),
+        Err(WitnessError::UnsupportedWitnessAlgorithm(_))
+    ));
+}
+
+#[test]
+fn bootstrap_phase_rules_genesis() {
+    use BootstrapPhase::{TimestampAuthority as Tsa, Unattested, Witnessed};
+    // A genesis: the first two rules apply, and it can't start unattested.
+    let base = vector_genesis().params().clone();
+    check_genesis(
+        GenesisParams {
+            witnesses: Vec::new(),
+            k: 0,
+            timestamp_authorities: Vec::new(),
+            k_tsa: 0,
+            bootstrap: Unattested,
+            ..base.clone()
+        },
+        false,
+    );
+    check_genesis(
+        GenesisParams {
+            timestamp_authorities: Vec::new(),
+            k_tsa: 0,
+            bootstrap: Tsa,
+            ..base.clone()
+        },
+        false,
+    );
+    check_genesis(
+        GenesisParams {
+            bootstrap: Tsa,
+            ..base.clone()
+        },
+        true,
+    );
+    check_genesis(
+        GenesisParams {
+            witnesses: Vec::new(),
+            k: 0,
+            bootstrap: Witnessed,
+            ..base.clone()
+        },
+        false,
+    );
+    assert_eq!(Unattested.code(), None);
+    assert_eq!(Tsa.code(), Some(1));
+    assert_eq!(Witnessed.code(), Some(2));
 }

@@ -13,7 +13,7 @@ use ml_dsa::{B32, ExpandedSigningKey, MlDsa44};
 use rand::{SeedableRng, rngs::StdRng};
 use rpl_tlog::{
     BootstrapPhase, Checkpoint, CosignedCheckpoint, Genesis, GenesisParams, GenesisWitness,
-    KeyName, LogSigner, SignatureKind, WitnessAlg, WitnessPolicy,
+    KeyName, LogSigner, SignatureKind, TimestampAuthority, WitnessAlg, WitnessPolicy,
     memlog::MemLog,
     rpl_sig::{Algorithm, SigningKey},
 };
@@ -68,6 +68,16 @@ pub fn text_of(cp: &Checkpoint) -> CheckpointText {
     CheckpointText::new(&cp.origin, cp.size, cp.root, &[]).unwrap()
 }
 
+/// Three timestamp authorities, `k_tsa = 3` (the SPEC minimum).
+pub fn tsas() -> Vec<TimestampAuthority> {
+    (0..3u8)
+        .map(|i| TimestampAuthority {
+            name: format!("tsa-{i}.example"),
+            cert_hash: [0x70 + i; 32],
+        })
+        .collect()
+}
+
 pub struct Bound {
     pub genesis: Genesis,
     pub signer: LogSigner<StdRng>,
@@ -116,7 +126,8 @@ impl TestKeys {
         composite_key(self.alg, self.seed)
     }
 
-    /// The genesis parameters for `k` (`k = 0`: no witnesses).
+    /// The genesis parameters for `k`: `k = 0` is the timestamp-authority phase with three
+    /// authorities and no witnesses; any other `k` is the witnessed phase with all `n` witnesses.
     pub fn params(&self, k: usize) -> GenesisParams {
         let witnesses = if k == 0 {
             Vec::new()
@@ -136,8 +147,8 @@ impl TestKeys {
             log_keys: vec![self.log_key().public_key().clone()],
             witnesses,
             k: u16::try_from(k).unwrap(),
-            timestamp_authorities: Vec::new(),
-            k_tsa: 0,
+            timestamp_authorities: if k == 0 { tsas() } else { Vec::new() },
+            k_tsa: if k == 0 { 3 } else { 0 },
             bootstrap: if k == 0 {
                 BootstrapPhase::TimestampAuthority
             } else {

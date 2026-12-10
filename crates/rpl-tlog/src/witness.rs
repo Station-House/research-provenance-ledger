@@ -1,8 +1,10 @@
 //! Opening a checkpoint signed by the log and cosigned by `k` of `n` witnesses (SPEC §7.4, D51).
 //!
-//! The policy comes from the log's [`Genesis`]: the log's composite keys (kind-1 signatures for
-//! checkpoints, kind-2 for receipt batches, [`crate::composite`]) and the witnesses' C2SP
-//! `subtree/v1` (ML-DSA-44) keys. Azul's `tlog_checkpoint::open_checkpoint` requires a signature
+//! The policy comes from the log's [`Genesis`] ([`WitnessPolicy::from_genesis`]), or, for a log
+//! whose leaf 0 is another genesis record, from its parts and a caller-supplied [`LogBinding`]
+//! ([`WitnessPolicy::from_parts`]): the log's composite keys (kind-1 signatures for checkpoints,
+//! kind-2 for receipt batches, [`crate::composite`]) and the witnesses' C2SP `subtree/v1`
+//! (ML-DSA-44) keys. Azul's `tlog_checkpoint::open_checkpoint` requires a signature
 //! from *every* verifier it is given and aborts on any invalid signature line; a witnessed log
 //! needs `k`-of-`n` fault tolerance, so this module verifies each signature line individually,
 //! skipping invalid lines.
@@ -34,8 +36,11 @@ use tlog_cosignature::SubtreeV1NoteVerifier;
 use crate::{
     UnixMillis,
     checkpoint::Checkpoint,
-    composite::{CompositeNoteVerifier, SignatureKind},
-    genesis::{BootstrapPhase, Genesis, WitnessAlg},
+    composite::{CompositeError, CompositeNoteVerifier, LogBinding, SignatureKind},
+    genesis::{
+        BootstrapPhase, Genesis, GenesisParams, GenesisWitness, TimestampAuthority, WitnessAlg,
+        validate_policy,
+    },
 };
 
 /// Length of a C2SP `subtree/v1` checkpoint cosignature: an 8-byte big-endian Unix timestamp in
@@ -77,6 +82,9 @@ pub enum WitnessError {
     /// The policy itself is invalid.
     #[error("invalid witness policy: {0}")]
     InvalidPolicy(&'static str),
+    /// The log binding is invalid.
+    #[error("log binding: {0}")]
+    Binding(#[from] CompositeError),
 }
 
 type VerifierKey = (KeyName, u32);
@@ -86,6 +94,7 @@ type VerifierKey = (KeyName, u32);
 ///
 /// Witnesses are identified by key name and counted at most once.
 pub struct WitnessPolicy {
+    binding: LogBinding,
     origin: String,
     genesis_pin: Hash,
     bootstrap: BootstrapPhase,
@@ -143,47 +152,92 @@ fn subtree_timestamp_millis(sig: &[u8]) -> Option<UnixMillis> {
 }
 
 impl WitnessPolicy {
-    /// The policy a log's genesis pins: its composite log keys, its witnesses' `subtree/v1` keys
-    /// and `k`, all bound to its origin and genesis pin.
+    /// The policy a log's RPL genesis pins: its composite log keys, its witnesses and `k`, all
+    /// bound to its origin and genesis pin under RPL's [`LogBinding::rpl`].
     ///
-    /// The genesis has already been validated ([`Genesis::new`] / [`Genesis::from_bytes`]): `2k >
-    /// n`, distinct names, key lengths.
+    /// A thin wrapper over [`WitnessPolicy::from_parts`].
     ///
     /// # Errors
     ///
-    /// [`WitnessError::UnsupportedWitnessAlgorithm`] if the genesis lists a composite witness (the
-    /// reserved [`WitnessAlg::Composite`]), or [`WitnessError::Note`] /
-    /// [`WitnessError::InvalidPolicy`] if a key can't be loaded.
+    /// As [`WitnessPolicy::from_parts`].
     pub fn from_genesis(genesis: &Genesis) -> Result<Self, WitnessError> {
-        let origin = genesis.origin().to_owned();
-        let pin = genesis.pin();
-        let log_name = KeyName::new(origin.clone())?;
+        let p = genesis.params();
+        Self::from_parts(
+            LogBinding::rpl(genesis.origin(), genesis.pin())?,
+            &p.log_keys,
+            &p.witnesses,
+            p.k,
+            &p.timestamp_authorities,
+            p.k_tsa,
+            p.bootstrap,
+        )
+    }
+
+    /// A policy for any log run on this crate, whatever its leaf 0: the caller supplies the
+    /// [`LogBinding`] (context prefix, key-ID domain, origin, and the genesis pin it computed),
+    /// the log's composite keys, the witnesses and `k`, the timestamp authorities and `k_tsa`,
+    /// and the bootstrap phase.
+    ///
+    /// The rules are a genesis's ([`crate::genesis`]) except its origin rule (here any valid key
+    /// name within the binding's 255-byte context limit) and size limit, and
+    /// [`BootstrapPhase::Unattested`] is allowed:
+    ///
+    /// - at least one log key, no duplicate key bytes, no shared signed-note key ID;
+    /// - witness names valid, distinct and not the origin, keys of the right length; `k ≤ n`, and
+    ///   `2k > n` when `n > 0`;
+    /// - timestamp-authority names valid and distinct; `k_tsa = 0` with none, `3 ≤ k_tsa ≤ m`
+    ///   otherwise;
+    /// - the phase: `TimestampAuthority` needs authorities, `Witnessed` needs `k ≥ 1`, and
+    ///   `Unattested` needs `k = 0` and no authorities.
+    ///
+    /// # Errors
+    ///
+    /// [`WitnessError::InvalidPolicy`] if a rule fails,
+    /// [`WitnessError::UnsupportedWitnessAlgorithm`] for a composite witness (reserved), or
+    /// [`WitnessError::Note`] if a witness key can't be loaded.
+    pub fn from_parts(
+        binding: LogBinding,
+        log_keys: &[rpl_sig::PublicKey],
+        witnesses: &[GenesisWitness],
+        k: u16,
+        timestamp_authorities: &[TimestampAuthority],
+        k_tsa: u16,
+        bootstrap: BootstrapPhase,
+    ) -> Result<Self, WitnessError> {
+        validate_policy(&GenesisParams {
+            origin: binding.origin().to_owned(),
+            log_keys: log_keys.to_vec(),
+            witnesses: witnesses.to_vec(),
+            k,
+            timestamp_authorities: timestamp_authorities.to_vec(),
+            k_tsa,
+            bootstrap,
+        })
+        .map_err(WitnessError::InvalidPolicy)?;
+        let origin = binding.origin().to_owned();
+        let log_name = binding.key_name();
         let mut log_checkpoint = BTreeMap::new();
         let mut log_receipt = BTreeMap::new();
-        for key in genesis.log_keys() {
+        for key in log_keys {
             let cp = CompositeNoteVerifier::new(
                 log_name.clone(),
                 key.clone(),
                 SignatureKind::Checkpoint,
-                &origin,
-                &pin,
+                &binding,
             );
             let rc = CompositeNoteVerifier::new(
                 log_name.clone(),
                 key.clone(),
                 SignatureKind::ReceiptBatch,
-                &origin,
-                &pin,
+                &binding,
             );
             let id = (log_name.clone(), cp.key_id());
-            if log_checkpoint.insert(id.clone(), cp).is_some() {
-                return Err(WitnessError::InvalidPolicy("duplicate log verifier key"));
-            }
+            log_checkpoint.insert(id.clone(), cp);
             log_receipt.insert(id, rc);
         }
         let mut witness_verifiers = BTreeMap::new();
         let mut witness_names = BTreeSet::new();
-        for w in genesis.witnesses() {
+        for w in witnesses {
             let name = KeyName::new(w.name.clone())?;
             match w.alg {
                 WitnessAlg::SubtreeV1MlDsa44 => {
@@ -197,15 +251,22 @@ impl WitnessPolicy {
             witness_names.insert(w.name.clone());
         }
         Ok(Self {
+            genesis_pin: binding.genesis_pin(),
+            binding,
             origin,
-            genesis_pin: pin,
-            bootstrap: genesis.bootstrap(),
+            bootstrap,
             log_checkpoint,
             log_receipt,
             witness_verifiers,
             witness_names,
-            k: usize::from(genesis.k()),
+            k: usize::from(k),
         })
+    }
+
+    /// The binding every log signature is verified under.
+    #[must_use]
+    pub fn binding(&self) -> &LogBinding {
+        &self.binding
     }
 
     /// The log origin this policy is for.
@@ -220,7 +281,7 @@ impl WitnessPolicy {
         &self.genesis_pin
     }
 
-    /// The bootstrap phase the genesis states.
+    /// The bootstrap phase.
     #[must_use]
     pub fn bootstrap(&self) -> BootstrapPhase {
         self.bootstrap

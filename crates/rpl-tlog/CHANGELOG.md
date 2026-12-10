@@ -18,15 +18,19 @@ signatures.
 - **Minimum Rust 1.88** (was stated as 1.85, but `client` already used let chains, which need
   1.88). `rpl-tlog` now depends on `rpl-sig` (path dependency, re-exported as `rpl_tlog::rpl_sig`).
 - **Log signatures are composite** (`rpl-sig`, code 1 = ML-DSA-87 + SLH-DSA-SHA2-128s; codes 2
-  and 3 only if a genesis lists such a key), carried in C2SP signed notes under signature type
-  `0xff` with identifier `stationhouse.ai/rpl/composite-v1/<code>`, and bound to the log's origin
-  and genesis pin through the context string ([`composite`](src/composite.rs)). Ed25519 log keys
-  are no longer accepted.
+  and 3 only if the policy lists such a key), carried in C2SP signed notes under signature type
+  `0xff` with identifier `stationhouse.ai/rpl/composite-v1/<code>`, and bound by a `LogBinding`
+  (context prefix, key-ID domain, origin, genesis pin; [`composite`](src/composite.rs)). RPL's
+  binding is `LogBinding::rpl`: prefix `stationhouse/rpl/1/`, key-ID domain
+  `stationhouse/rpl-key/1`. Ed25519 log keys are no longer accepted.
 - **Witnesses count only with C2SP `subtree/v1` (ML-DSA-44) cosignatures.** Ed25519
   `cosignature/v1` cosignatures count for nothing: neither toward `k` nor toward any time.
-- **`WitnessPolicy::new` and `WitnessPolicy::from_vkeys` are removed.**
-  `WitnessPolicy::from_genesis(&Genesis)` is the only constructor: verifier-key strings can't
-  carry the genesis binding, and arbitrary `NoteVerifier`s would let Ed25519 back in.
+- **`WitnessPolicy::new` and `WitnessPolicy::from_vkeys` are removed.** Verifier-key strings
+  can't carry the binding, and arbitrary `NoteVerifier`s would let Ed25519 back in. The
+  constructors are `WitnessPolicy::from_genesis(&Genesis)` (RPL) and `WitnessPolicy::from_parts`
+  (any log, whatever its leaf 0: the caller supplies the `LogBinding`, including the genesis pin
+  it computed, and the keys, witnesses, authorities and phase); `from_genesis` is a thin wrapper
+  over `from_parts` with RPL's binding.
 - **`WitnessError`:** `UntimedCosignature` is removed (every counted cosignature is timed);
   `UnsupportedWitnessAlgorithm(name)` is added, for a genesis that lists the reserved composite
   witness cosignature.
@@ -53,23 +57,31 @@ signatures.
 
 ### Added
 
-- `genesis`: `Genesis` (entry 0 of every log) with a strict canonical encoding (`to_bytes`,
+- `genesis`: `Genesis` (entry 0 of every RPL log) with a strict canonical encoding (`to_bytes`,
   `from_bytes`, format 1), `pin()` (`record_hash` of the encoding), validation (`2k > n`,
-  `3 ≤ k_tsa ≤ m`, distinct names, key lengths, one-entry size), `is_entry_zero_of`; and
-  `GenesisParams`, `GenesisWitness`, `WitnessAlg` (`SubtreeV1MlDsa44`, reserved `Composite`),
-  `TimestampAuthority`, `BootstrapPhase`, `GenesisError`.
-- `composite`: `rpl_key_id`, `signed_message`, `context`, `note_identifier`,
-  `note_signature_type`, `note_key_id`, `encode_vkey`, `parse_vkey`; `SignatureKind`;
-  `CompositeNoteVerifier` (a `signed_note::NoteVerifier`); `LogSigner` (`sign_body`,
-  `sign_line`, `sign_checkpoint`, `verifier`, and `note_signer`, a `signed_note::NoteSigner`);
+  `3 ≤ k_tsa ≤ m`, distinct names, key lengths, one-entry size, and phase consistency: the
+  timestamp-authority phase needs authorities, the witnessed phase needs `k ≥ 1`, and an RPL
+  genesis can't be unattested), `is_entry_zero_of`; and `GenesisParams`, `GenesisWitness`,
+  `WitnessAlg` (`SubtreeV1MlDsa44`, reserved `Composite`), `TimestampAuthority`,
+  `BootstrapPhase` (`TimestampAuthority`, `Witnessed`, and `Unattested` for `from_parts` only:
+  `k = 0`, no authorities), `GenesisError`.
+- `composite`: `LogBinding` (`new(ctx_prefix, key_id_domain, origin, genesis_pin)`, `rpl`,
+  `context`, `key_id`; `ctx` must fit in 255 bytes); `key_id`, `rpl_key_id`, `signed_message`,
+  `context`, `note_identifier`, `note_signature_type`, `note_key_id`, `encode_vkey`,
+  `parse_vkey`; `RPL_CONTEXT_PREFIX`, `RPL_KEY_ID_DOMAIN`; `SignatureKind`;
+  `CompositeNoteVerifier` (a `signed_note::NoteVerifier`, under a `LogBinding`); `LogSigner`
+  (`new` for a genesis, `with_binding` for any binding; `sign_body`, `sign_line`,
+  `sign_checkpoint`, `verifier`, and `note_signer`, a `signed_note::NoteSigner`);
   `CompositeError`.
-- `WitnessPolicy::genesis_pin`, `WitnessPolicy::bootstrap`.
+- `WitnessPolicy::from_parts`, `binding`, `genesis_pin`, `bootstrap`; `WitnessError::Binding`.
 - `CosignedCheckpoint::genesis_pin`, `log_algorithms`, `witness_algorithms`,
   `ignored_signers`.
 - `receipt`: `ReceiptBatch` (`to_text`, `from_text`, `sign`, `open`, `check_terms`), `BatchTree`
   (the batch root and per-entry inclusion proofs from a list of leaf hashes),
   `RECEIPT_BATCH_VERSION`.
-- Test vectors: `tests/vectors/composite-v1.txt` (codes 1 and 3, kinds 1 and 2) and
+- Test vectors: `tests/vectors/composite-v1.txt` (RPL's binding with codes 1 and 3, kinds 1
+  and 2; and code 1, kind 1 under the binding of a consensus engine that depends on this crate,
+  prefix `stationhouse/engine-tlog/1/`, key-ID domain `stationhouse/key/1`) and
   `tests/vectors/genesis-v1.txt`.
 
 ### Not yet implemented
