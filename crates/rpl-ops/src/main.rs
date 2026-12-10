@@ -3,7 +3,8 @@
 //! ```text
 //! rpl-ops keygen --origin <origin> --out <file>
 //! rpl-ops genesis --params <file.json> --out <genesis.bin> [--force]
-//! rpl-ops dev-setup [--dir <worker dir>] [--origin <origin>] [--test-only-tsa-dir <dir>] [--force]
+//! rpl-ops dev-setup [--dir <worker dir>] [--origin <origin>] [--test-only-tsa-dir <dir>]
+//!                   [--test-only-standby-key] [--force]
 //! ```
 //!
 //! - `keygen` generates a code-1 composite key (ML-DSA-87 + SLH-DSA-SHA2-128s) for the log
@@ -19,7 +20,11 @@
 //!   with `--test-only-tsa-dir <dir>`, the dev genesis instead pins the certificates `<dir>/*.cer`
 //!   (the TEST-ONLY fixture authorities in `crates/rpl-tlog/tests/fixtures/tsa`), so a local
 //!   Worker accepts seal records with tokens signed by their committed keys; see
-//!   `test_only_tsas`. Nothing else in this tool reads test material.
+//!   `test_only_tsas`. Nothing else in this tool reads test material. **TEST-ONLY:** with
+//!   `--test-only-standby-key`, the dev genesis pins a second, standby log key after the active
+//!   one (as D61's genesis does), and `<dir>/.dev/test-only-standby.vars` (mode 0600) is a
+//!   complete `.dev.vars` with the standby key as `LOG_SIGNING_KEY` and the same tokens, so the
+//!   end-to-end test can restart the Worker under the standby key (a failover).
 //!
 //! **Grease collisions.** Azul's checkpoint signing adds a grease signature line under the log's
 //! origin whose signed-note key ID is one of 256 fixed values (`SHA-256("grease\n" ‖ b)[:4]`).
@@ -47,7 +52,7 @@ use rpl_tlog::{
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use params::{GenesisJson, dev_genesis_json, encode_hex};
+use params::{GenesisJson, dev_genesis_json, dev_genesis_json_with_keys, encode_hex};
 
 /// The log's key algorithm: code 1, ML-DSA-87 + SLH-DSA-SHA2-128s.
 const LOG_KEY_ALG: Algorithm = Algorithm::MlDsa87SlhDsaSha2_128s;
@@ -59,7 +64,8 @@ const DEV_VARS_HEADER: &str =
 const USAGE: &str = "usage:
   rpl-ops keygen --origin <origin> --out <file>
   rpl-ops genesis --params <file.json> --out <genesis.bin> [--force]
-  rpl-ops dev-setup [--dir <worker dir>] [--origin <origin>] [--test-only-tsa-dir <dir>] [--force]";
+  rpl-ops dev-setup [--dir <worker dir>] [--origin <origin>] [--test-only-tsa-dir <dir>]
+                    [--test-only-standby-key] [--force]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -135,12 +141,13 @@ fn run(args: &[String]) -> Result<(), String> {
             let o = Opts::parse(
                 rest,
                 &["--dir", "--origin", "--test-only-tsa-dir"],
-                &["--force"],
+                &["--test-only-standby-key", "--force"],
             )?;
             dev_setup(
                 Path::new(o.get("--dir").unwrap_or(".")),
                 o.get("--origin"),
                 o.get("--test-only-tsa-dir").map(Path::new),
+                o.flag("--test-only-standby-key"),
                 o.flag("--force"),
             )
         }
@@ -378,10 +385,39 @@ fn test_only_tsas(dir: &Path) -> Result<Vec<params::TsaJson>, String> {
         .collect())
 }
 
+/// The standby key's `.dev.vars` (TEST-ONLY), in `<dir>/.dev/`.
+const STANDBY_VARS: &str = "test-only-standby.vars";
+
+/// A `.dev.vars` with `key` as `LOG_SIGNING_KEY` and the two tokens, built in one zeroizing
+/// buffer reserved up front, so no secret is ever copied into a reallocated or temporary string.
+fn dev_vars(key: &SigningKey, token: &[u8; 32], seal_token: &[u8; 32]) -> Zeroizing<String> {
+    let secret = key.to_bytes();
+    let mut vars = Zeroizing::new(String::with_capacity(
+        DEV_VARS_HEADER.len()
+            + 16
+            + 2 * secret.len()
+            + 14
+            + 2 * token.len()
+            + 12
+            + 2 * seal_token.len()
+            + 2,
+    ));
+    vars.push_str(DEV_VARS_HEADER);
+    vars.push_str("LOG_SIGNING_KEY=");
+    push_hex(&mut vars, &secret);
+    vars.push_str("\nSUBMIT_TOKEN=");
+    push_hex(&mut vars, token);
+    vars.push_str("\nSEAL_TOKEN=");
+    push_hex(&mut vars, seal_token);
+    vars.push('\n');
+    vars
+}
+
 fn dev_setup(
     dir: &Path,
     origin: Option<&str>,
     test_only_tsa_dir: Option<&Path>,
+    test_only_standby_key: bool,
     force: bool,
 ) -> Result<(), String> {
     let origin = match origin {
@@ -394,7 +430,15 @@ fn dev_setup(
     fs::create_dir_all(&dev_dir).map_err(io_err(&dev_dir))?;
 
     let key = new_log_key(&origin)?;
-    let mut json = dev_genesis_json(&origin, key.public_key());
+    // Two fresh keys are distinct, with distinct note key IDs but with probability 2^-32;
+    // `build_genesis` refuses a genesis where they aren't.
+    let standby = test_only_standby_key
+        .then(|| new_log_key(&origin))
+        .transpose()?;
+    let mut json = match &standby {
+        Some(s) => dev_genesis_json_with_keys(&origin, &[key.public_key(), s.public_key()]),
+        None => dev_genesis_json(&origin, key.public_key()),
+    };
     if let Some(tsas) = test_only {
         json.timestamp_authorities = tsas;
     }
@@ -411,27 +455,20 @@ fn dev_setup(
     getrandom::fill(token.as_mut()).map_err(|e| format!("random source: {e}"))?;
     let mut seal_token = Zeroizing::new([0u8; 32]);
     getrandom::fill(seal_token.as_mut()).map_err(|e| format!("random source: {e}"))?;
-    // Built in one zeroizing buffer reserved up front, so no secret is ever copied into a
-    // reallocated or temporary string.
-    let secret = key.to_bytes();
-    let mut vars = Zeroizing::new(String::with_capacity(
-        DEV_VARS_HEADER.len()
-            + 16
-            + 2 * secret.len()
-            + 14
-            + 2 * token.len()
-            + 12
-            + 2 * seal_token.len()
-            + 2,
-    ));
-    vars.push_str(DEV_VARS_HEADER);
-    vars.push_str("LOG_SIGNING_KEY=");
-    push_hex(&mut vars, &secret);
-    vars.push_str("\nSUBMIT_TOKEN=");
-    push_hex(&mut vars, token.as_ref());
-    vars.push_str("\nSEAL_TOKEN=");
-    push_hex(&mut vars, seal_token.as_ref());
-    vars.push('\n');
+    let standby_path = dev_dir.join(STANDBY_VARS);
+    if let Some(standby) = &standby {
+        let vars = dev_vars(standby, &token, &seal_token);
+        write_new_file(&standby_path, vars.as_bytes(), force, true)
+            .map_err(io_err(&standby_path))?;
+    } else if force {
+        // A standby file from an earlier setup names a key this genesis doesn't pin.
+        match fs::remove_file(&standby_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err(&standby_path)(e)),
+        }
+    }
+    let vars = dev_vars(&key, &token, &seal_token);
     let vars_path = dir.join(".dev.vars");
     write_new_file(&vars_path, vars.as_bytes(), force, true).map_err(io_err(&vars_path))?;
 
@@ -443,6 +480,14 @@ fn dev_setup(
     println!("  {}", json_path.display());
     print_genesis(&genesis, &bin_path);
     println!("key_id: {}", encode_hex(&rpl_key_id(key.public_key())));
+    if let Some(standby) = &standby {
+        println!(
+            "TEST-ONLY: standby log key_id {}; {} (mode 0600) is a .dev.vars with it as \
+             LOG_SIGNING_KEY, for a failover test",
+            encode_hex(&rpl_key_id(standby.public_key())),
+            standby_path.display()
+        );
+    }
     if test_only_tsa_dir.is_some() {
         println!(
             "TEST-ONLY: the dev genesis pins the TEST-ONLY authorities {:?}; never use it for a \
@@ -599,7 +644,7 @@ mod tests {
             r#"{ "origin": "rpl-dev.example/log" }"#,
         )
         .unwrap();
-        dev_setup(&dir, None, None, false).unwrap();
+        dev_setup(&dir, None, None, false, false).unwrap();
         let genesis =
             Genesis::from_bytes(&fs::read(dir.join(".dev/genesis.bin")).unwrap()).unwrap();
         assert_eq!(genesis.origin(), "rpl-dev.example/log");
@@ -631,11 +676,65 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         // Refuses to overwrite without --force; replaces everything with it.
-        assert!(dev_setup(&dir, None, None, false).is_err());
-        dev_setup(&dir, Some("other.example/log"), None, true).unwrap();
+        assert!(dev_setup(&dir, None, None, false, false).is_err());
+        dev_setup(&dir, Some("other.example/log"), None, false, true).unwrap();
         let g2 = Genesis::from_bytes(&fs::read(dir.join(".dev/genesis.bin")).unwrap()).unwrap();
         assert_eq!(g2.origin(), "other.example/log");
         assert_ne!(g2.log_keys(), genesis.log_keys());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// TEST-ONLY: `--test-only-standby-key` pins a standby key after the active one and writes
+    /// its `.dev.vars` beside the active one's, with the same tokens; a later setup without it
+    /// removes the stale standby file.
+    #[test]
+    fn dev_setup_can_pin_a_test_only_standby_key() {
+        let dir = tmp_dir("dev-setup-standby");
+        fs::write(
+            dir.join("config.dev.json"),
+            r#"{ "origin": "rpl-dev.example/log" }"#,
+        )
+        .unwrap();
+        dev_setup(&dir, None, None, true, false).unwrap();
+        let genesis =
+            Genesis::from_bytes(&fs::read(dir.join(".dev/genesis.bin")).unwrap()).unwrap();
+        assert_eq!(genesis.log_keys().len(), 2);
+        let vars = |path: &Path| {
+            let text = fs::read_to_string(path).unwrap();
+            let get = |name: &str| {
+                text.lines()
+                    .find_map(|l| l.strip_prefix(&format!("{name}=")))
+                    .unwrap()
+                    .to_owned()
+            };
+            let key = SigningKey::from_bytes(
+                LOG_KEY_ALG,
+                &params::decode_hex(&get("LOG_SIGNING_KEY")).unwrap(),
+            )
+            .unwrap();
+            (
+                key.public_key().clone(),
+                get("SUBMIT_TOKEN"),
+                get("SEAL_TOKEN"),
+            )
+        };
+        let standby_path = dir.join(".dev").join(STANDBY_VARS);
+        let (active, t1, s1) = vars(&dir.join(".dev.vars"));
+        let (standby, t2, s2) = vars(&standby_path);
+        assert_eq!(genesis.log_keys(), [active, standby]);
+        assert_eq!((t1, s1), (t2, s2), "the same tokens");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&standby_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Without the flag (and --force): one key, and the stale standby file is gone.
+        dev_setup(&dir, None, None, false, true).unwrap();
+        let genesis =
+            Genesis::from_bytes(&fs::read(dir.join(".dev/genesis.bin")).unwrap()).unwrap();
+        assert_eq!(genesis.log_keys().len(), 1);
+        assert!(!standby_path.exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -648,7 +747,7 @@ mod tests {
         )
         .unwrap();
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rpl-tlog/tests/fixtures/tsa");
-        dev_setup(&dir, None, Some(&fixtures), false).unwrap();
+        dev_setup(&dir, None, Some(&fixtures), false, false).unwrap();
         let genesis =
             Genesis::from_bytes(&fs::read(dir.join(".dev/genesis.bin")).unwrap()).unwrap();
         let tsas: Vec<(&str, usize)> = genesis
@@ -673,12 +772,12 @@ mod tests {
         );
         // A directory without certificates fails before anything is written.
         let empty = tmp_dir("dev-setup-tsa-empty");
-        let err = dev_setup(&empty, Some("x.example/log"), Some(&empty), false).unwrap_err();
+        let err = dev_setup(&empty, Some("x.example/log"), Some(&empty), false, false).unwrap_err();
         assert!(err.contains("no *.cer"), "{err}");
         assert!(!empty.join(".dev").exists());
         // A *.cer that isn't a file is refused, not skipped.
         fs::create_dir(empty.join("x.cer")).unwrap();
-        let err = dev_setup(&empty, Some("x.example/log"), Some(&empty), false).unwrap_err();
+        let err = dev_setup(&empty, Some("x.example/log"), Some(&empty), false, false).unwrap_err();
         assert!(err.contains("not a regular file"), "{err}");
         assert!(!empty.join(".dev").exists());
         fs::remove_dir_all(&dir).unwrap();

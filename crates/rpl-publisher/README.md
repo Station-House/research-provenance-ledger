@@ -234,4 +234,7 @@ detect a rewrite of what they pinned, nothing more.
   re-verifies, and a second run is a no-op; then, with the Worker's TEST-ONLY hook, a seal is lost
   on the idle log and one `seal-once` recovers with a nudge; then a deleted head copy fails
   `check-mirror` (exit 5) and is repaired by an idle run; then a foreign head copy (one byte
-  changed) is exit 4 for both commands and is left in place.
+  changed) is exit 4 for both commands and is left in place. Its two failover phases run around
+  the script's restart of the Worker with the genesis's standby log key (SPEC D61): a seal under
+  key A, then, under key B, both keys' checkpoints and receipts verify, a seal is mirrored on top
+  of A's, and the scan from genesis counts both eras' seals with no alarm.

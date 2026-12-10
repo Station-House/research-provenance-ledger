@@ -19,6 +19,14 @@
 //! `POST /seal` with
 //! `rpl-test-only-drop-seal-record: 1` moves the seal floor and drops the record, leaving the idle
 //! log stuck at the floor, as a crash before the record's round would.
+//!
+//! **Failover** (SPEC D61): the script's dev genesis pins two log keys (`rpl-ops dev-setup
+//! --test-only-standby-key`), the active key A first. `failover_1_before_the_switch` runs
+//! against the Worker signing with A; the script then restarts `wrangler dev` on the same local
+//! state with the standby key B as `LOG_SIGNING_KEY`, and `failover_2_after_the_switch` checks
+//! that the log carries on under B: checkpoints and receipts of both keys verify, the
+//! publisher's scan from genesis counts the seals of both eras without an alarm, and the mirror
+//! extends. Both phases keep their state in `RPL_FAILOVER_DIR`.
 
 #![cfg(feature = "native")]
 
@@ -532,4 +540,306 @@ async fn recover_from_a_lost_seal(
         String::from_utf8_lossy(&out.stdout).starts_with("idle: "),
         "{text}"
     );
+}
+
+/// The failover phases' shared setup: the two-key genesis, its policy, the TEST-ONLY
+/// authorities on a fresh loopback port, and the persistent directory with the mirror.
+struct Failover {
+    base: String,
+    genesis: Genesis,
+    policy: WitnessPolicy,
+    /// The signed-note key IDs of genesis log keys A (the first) and B (the standby).
+    ids: [u32; 2],
+    dir: PathBuf,
+    config: String,
+    client: reqwest::Client,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Failover {
+    async fn new() -> Self {
+        let base = env("BASE_URL").trim_end_matches('/').to_owned();
+        let genesis_path = env("RPL_PUBLISHER_GENESIS");
+        let genesis = Genesis::from_bytes(&std::fs::read(&genesis_path).unwrap()).unwrap();
+        let policy = WitnessPolicy::from_genesis(&genesis).unwrap();
+        let name = rpl_tlog::KeyName::new(genesis.origin().to_owned()).unwrap();
+        let [a, b] = genesis.log_keys() else {
+            panic!(
+                "the failover needs a genesis with two log keys (rpl-ops dev-setup \
+                 --test-only-standby-key), not {}",
+                genesis.log_keys().len()
+            );
+        };
+        let ids = [
+            rpl_tlog::composite::note_key_id(&name, a),
+            rpl_tlog::composite::note_key_id(&name, b),
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tsa_port = listener.local_addr().unwrap().port();
+        let counter = Arc::new(AtomicU32::new(0));
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(serve_tsa(stream, Arc::clone(&counter)));
+            }
+        });
+        let dir = PathBuf::from(env("RPL_FAILOVER_DIR"));
+        std::fs::create_dir_all(dir.join("mirror")).unwrap();
+        let config = write_config(&dir, &base, genesis.origin(), &genesis_path, tsa_port)
+            .to_str()
+            .unwrap()
+            .to_owned();
+        Self {
+            base,
+            genesis,
+            policy,
+            ids,
+            dir,
+            config,
+            client: reqwest::Client::new(),
+            server,
+        }
+    }
+
+    /// Which genesis log keys (0 = A, 1 = B) carry a signature line in `note`.
+    fn signers(&self, note: &[u8]) -> Vec<usize> {
+        let note = rpl_tlog::Note::from_bytes(note).unwrap();
+        (0..2)
+            .filter(|&i| {
+                note.signatures()
+                    .iter()
+                    .any(|l| l.name().as_str() == self.genesis.origin() && l.id() == self.ids[i])
+            })
+            .collect()
+    }
+
+    /// Submits an entry: its leaf index and wire receipt (from the response, or by index after
+    /// a `503`).
+    async fn submit(&self, entry: String) -> (u64, Vec<u8>) {
+        let resp = self
+            .client
+            .post(format!("{}/add-entry", self.base))
+            .header("authorization", format!("Bearer {}", env("SUBMIT_TOKEN")))
+            .body(entry)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let index: u64 = resp.headers()["rpl-leaf-index"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        match status.as_u16() {
+            200 => (index, resp.bytes().await.unwrap().to_vec()),
+            503 => (index, self.receipt_by_index(index).await),
+            s => panic!("add-entry: {s}"),
+        }
+    }
+
+    /// `GET /receipt/<index>`, retrying while it is `503`.
+    async fn receipt_by_index(&self, index: u64) -> Vec<u8> {
+        for _ in 0..120 {
+            let resp = self
+                .client
+                .get(format!("{}/receipt/{index}", self.base))
+                .send()
+                .await
+                .unwrap();
+            match resp.status().as_u16() {
+                200 => return resp.bytes().await.unwrap().to_vec(),
+                503 => tokio::time::sleep(Duration::from_millis(500)).await,
+                s => panic!("GET /receipt/{index}: {s}"),
+            }
+        }
+        panic!("GET /receipt/{index}: still unavailable");
+    }
+
+    /// Submits three entries; each receipt opens under the genesis and its batch is signed by
+    /// key `era` only. Returns them by leaf index.
+    async fn entries(&self, era: usize, tag: &str) -> Vec<(u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        for i in 0..3 {
+            let (index, wire) = self
+                .submit(format!("failover {tag} {i} {}", std::process::id()))
+                .await;
+            let receipt = rpl_tlog::Receipt::from_wire(&wire, &self.policy)
+                .unwrap_or_else(|e| panic!("receipt {index} ({tag}): {e}"));
+            assert_eq!(receipt.leaf_index(), index);
+            assert_eq!(self.signers(receipt.batch_note()), [era], "receipt {index}");
+            out.push((index, wire));
+        }
+        out
+    }
+
+    /// Runs `seal-once` and expects a seal.
+    async fn seal(&self, what: &str) {
+        let out = cli(&["seal-once", "--config", &self.config]).await;
+        let text = show(what, &out);
+        assert_eq!(out.status.code(), Some(0), "{text}");
+        assert!(text.contains("sealed: "), "{text}");
+    }
+
+    /// `check-mirror`, by the library and by the CLI: the scan from genesis raises no alarm
+    /// (else it errs) and the mirror's history is consistent with the log.
+    async fn check_mirror(&self) -> rpl_publisher::MirrorReport {
+        let mirror = DirMirror::open(self.dir.join("mirror")).unwrap();
+        let log =
+            LogConfig::new(&self.base, self.genesis.origin(), self.genesis.as_bytes()).unwrap();
+        let http = ReqwestHttp::new(Duration::from_secs(60)).unwrap();
+        let report = check_mirror(&log, &Options::default(), &http, &mirror, &TokioClock)
+            .await
+            .unwrap();
+        let out = cli(&["check-mirror", "--config", &self.config]).await;
+        let text = show("check-mirror", &out);
+        assert_eq!(out.status.code(), Some(0), "{text}");
+        assert!(text.contains("mirror ok"), "{text}");
+        report
+    }
+
+    fn save(&self, name: &str, bytes: &[u8]) {
+        std::fs::write(self.dir.join(name), bytes).unwrap();
+    }
+
+    fn load(&self, name: &str) -> Vec<u8> {
+        std::fs::read(self.dir.join(name))
+            .unwrap_or_else(|e| panic!("{name} (run failover_1_before_the_switch first): {e}"))
+    }
+}
+
+/// Failover, phase 1: the Worker signs with genesis key A. Entries, their receipts and the
+/// checkpoint are A's; a seal is mirrored. Saves what phase 2 re-checks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a running `wrangler dev` (crates/rpl-log-worker/scripts/e2e.sh)"]
+async fn failover_1_before_the_switch() {
+    let f = Failover::new().await;
+    let receipts = f.entries(0, "A").await;
+    let last = receipts.last().unwrap().0;
+    let cp = covering(&f.client, &f.base, &f.policy, last).await;
+    assert_eq!(f.signers(cp.note()), [0], "the checkpoint is A's");
+    f.seal("seal-once (key A)").await;
+    let report = f.check_mirror().await;
+    let seal = report.seals.last().unwrap();
+    assert!(seal.checkpoint.size > last, "A's seal covers A's entries");
+    let mirror = DirMirror::open(f.dir.join("mirror")).unwrap();
+    let head = mirror.head().await.unwrap().unwrap();
+    assert_eq!(f.signers(&head), [0], "the mirrored head is A's");
+    f.save("checkpoint-a", cp.note());
+    f.save("seal-a", seal.leaf_index.to_string().as_bytes());
+    f.save("history-a", &mirror.history().await.unwrap().concat());
+    f.save(
+        "history-a-len",
+        mirror.history().await.unwrap().len().to_string().as_bytes(),
+    );
+    for (index, wire) in &receipts {
+        f.save(&format!("receipt-a-{index}"), wire);
+    }
+    f.save(
+        "receipts-a",
+        receipts
+            .iter()
+            .map(|(i, _)| i.to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .as_bytes(),
+    );
+    println!(
+        "failover phase 1: entries {:?} under key A, sealed at leaf {}, mirrored size {}",
+        receipts.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+        seal.leaf_index,
+        f.policy.open(&head).unwrap().checkpoint().size
+    );
+    f.server.abort();
+}
+
+/// Failover, phase 2: the Worker restarted on the same state with the standby key B as its
+/// secret. Its checkpoints are now B's and extend A's; A's checkpoint and receipts still
+/// verify (as saved, and as the Worker serves them again); new receipts are B's; a seal under B
+/// is mirrored on top of A's; the scan from genesis counts the seals of both eras with no
+/// alarm.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a running `wrangler dev` (crates/rpl-log-worker/scripts/e2e.sh)"]
+async fn failover_2_after_the_switch() {
+    let f = Failover::new().await;
+    let checkpoint_a = f.policy.open(&f.load("checkpoint-a")).unwrap();
+    assert_eq!(f.signers(checkpoint_a.note()), [0]);
+    // The Worker's first round under B (an idle one too) signs with B.
+    let mut cp = checkpoint(&f.client, &f.base, &f.policy).await;
+    for _ in 0..120 {
+        if f.signers(cp.note()) == [1] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        cp = checkpoint(&f.client, &f.base, &f.policy).await;
+    }
+    assert_eq!(
+        f.signers(cp.note()),
+        [1],
+        "the checkpoint is B's after the restart"
+    );
+    assert!(cp.checkpoint().size >= checkpoint_a.checkpoint().size);
+    // A's receipts: as saved, and as the Worker serves them again.
+    let indices: Vec<u64> = String::from_utf8(f.load("receipts-a"))
+        .unwrap()
+        .split(' ')
+        .map(|i| i.parse().unwrap())
+        .collect();
+    for index in &indices {
+        for wire in [
+            f.load(&format!("receipt-a-{index}")),
+            f.receipt_by_index(*index).await,
+        ] {
+            let receipt = rpl_tlog::Receipt::from_wire(&wire, &f.policy).unwrap();
+            assert_eq!(receipt.leaf_index(), *index);
+            assert_eq!(
+                f.signers(receipt.batch_note()),
+                [0],
+                "receipt {index} is A's"
+            );
+        }
+    }
+    // New entries under B, then a seal.
+    let receipts = f.entries(1, "B").await;
+    let last = receipts.last().unwrap().0;
+    let cp = covering(&f.client, &f.base, &f.policy, last).await;
+    assert_eq!(f.signers(cp.note()), [1]);
+    f.seal("seal-once (key B)").await;
+    let report = f.check_mirror().await;
+    // Both eras' seals count in the scan from genesis.
+    let seal_a: u64 = String::from_utf8(f.load("seal-a"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        report.seals.iter().any(|s| s.leaf_index == seal_a),
+        "A's seal still counts"
+    );
+    let seal_b = report.seals.last().unwrap();
+    assert!(
+        seal_b.leaf_index > seal_a && seal_b.checkpoint.size > last,
+        "B's seal counts"
+    );
+    // The mirror extends: phase 1's history is a prefix, and the new head is B's.
+    let mirror = DirMirror::open(f.dir.join("mirror")).unwrap();
+    let history = mirror.history().await.unwrap();
+    let len_a: usize = String::from_utf8(f.load("history-a-len"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(history.len() > len_a);
+    assert_eq!(history[..len_a].concat(), f.load("history-a"));
+    let head = mirror.head().await.unwrap().unwrap();
+    assert_eq!(f.signers(&head), [1], "the new mirrored head is B's");
+    assert_eq!(f.signers(&history[len_a - 1]), [0], "phase 1's head is A's");
+    println!(
+        "failover phase 2: entries {:?} under key B, sealed at leaf {} (A's at {seal_a}), \
+         mirrored size {}, {} counted seals",
+        receipts.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+        seal_b.leaf_index,
+        f.policy.open(&head).unwrap().checkpoint().size,
+        report.seals.len()
+    );
+    f.server.abort();
 }

@@ -229,12 +229,22 @@ pub fn dev_placeholder_tsas() -> Vec<TsaJson> {
 /// placeholder authorities (`k_tsa = 3`, the SPEC minimum), no witnesses.
 #[must_use]
 pub fn dev_genesis_json(origin: &str, key: &PublicKey) -> GenesisJson {
+    dev_genesis_json_with_keys(origin, &[key])
+}
+
+/// [`dev_genesis_json`] with the log keys `keys`, in order (the active key first, then a
+/// standby key, as D61's genesis pins them).
+#[must_use]
+pub fn dev_genesis_json_with_keys(origin: &str, keys: &[&PublicKey]) -> GenesisJson {
     GenesisJson {
         origin: origin.to_owned(),
-        log_keys: vec![LogKeyJson {
-            alg: key.algorithm().code(),
-            public_key: BASE64_STANDARD.encode(key.as_bytes()),
-        }],
+        log_keys: keys
+            .iter()
+            .map(|key| LogKeyJson {
+                alg: key.algorithm().code(),
+                public_key: BASE64_STANDARD.encode(key.as_bytes()),
+            })
+            .collect(),
         witnesses: vec![],
         k: 0,
         timestamp_authorities: dev_placeholder_tsas(),
