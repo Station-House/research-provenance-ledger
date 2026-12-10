@@ -1603,7 +1603,7 @@ dependencies = [
 
 [[package]]
 name = "rpl-log-worker"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1671,7 +1671,7 @@ dependencies = [
 
 [[package]]
 name = "rpl-publisher-worker"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "der",

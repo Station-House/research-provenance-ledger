@@ -6,8 +6,11 @@ the same rev as the workspace's other Azul crates). It signs checkpoints and per
 with the log's composite post-quantum key (`rpl-tlog`, `rpl-sig`; SPEC D51), and its entry 0 is
 the deployment's genesis.
 
-**Status: local development only. Nothing here is deployed**, and `wrangler.jsonc` defines only a
-`dev` environment with no account and no routes. Key custody is D61's (below).
+**Status: not yet deployed.** `wrangler.jsonc` defines a local `dev` environment and the two
+deployed ones, `staging` (`rpl-staging.stationhouse.ai`, a disposable log with its own throwaway
+keys) and `production` (`rpl.stationhouse.ai`, origin `rpl.stationhouse.ai/log`), each with its
+committed config and genesis; [`docs/DEPLOY.md`](../../docs/DEPLOY.md) is the operator's runbook.
+Nothing in this repository deploys or touches a Cloudflare account. Key custody is D61's (below).
 
 ## Architecture
 
@@ -68,7 +71,7 @@ the operator takes every `P_seal`, gets attested (§7.2) and publishes to the ch
 (§7.3), all **outside the Worker**. Only seals count: for clients' notion of a verified
 checkpoint, for `T_ckpt` and `T_late`, and for `P_mmd` and O9a. A batch checkpoint served at
 `GET /checkpoint` carries no attestation and is never verified on its own. The SPEC's hard bound
-is `0 < P_batch ≤ P_seal_min`; `P_batch`, `P_seal` and `P_mmd` are TBD in Appendix A.
+is `0 < P_batch ≤ P_seal_min`; D61 set `P_batch` = 5 s, `P_seal` = 10 min and `P_mmd` = 60 min.
 
 **Idle rounds.** With `max_sequence_skips = 0`, Azul closes a round on every alarm, even with no
 entries (and with `max_sequence_skips > 0`, every `max_sequence_skips + 1` alarms). An idle round
@@ -437,31 +440,33 @@ local bucket after the failover) and runs steps 2 to 5 against `wrangler dev`.
 ## Configuration
 
 `config.<DEPLOY_ENV>.json`, read and validated by `build.rs` (`src/config.rs` documents every
-field). The values in `config.dev.json` are **development values only**:
+field). The values in `config.dev.json` are **development values only**; `config.staging.json` and
+`config.production.json` carry D61's (`docs/DEPLOY.md` justifies each), and a unit test checks
+both against their geneses on every run:
 
-| Field | Meaning | Dev value |
-|---|---|---|
-| `name` | Log name: DO names, bindings `public_<name>` (R2) and `cache_<name>` (KV) | `dev` |
-| `origin` | Origin line and key name; must equal the genesis's | `rpl-dev.example/log` |
-| `logging_level` | Worker log level | `info` |
-| `p_mmd_millis` | `P_mmd` in ms: `merge_deadline = sequenced_at + P_mmd` | `60000` |
-| `p_batch_millis` | `P_batch` in ms (D53): Azul's `sequence_interval`; `0 < P_batch ≤ P_seal_min` | `1000` (dev only; production floor above) |
-| `max_sequence_skips` | Azul's partial-tile skips | `0` |
-| `sequence_skip_threshold_millis` | Azul's skip threshold | `null` |
-| `max_entry_size` | Largest entry (1 to 65 535) | `65535` |
-| `num_batchers` | Azul's Batcher DOs (0: direct to the sequencer) | `0` |
-| `max_batch_entries` | Azul's batcher batch size | `256` |
-| `batch_timeout_millis` | Azul's batcher timeout | `100` |
-| `clean_interval_secs` | Cleaner period | `60` |
-| `location_hint` | DO location hint | `null` |
-| `test_only_hooks` | **TEST-ONLY** hooks for `scripts/e2e.sh` (default `false`). The hook code exists only in a build with the `test-only-hooks` cargo feature (only the `dev` wrangler environment's build enables it), and `build.rs` refuses a config that sets this without it. They take effect only if the embedded genesis also pins nothing but TEST-ONLY authorities (`test-only-tsa-…`, as `rpl-ops dev-setup --test-only-tsa-dir` writes): `POST /seal` with `rpl-test-only-drop-seal-record: 1` then moves the floor and drops the record, as a crash before its round would. A real log's genesis names real authorities, so they stay off. `scripts/e2e.sh` builds with `.dev/config.json`, a copy of this file with the hooks on | `false` |
+| Field | Meaning | Dev value | Staging and production |
+|---|---|---|---|
+| `name` | Log name: DO names, bindings `public_<name>` (R2) and `cache_<name>` (KV). **Never change it on a deployed log**: the Sequencer is the Durable Object of this name, so a new name is a new, empty log | `dev` | `staging`, `production` |
+| `origin` | Origin line and key name; must equal the genesis's | `rpl-dev.example/log` | `rpl-staging.stationhouse.ai/log`, `rpl.stationhouse.ai/log` |
+| `logging_level` | Worker log level | `info` | `info` |
+| `p_mmd_millis` | `P_mmd` in ms: `merge_deadline = sequenced_at + P_mmd` | `60000` | `3600000` (60 min, D61) |
+| `p_batch_millis` | `P_batch` in ms (D53): Azul's `sequence_interval`; `0 < P_batch ≤ P_seal_min` | `1000` (dev only; production floor above) | `5000` (D61) |
+| `max_sequence_skips` | Azul's partial-tile skips | `0` | `0` |
+| `sequence_skip_threshold_millis` | Azul's skip threshold | `null` | `null` |
+| `max_entry_size` | Largest entry (1 to 65 535) | `65535` | `65535` |
+| `num_batchers` | Azul's Batcher DOs (0: direct to the sequencer) | `0` | `0` |
+| `max_batch_entries` | Azul's batcher batch size | `256` | `256` (unused without batchers) |
+| `batch_timeout_millis` | Azul's batcher timeout | `100` | `100` (unused without batchers) |
+| `clean_interval_secs` | Cleaner period | `60` | `600` |
+| `location_hint` | DO location hint (honoured when the Durable Object is first created) | `null` | `wnam` (the CTO's region, the buckets' location too; final once created) |
+| `test_only_hooks` | **TEST-ONLY** hooks for `scripts/e2e.sh` (default `false`). The hook code exists only in a build with the `test-only-hooks` cargo feature (only the `dev` wrangler environment's build enables it), and `build.rs` refuses a config that sets this without it. They take effect only if the embedded genesis also pins nothing but TEST-ONLY authorities (`test-only-tsa-…`, as `rpl-ops dev-setup --test-only-tsa-dir` writes): `POST /seal` with `rpl-test-only-drop-seal-record: 1` then moves the floor and drops the record, as a crash before its round would. A real log's genesis names real authorities, so they stay off. `scripts/e2e.sh` builds with `.dev/config.json`, a copy of this file with the hooks on | `false` | `false` |
 
 Not configurable: deduplication is always on; Azul's pool limit (2500 entries per round) is a
 constant of `generic_log_worker`.
 
 `P_seal` isn't a Worker setting: sealing (attestation and mirroring) happens outside the Worker
-(above). SPEC Appendix A leaves `P_batch`, `P_seal` and `P_mmd` TBD; nothing here proposes
-SPEC values.
+(above), in `rpl-publisher-worker`'s cron. D61 set `P_batch` = 5 s, `P_seal` = 10 min,
+`P_seal_max` = 15 min and `P_mmd` = 60 min (SPEC Appendix A).
 
 ## Building and running locally
 
@@ -482,7 +487,9 @@ RPL_GENESIS_FILE=.dev/genesis.bin npx wrangler -e dev dev       # local only (Mi
 
 - **Config and genesis selection.** `build.rs` embeds `RPL_CONFIG_FILE` if set (relative to
   this crate), else `config.<DEPLOY_ENV>.json`, and `RPL_GENESIS_FILE` if set, else
-  `genesis.<DEPLOY_ENV>.bin`. The committed `genesis.dev.bin` (from `genesis.dev.json`) is a
+  `genesis.<DEPLOY_ENV>.bin`. The two overrides are for local development only: a build for any
+  `DEPLOY_ENV` but `dev` refuses while either is set, so a deployed log always embeds its
+  committed config and genesis. The committed `genesis.dev.bin` (from `genesis.dev.json`) is a
   **build-only** genesis: nobody holds its log key, so a Worker built from it refuses to sign; it
   exists so the workspace builds and lints without a local setup. `rpl-ops dev-setup` writes a
   fresh key and matching genesis to `.dev/` and `.dev.vars`, all gitignored. The dev genesis is in
@@ -566,7 +573,8 @@ RPL_GENESIS_FILE=.dev/genesis.bin npx wrangler -e dev dev       # local only (Mi
   `SigningKey` (which zeroizes itself) is built, but the runtime keeps the secret string in the
   isolate's JS heap, outside the Worker's control. Whoever controls the Cloudflare account can
   sign (SPEC §21, "Hosted log key").
-- **Nothing here is deployed**, and nothing in this crate touches a Cloudflare account.
+- **Nothing in this repository deploys** or touches a Cloudflare account; the operator runs
+  `docs/DEPLOY.md`.
 - Signing cost: a code-1 signature takes about 0.3 s in wasm on V8 (`rpl-sig`'s benchmarks), and
   each non-empty round signs twice (checkpoint and batch, both code 1 under D51); idle rounds
   sign nothing (cached). See the production `P_batch` floor above.

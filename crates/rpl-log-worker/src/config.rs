@@ -2,8 +2,8 @@
 //!
 //! `build.rs` reads, validates and embeds it (this file is compiled into both). Every number is a
 //! named field; the values in `config.dev.json` are **development values only**, chosen for a
-//! quick local loop, not proposals for the SPEC's parameters (SPEC Appendix A leaves `P_batch`,
-//! `P_seal` and `P_mmd` TBD).
+//! quick local loop; `config.staging.json` and `config.production.json` carry D61's (`P_batch`
+//! = 5 s, `P_mmd` = 60 min; `docs/DEPLOY.md` justifies every value).
 //!
 //! The log runs in two tiers (SPEC §7.1, D53): the Worker closes a **batch** every `P_batch`
 //! (`p_batch_millis`), signing a checkpoint and, for a non-empty batch, a receipt batch; a
@@ -15,6 +15,47 @@ use serde::Deserialize;
 
 /// The largest entry a `tlog-tiles` entry bundle can hold (a big-endian `u16` length prefix).
 pub const MAX_ENTRY_LEN: u32 = 65_535;
+
+/// The environment variables with which `build.rs` embeds another config or genesis than the
+/// environment's committed `config.<DEPLOY_ENV>.json` and `genesis.<DEPLOY_ENV>.bin`: for local
+/// development only ([`check_overrides`]).
+#[allow(dead_code, reason = "only build.rs and the tests call it")]
+pub const OVERRIDE_VARS: [&str; 2] = ["RPL_CONFIG_FILE", "RPL_GENESIS_FILE"];
+
+/// `build.rs`'s first check, before it reads anything: outside `DEPLOY_ENV=dev`, none of
+/// [`OVERRIDE_VARS`] may be set to a non-empty value (`is_set` answers that for a variable's
+/// name; `build.rs` counts a value that isn't UTF-8 as set). A deployed environment embeds
+/// exactly its committed config and genesis, so a stale override left in the operator's shell
+/// (local development sets both) refuses the build instead of shipping, say, staging's genesis
+/// as production's.
+///
+/// # Errors
+///
+/// A message naming every override that is set.
+#[allow(dead_code, reason = "only build.rs and the tests call it")]
+pub fn check_overrides(deploy_env: &str, is_set: impl Fn(&str) -> bool) -> Result<(), String> {
+    if deploy_env == "dev" {
+        return Ok(());
+    }
+    let set: Vec<&str> = OVERRIDE_VARS
+        .into_iter()
+        .filter(|&name| is_set(name))
+        .collect();
+    if set.is_empty() {
+        return Ok(());
+    }
+    let (verb, them) = if set.len() == 1 {
+        ("is", "it")
+    } else {
+        ("are", "them")
+    };
+    Err(format!(
+        "{} {verb} allowed only with DEPLOY_ENV=dev, not {deploy_env}: a deployed environment \
+         embeds its committed config.{deploy_env}.json and genesis.{deploy_env}.bin; unset {them} \
+         and build again",
+        set.join(" and ")
+    ))
+}
 
 /// The Worker's configuration for one deployment (one log).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -30,11 +71,12 @@ pub struct Config {
     #[serde(default)]
     pub logging_level: Option<String>,
     /// `P_mmd`, the maximum merge delay, in milliseconds: every receipt batch states
-    /// `merge_deadline = sequenced_at + p_mmd_millis` (SPEC §7.1). SPEC Appendix A: TBD.
+    /// `merge_deadline = sequenced_at + p_mmd_millis` (SPEC §7.1). SPEC Appendix A: 60 min (D61).
     pub p_mmd_millis: u64,
     /// `P_batch`, in milliseconds: how often the sequencer runs a sequencing round (Azul's
     /// `sequence_interval`), and so how long a submission waits for its receipt. SPEC hard
     /// bound: `0 < P_batch ≤ P_seal_min` (D53; `P_seal_min` is TBD, so only `> 0` is checked).
+    /// D61: 5 s.
     ///
     /// With `max_sequence_skips = 0`, Azul closes a round on **every** alarm, empty or not: each
     /// round writes Durable Object storage and uploads the checkpoint to R2, and a non-empty
@@ -145,5 +187,76 @@ impl Config {
             return Err(format!("location_hint: unknown location {hint:?}"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `build.rs`'s override check: any override is refused outside `dev` (staging, production,
+    /// and a `DEPLOY_ENV` that differs from `dev` only in case), whichever is set; `dev` takes
+    /// them; with none set, every environment passes.
+    #[test]
+    fn overrides_are_refused_outside_dev() {
+        let none = |_: &str| false;
+        let all = |_: &str| true;
+        for env in ["dev", "staging", "production"] {
+            check_overrides(env, none).unwrap();
+        }
+        check_overrides("dev", all).unwrap();
+        for env in ["staging", "production", "Dev", "DEV"] {
+            for var in OVERRIDE_VARS {
+                let e = check_overrides(env, |name| name == var).unwrap_err();
+                assert!(e.starts_with(&format!("{var} is allowed only")), "{e}");
+                assert!(e.contains(&format!("not {env}:")), "{e}");
+                assert!(e.ends_with("unset it and build again"), "{e}");
+            }
+            let e = check_overrides(env, all).unwrap_err();
+            assert!(
+                e.starts_with("RPL_CONFIG_FILE and RPL_GENESIS_FILE are allowed only"),
+                "{e}"
+            );
+            assert!(e.ends_with("unset them and build again"), "{e}");
+        }
+    }
+
+    /// The deployed environments' committed configurations: valid, with D61's `P_batch` and
+    /// `P_mmd`, never asking for the TEST-ONLY hooks, and each for its own genesis's origin
+    /// (`build.rs` checks the same for the environment it builds; this checks both, every run).
+    #[test]
+    fn the_deployed_configs_validate_against_their_geneses() {
+        for (env, text, genesis) in [
+            (
+                "staging",
+                include_str!("../config.staging.json"),
+                &include_bytes!("../genesis.staging.bin")[..],
+            ),
+            (
+                "production",
+                include_str!("../config.production.json"),
+                &include_bytes!("../genesis.production.bin")[..],
+            ),
+        ] {
+            let c: Config = serde_json::from_str(text).unwrap();
+            c.validate().unwrap();
+            c.check_hooks(false).unwrap();
+            assert!(!c.test_only_hooks, "{env}");
+            assert_eq!(c.name, env);
+            assert_eq!(c.p_batch_millis, 5_000, "{env}: P_batch (D61)");
+            assert_eq!(c.p_mmd_millis, 3_600_000, "{env}: P_mmd (D61)");
+            assert_eq!(c.max_sequence_skips, 0, "{env}: every round closes");
+            assert_eq!(
+                c.max_entry_size, MAX_ENTRY_LEN,
+                "{env}: room for seal records"
+            );
+            assert_eq!(
+                c.location_hint.as_deref(),
+                Some("wnam"),
+                "{env}: the CTO's region (2026-12-10), the buckets' too (docs/DEPLOY.md)"
+            );
+            let g = rpl_tlog::Genesis::from_bytes(genesis).unwrap();
+            assert_eq!(g.origin(), c.origin, "{env}");
+        }
     }
 }

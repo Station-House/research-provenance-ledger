@@ -1,7 +1,7 @@
 [package]
 name = "rpl-publisher-worker"
 description = "The Research Provenance Ledger's seal publisher as a Cloudflare Cron Trigger Worker: rpl-publisher's core every P_seal, mirroring each seal to a GitHub repository in one atomic commit, with the seal scan's state and a safety latch in R2"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
