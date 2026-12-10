@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/rpl-alert-worker",
     "crates/rpl-log-worker",
     "crates/rpl-ops",
     "crates/rpl-publisher",
