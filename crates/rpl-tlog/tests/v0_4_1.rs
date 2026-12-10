@@ -20,14 +20,14 @@ use rpl_tlog::{
     composite::{note_key_id, signed_message},
     latest_time,
     memlog::MemLog,
-    receipt_status, record_hash,
+    receipt_status, receipt_status_with_leaf, record_hash,
     rpl_sig::SigningKey,
     seal::{
         MAX_SEAL_RECORD_LEN, MAX_SEAL_TOKEN_LEN, MAX_SEAL_TOKENS, SEAL_RECORD_MAGIC,
         is_reserved_entry, token_hash,
     },
     tiles::{TileSet, consistency_tiles, entry_tiles, root_tiles},
-    time::{AttestedTimes, lower_median},
+    time::{AttestedTimes, committed_before, lower_median},
 };
 use sha2::{Digest, Sha256};
 use signed_note::{Note, NoteSignature};
@@ -638,7 +638,7 @@ fn seal_record_test_vector() {
     let seal = record
         .verify(3, &policy, &mirrored, &inclusion, &consistency)
         .unwrap();
-    assert_eq!(seal.attestations().len(), 3);
+    assert_eq!(seal.authorities().len(), 3);
     // Its times, from the log-order scan that counts it.
     let mut tiles = TileSet::default();
     for (p, b) in log.tiles_for(m_cp.size) {
@@ -776,14 +776,21 @@ fn a_valid_record_verifies() {
     assert_eq!(seal.leaf_index(), 5);
     assert_eq!(seal.record_hash(), record.leaf_hash());
     assert_eq!(seal.binding(), w.policy.binding());
-    let names: Vec<&str> = seal
-        .attestations()
-        .iter()
-        .map(|a| a.authority_name.as_str())
-        .collect();
-    assert_eq!(names, ["tsa-a", "tsa-b", "tsa-c"]);
+    assert_eq!(seal.authorities(), ["tsa-a", "tsa-b", "tsa-c"]);
     assert_eq!(seal.ignored_tokens(), []);
-    assert_eq!(seal.times_by_authority()["tsa-b"], (T0 + 10) * 1000);
+    // Its times come only from the scan that counts it.
+    let (_, alarms, counted) = scan(&w);
+    assert_eq!(alarms, []);
+    assert_eq!(counted[0].record(), &seal);
+    assert_eq!(counted[0].times_by_authority()["tsa-b"], (T0 + 10) * 1000);
+    assert_eq!(
+        counted[0]
+            .attestations()
+            .iter()
+            .map(|a| a.authority_name.as_str())
+            .collect::<Vec<_>>(),
+        seal.authorities()
+    );
 }
 
 fn verify_err(w: &mut World, record: &SealRecord) -> SealError {
@@ -935,7 +942,7 @@ fn token_list_rules() {
     );
     // Four, one per authority, is fine.
     let r = w.record(3, &[("a", 1), ("b", 1), ("c", 1), ("d2", 1)]);
-    assert_eq!(w.append_and_verify(&r).unwrap().attestations().len(), 4);
+    assert_eq!(w.append_and_verify(&r).unwrap().authorities().len(), 4);
 }
 
 #[test]
@@ -949,7 +956,7 @@ fn counting_authorities() {
     let mut req = w.request(3, ABC);
     req.tokens.insert(0, b"not a token".to_vec());
     let seal = w.append_and_verify(&req.sign(&w.signer).unwrap()).unwrap();
-    assert_eq!(seal.attestations().len(), 3);
+    assert_eq!(seal.authorities().len(), 3);
     assert_eq!(seal.ignored_tokens().len(), 1);
     assert_eq!(seal.ignored_tokens()[0].0, 0);
     // ...but not when it leaves too few.
@@ -957,11 +964,16 @@ fn counting_authorities() {
     req.tokens.push(b"not a token".to_vec());
     let r = req.sign(&w.signer).unwrap();
     assert_eq!(verify_err(&mut w, &r), insufficient(2));
+    // Which token of an authority counted shows in its time, which only a counted seal gives:
+    // each case is counted again in a fresh log of its own.
+    let counted_time = |r: &SealRecord, authority: &str| {
+        World::new().append_and_count(r).times_by_authority()[authority]
+    };
     // Two tokens from one authority: the first valid one counts.
     let r = w.record(3, &[("a", 100), ("a", 200), ("b", 1), ("c", 2)]);
     let seal = w.append_and_verify(&r).unwrap();
-    assert_eq!(seal.attestations().len(), 3);
-    assert_eq!(seal.times_by_authority()["tsa-a"], (T0 + 100) * 1000);
+    assert_eq!(seal.authorities(), ["tsa-a", "tsa-b", "tsa-c"]);
+    assert_eq!(counted_time(&r, "tsa-a"), (T0 + 100) * 1000);
     assert!(
         seal.ignored_tokens().is_empty(),
         "a repeat is dropped, not invalid"
@@ -971,22 +983,24 @@ fn counting_authorities() {
     let s_other = w.cp(2);
     req.tokens
         .insert(0, World::tokens(&s_other, &[("a", 100)]).remove(0));
-    let seal = w.append_and_verify(&req.sign(&w.signer).unwrap()).unwrap();
-    assert_eq!(seal.times_by_authority()["tsa-a"], (T0 + 200) * 1000);
+    let r = req.sign(&w.signer).unwrap();
+    let seal = w.append_and_verify(&r).unwrap();
+    assert_eq!(seal.ignored_tokens()[0].0, 0);
+    assert_eq!(counted_time(&r, "tsa-a"), (T0 + 200) * 1000);
     // An authority with two pins counts once.
     let r = w.record(3, &[("d", 5), ("d2", 6), ("a", 1)]);
     assert_eq!(verify_err(&mut w, &r), insufficient(2));
     let r = w.record(3, &[("d2", 6), ("d", 5), ("a", 1), ("b", 2)]);
     let seal = w.append_and_verify(&r).unwrap();
-    assert_eq!(seal.attestations().len(), 3);
-    assert_eq!(seal.times_by_authority()["tsa-d"], (T0 + 6) * 1000);
+    assert_eq!(seal.authorities(), ["tsa-d", "tsa-a", "tsa-b"]);
+    assert_eq!(counted_time(&r, "tsa-d"), (T0 + 6) * 1000);
     // A token over another checkpoint is ignored.
     let mut req = w.request(3, &[("b", 1), ("c", 2), ("d", 3)]);
     req.tokens
         .insert(0, World::tokens(&w.cp(4), &[("a", 0)]).remove(0));
     let seal = w.append_and_verify(&req.sign(&w.signer).unwrap()).unwrap();
     assert_eq!(seal.ignored_tokens()[0].0, 0);
-    assert!(!seal.times_by_authority().contains_key("tsa-a"));
+    assert!(!seal.authorities().contains(&"tsa-a"));
     let mut req = w.request(3, &[("b", 1), ("c", 2)]);
     req.tokens
         .insert(0, World::tokens(&w.cp(4), &[("a", 0)]).remove(0));
@@ -1131,6 +1145,8 @@ fn scan(
     assert_eq!(by_tiles.counted(), scanner.counted());
     assert_eq!(by_tiles.alarms(), scanner.alarms());
     assert_eq!(by_tiles.floor(), scanner.floor());
+    assert_eq!(scanner.observed(), size);
+    assert_eq!(by_tiles.observed(), size);
     (
         verdicts,
         scanner.alarms().to_vec(),
@@ -1397,6 +1413,30 @@ fn structural_defects_under_the_log_signature_alarm() {
     assert_eq!(counted[0].leaf_index(), i_good);
 }
 
+impl World {
+    /// Observes entry `i` of the log with honest proofs against `m`.
+    fn observe(
+        &self,
+        scanner: &mut SealScanner<'_>,
+        m: &CosignedCheckpoint,
+        i: u64,
+    ) -> Result<SealVerdict, SealError> {
+        let size = m.checkpoint().size;
+        let entry = self.log_entry(i);
+        let inclusion = self.log.inclusion_proof(i, size).unwrap();
+        let root = SealRecord::from_bytes(&entry).ok().and_then(|r| {
+            let s = r.checkpoint().size;
+            (s > 0 && s <= size).then(|| (self.cp(s).root, self.consistency(s, size)))
+        });
+        scanner.observe(
+            i,
+            &entry,
+            &inclusion,
+            root.as_ref().map(|(r, p)| (*r, p.as_slice())),
+        )
+    }
+}
+
 #[test]
 fn a_scan_is_fed_in_order_with_proven_roots() {
     let mut w = World::new();
@@ -1407,6 +1447,13 @@ fn a_scan_is_fed_in_order_with_proven_roots() {
     let size = mirrored.checkpoint().size;
     let inclusion = w.log.inclusion_proof(index, size).unwrap();
     let mut scanner = SealScanner::new(&w.policy, &mirrored).unwrap();
+    for i in 0..index {
+        assert_eq!(
+            w.observe(&mut scanner, &mirrored, i).unwrap(),
+            SealVerdict::NotASealRecord
+        );
+    }
+    assert_eq!(scanner.observed(), index);
     // A wrong or missing proof of the log's root is the caller's error, never an alarm.
     let wrong = Hash([1; 32]);
     let proof = w.consistency(3, size);
@@ -1423,13 +1470,14 @@ fn a_scan_is_fed_in_order_with_proven_roots() {
         );
     }
     assert_eq!(scanner.alarms(), []);
-    // A wrong inclusion proof is the caller's error too.
+    // A wrong inclusion proof is the caller's error too; nothing has moved.
     assert_eq!(
         scanner
             .observe(index, record.as_bytes(), &[], Some((w.cp(3).root, &proof)))
             .unwrap_err(),
         SealError::InvalidInclusion
     );
+    assert_eq!(scanner.observed(), index);
     let verdict = scanner
         .observe(
             index,
@@ -1439,24 +1487,215 @@ fn a_scan_is_fed_in_order_with_proven_roots() {
         )
         .unwrap();
     assert!(matches!(verdict, SealVerdict::Counted(_)));
-    // In order only.
+    // In order only: the same index again is refused.
     assert_eq!(
         scanner.observe(index, b"x", &[], None).unwrap_err(),
         SealError::OutOfOrder {
             leaf_index: index,
-            previous: index
+            expected: index + 1
         }
     );
     assert_eq!(
-        scanner
-            .observe(index + 1, b"not a seal", &[], None)
-            .unwrap(),
+        w.observe(&mut scanner, &mirrored, index + 1).unwrap(),
         SealVerdict::NotASealRecord
     );
+    assert_eq!(scanner.observed(), size);
     assert_eq!(scanner.seal_for(3).unwrap().leaf_index(), index);
     assert!(scanner.seal_for(4).is_none());
     assert_eq!(scanner.first_seal_including(2).unwrap().leaf_index(), index);
     assert!(scanner.first_seal_including(3).is_none());
+}
+
+/// B1: every entry is authenticated against `M`, from leaf 0 (the genesis), with no gaps, so
+/// nobody can hide the record that counts or start a scan at a later duplicate.
+#[test]
+fn every_entry_is_authenticated_from_the_genesis_on() {
+    let mut w = World::new();
+    let first = w.record(3, &[("a", 10), ("b", 10), ("c", 10)]);
+    let second = w.record(3, &[("a", 90), ("b", 90), ("c", 90)]);
+    let at_first = w.append(&first);
+    let at_second = w.append(&second);
+    w.log.append(b"cover");
+    let m = w.mirror();
+    let size = m.checkpoint().size;
+    let honest_root = (w.cp(3).root, w.consistency(3, size));
+    let root = Some((honest_root.0, honest_root.1.as_slice()));
+
+    // Suppression: a non-seal entry substituted for the counted record, with a bad (or an
+    // empty) inclusion proof, is refused, so the later duplicate can never be reached as if it
+    // were the first.
+    let mut scanner = SealScanner::new(&w.policy, &m).unwrap();
+    for i in 0..at_first {
+        w.observe(&mut scanner, &m, i).unwrap();
+    }
+    let real_proof = w.log.inclusion_proof(at_first, size).unwrap();
+    for proof in [&real_proof[..], &[][..], &real_proof[1..]] {
+        assert_eq!(
+            scanner
+                .observe(at_first, b"not a seal", proof, None)
+                .unwrap_err(),
+            SealError::InvalidInclusion
+        );
+    }
+    // Another entry's honest proof doesn't fit either.
+    let other_proof = w.log.inclusion_proof(at_second, size).unwrap();
+    assert_eq!(
+        scanner
+            .observe(at_first, second.as_bytes(), &other_proof, root)
+            .unwrap_err(),
+        SealError::InvalidInclusion
+    );
+    assert_eq!(scanner.observed(), at_first);
+    // With the real entry the scan counts the first and alarms on the second.
+    assert!(matches!(
+        w.observe(&mut scanner, &m, at_first).unwrap(),
+        SealVerdict::Counted(_)
+    ));
+    assert!(matches!(
+        w.observe(&mut scanner, &m, at_second).unwrap(),
+        SealVerdict::Alarm(SealAlarm::DuplicateSize { .. })
+    ));
+    w.observe(&mut scanner, &m, at_second + 1).unwrap();
+    // Past the end of M: not covered, for a non-seal entry too.
+    assert_eq!(scanner.observed(), size);
+    assert_eq!(
+        scanner.observe(size, b"not a seal", &[], None).unwrap_err(),
+        SealError::NotCovered {
+            leaf_index: size,
+            size
+        }
+    );
+    assert_eq!(
+        scanner
+            .observe(u64::MAX, b"not a seal", &[], None)
+            .unwrap_err(),
+        SealError::OutOfOrder {
+            leaf_index: u64::MAX,
+            expected: size
+        }
+    );
+}
+
+/// B1: a scan starts at leaf 0 and has no gaps, so nobody can start one at a later duplicate.
+#[test]
+fn a_scan_starts_at_leaf_zero_with_no_gaps() {
+    let mut w = World::new();
+    let first = w.record(3, &[("a", 10), ("b", 10), ("c", 10)]);
+    let second = w.record(3, &[("a", 90), ("b", 90), ("c", 90)]);
+    w.append(&first);
+    let at_second = w.append(&second);
+    w.log.append(b"cover");
+    let m = w.mirror();
+    let size = m.checkpoint().size;
+    let proof = w.consistency(3, size);
+    let root = Some((w.cp(3).root, proof.as_slice()));
+    // Starting at the duplicate (skipping everything before it) is refused, so no
+    // SealAttestedCheckpoint comes from an uncounted record.
+    let mut fresh = SealScanner::new(&w.policy, &m).unwrap();
+    assert_eq!(
+        fresh
+            .observe(
+                at_second,
+                second.as_bytes(),
+                &w.log.inclusion_proof(at_second, size).unwrap(),
+                root,
+            )
+            .unwrap_err(),
+        SealError::OutOfOrder {
+            leaf_index: at_second,
+            expected: 0
+        }
+    );
+    // Skipping index 0.
+    assert_eq!(
+        fresh
+            .observe(
+                1,
+                &w.log_entry(1),
+                &w.log.inclusion_proof(1, size).unwrap(),
+                None
+            )
+            .unwrap_err(),
+        SealError::OutOfOrder {
+            leaf_index: 1,
+            expected: 0
+        }
+    );
+    // A gap.
+    for i in 0..3 {
+        w.observe(&mut fresh, &m, i).unwrap();
+    }
+    assert_eq!(
+        fresh
+            .observe(
+                4,
+                &w.log_entry(4),
+                &w.log.inclusion_proof(4, size).unwrap(),
+                None
+            )
+            .unwrap_err(),
+        SealError::OutOfOrder {
+            leaf_index: 4,
+            expected: 3
+        }
+    );
+    assert_eq!(fresh.counted(), []);
+    assert_eq!(fresh.observed(), 3);
+}
+
+/// B1 and m1: leaf 0 must be the log's genesis, for `observe` and for `scan_tiles`; a tree whose
+/// leaf 0 is anything else (here signed by the log key, with a seal record that would count)
+/// isn't scanned.
+#[test]
+fn leaf_zero_must_be_the_genesis() {
+    let w = World::new();
+    let mut log = MemLog::new(ORIGIN);
+    log.append(b"not the genesis");
+    for i in 1..5u8 {
+        log.append(format!("entry {i}").as_bytes());
+    }
+    let cp3 = log.checkpoint_at(3);
+    let record = SealRequest {
+        tokens: World::tokens(&cp3, ABC),
+        checkpoint: cp3,
+    }
+    .sign(&w.signer)
+    .unwrap();
+    log.append(record.as_bytes());
+    log.append(b"cover");
+    let m = w
+        .policy
+        .open(&w.signer.sign_checkpoint(&log.checkpoint()).unwrap())
+        .unwrap();
+    let size = m.checkpoint().size;
+    let mut scanner = SealScanner::new(&w.policy, &m).unwrap();
+    assert_eq!(
+        scanner
+            .observe(
+                0,
+                b"not the genesis",
+                &log.inclusion_proof(0, size).unwrap(),
+                None
+            )
+            .unwrap_err(),
+        SealError::GenesisMismatch
+    );
+    assert_eq!(scanner.observed(), 0);
+    let mut tiles = TileSet::default();
+    for (p, b) in log.tiles_for(size) {
+        tiles.insert(p, b);
+    }
+    assert!(matches!(
+        SealScanner::scan_tiles(&w.policy, &m, &tiles),
+        Err(rpl_tlog::seal::ScanError::Seal(SealError::GenesisMismatch))
+    ));
+    // The real genesis at leaf 0 is accepted (and is not a seal record).
+    let honest = w.mirror();
+    let mut scanner = SealScanner::new(&w.policy, &honest).unwrap();
+    assert_eq!(
+        w.observe(&mut scanner, &honest, 0).unwrap(),
+        SealVerdict::NotASealRecord
+    );
 }
 
 #[test]
@@ -1671,10 +1910,8 @@ fn only_the_counted_record_gives_times() {
     let first_ok = w.verify(at_first, &first).unwrap();
     let second_ok = w.verify(at_second, &second).unwrap();
     assert_eq!(first_ok.checkpoint(), second_ok.checkpoint());
-    assert_ne!(
-        first_ok.times_by_authority(),
-        second_ok.times_by_authority()
-    );
+    assert_eq!(first_ok.authorities(), second_ok.authorities());
+    assert_ne!(first.tokens(), second.tokens());
     // The scan counts the first, alarms on the second.
     let (_, alarms, counted) = scan(&w);
     assert_eq!(counted.len(), 1);
@@ -1736,5 +1973,284 @@ fn receipt_status_on_a_counted_seal() {
     assert_eq!(
         text.to_bytes(),
         rpl_tlog::rpl_tsa::checkpoint_text(ORIGIN, 5, &cp.root.0).into_bytes()
+    );
+}
+
+// =========================================================================
+// Review round (m4): root_at edges, parsing, O3 and replacement on a counted seal
+// =========================================================================
+
+#[test]
+fn root_at_edges() {
+    use rpl_tlog::TileError;
+    let mut w = World::new();
+    for i in 0..302u32 {
+        w.log.append(format!("bulk {i}").as_bytes());
+    }
+    assert_eq!(w.log.size(), 307);
+    let tiles_at = |size: u64| {
+        let mut tiles = TileSet::default();
+        for (p, b) in w.log.tiles_for(size) {
+            tiles.insert(p, b);
+        }
+        tiles
+    };
+    // A 307-entry tree: tile edges, the head itself, and 0.
+    let cp = w.cp(307);
+    let tiles = tiles_at(307);
+    for size in [1, 2, 255, 256, 257, 300, 306, 307] {
+        assert_eq!(
+            tiles.root_at(&cp, size).unwrap(),
+            w.cp(size).root,
+            "size {size}"
+        );
+    }
+    assert_eq!(tiles.root_at(&cp, 0).unwrap(), EMPTY_HASH);
+    assert!(matches!(
+        tiles.root_at(&cp, 308),
+        Err(TileError::InvalidRange)
+    ));
+    // size == cp.size needs no tile at all.
+    assert_eq!(TileSet::default().root_at(&cp, 307).unwrap(), cp.root);
+    // A full-tile tree of 256 entries (no partial tile).
+    let full = w.cp(256);
+    let tiles256 = tiles_at(256);
+    for size in [1, 128, 255, 256] {
+        assert_eq!(
+            tiles256.root_at(&full, size).unwrap(),
+            w.cp(size).root,
+            "size {size} of 256"
+        );
+    }
+    // An empty checkpoint must have the empty root (m2).
+    let empty = Checkpoint {
+        origin: ORIGIN.into(),
+        size: 0,
+        root: Hash([1; 32]),
+    };
+    assert!(matches!(
+        tiles.root_at(&empty, 0),
+        Err(TileError::InconsistentRoot)
+    ));
+    assert_eq!(
+        tiles.root_at(&Checkpoint::genesis(ORIGIN), 0).unwrap(),
+        EMPTY_HASH
+    );
+    // A tampered hash tile: every tile root_at reads is checked against cp.root.
+    for size in [1, 255, 256, 257] {
+        let needed = root_tiles(size, 307).unwrap();
+        assert_ne!(needed, Vec::<String>::new());
+        for path in needed {
+            let mut bad = tiles_at(307);
+            let mut bytes = bad.get(&path).unwrap().to_vec();
+            bytes[0] ^= 1;
+            bad.insert(path.clone(), bytes);
+            assert!(
+                matches!(bad.root_at(&cp, size), Err(TileError::InconsistentRoot)),
+                "size {size}, tampered {path}"
+            );
+        }
+    }
+    // A checkpoint whose root isn't the tiles' root.
+    let wrong = Checkpoint {
+        root: Hash([2; 32]),
+        ..cp
+    };
+    assert!(matches!(
+        tiles.root_at(&wrong, 257),
+        Err(TileError::InconsistentRoot)
+    ));
+}
+
+/// `b64` (canonical, 32 bytes) with a non-zero unused bit in its last character: it decodes to
+/// the same bytes under a lenient decoder, but isn't canonical.
+fn noncanonical(b64: &str) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = b64.as_bytes().to_vec();
+    assert_eq!(bytes.len(), 44);
+    assert_eq!(bytes[43], b'=');
+    let v = ALPHABET.iter().position(|&c| c == bytes[42]).unwrap();
+    assert_eq!(v & 3, 0, "canonical: the two unused bits are zero");
+    bytes[42] = ALPHABET[v | 1];
+    let lenient = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        base64::engine::GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+    );
+    assert_eq!(
+        lenient.decode(&bytes).unwrap(),
+        BASE64_STANDARD.decode(b64).unwrap()
+    );
+    String::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn noncanonical_base64_and_crlf_are_refused() {
+    let w = World::new();
+    let req = w.request(3, ABC);
+    let good = req.to_bytes().unwrap();
+    let root = BASE64_STANDARD.encode(req.checkpoint.root.0);
+    // The request's root.
+    let bad = replace(&good, root.as_bytes(), noncanonical(&root).as_bytes());
+    assert_eq!(
+        SealRequest::from_bytes(&bad).unwrap_err(),
+        SealError::Malformed("root")
+    );
+    // CRLF on each kind of request line.
+    let len0 = req.tokens[0].len();
+    for (what, from, to) in [
+        ("size", "\n3\n".to_owned(), "\n3\r\n".to_owned()),
+        ("root", format!("{root}\n"), format!("{root}\r\n")),
+        ("count", format!("{root}\n3\n"), format!("{root}\n3\r\n")),
+        ("length", format!("\n{len0}\n"), format!("\n{len0}\r\n")),
+        ("separator", "\n\n".to_owned(), "\n\r\n".to_owned()),
+    ] {
+        let bad = replace(&good, from.as_bytes(), to.as_bytes());
+        assert!(SealRequest::from_bytes(&bad).is_err(), "request {what}");
+    }
+
+    let record = w.record(3, ABC);
+    let bytes = record.as_bytes().to_vec();
+    // CRLF in the record's header lines: the magic, the count, a length, the separator.
+    let header_end = SEAL_RECORD_MAGIC.len() + 2 + 3 * (len0.to_string().len() + 1) + 1;
+    let header = &bytes[..header_end];
+    assert!(header.ends_with(b"\n\n"));
+    for (what, from, to) in [
+        (
+            "magic",
+            b"rpl-seal-record/v1\n".to_vec(),
+            b"rpl-seal-record/v1\r\n".to_vec(),
+        ),
+        ("count", b"v1\n3\n".to_vec(), b"v1\n3\r\n".to_vec()),
+        (
+            "length",
+            format!("3\n{len0}\n").into_bytes(),
+            format!("3\n{len0}\r\n").into_bytes(),
+        ),
+    ] {
+        let bad = replace(&bytes, &from, &to);
+        assert!(SealRecord::from_bytes(&bad).is_err(), "record {what}");
+    }
+    let mut bad = header[..header.len() - 1].to_vec();
+    bad.extend_from_slice(b"\r\n");
+    bad.extend_from_slice(&bytes[header_end..]);
+    assert!(SealRecord::from_bytes(&bad).is_err(), "record separator");
+
+    // Inside the signed note (re-signed, so only the encoding is wrong): the root and a token
+    // hash, non-canonical; and CRLF line ends.
+    let note = record.note();
+    let text_end = note.windows(2).position(|p| p == b"\n\n").unwrap() + 1;
+    let text = std::str::from_utf8(&note[..text_end]).unwrap().to_owned();
+    let resign = |t: &str| {
+        let n = World::note(&w.signer, SignatureKind::SealRecord, t);
+        SealRecord::from_parts(&n, record.tokens())
+    };
+    let first_hash = BASE64_STANDARD.encode(record.token_hashes()[0]);
+    for (what, t) in [
+        ("root", text.replace(&root, &noncanonical(&root))),
+        (
+            "token hash",
+            text.replace(&first_hash, &noncanonical(&first_hash)),
+        ),
+    ] {
+        assert!(
+            matches!(resign(&t), Err(SealError::Malformed(_))),
+            "note {what}"
+        );
+    }
+    // A CR in the note: signed_note refuses to make a note whose text has one, and a record
+    // carrying one (spliced into the signed bytes, in the text or before the signature line)
+    // doesn't parse.
+    for t in [
+        text.replacen("\n3\n", "\n3\r\n", 1),
+        text.replacen("rpl-seal/v1\n", "rpl-seal/v1\r\n", 1),
+    ] {
+        assert!(Note::new(t.as_bytes(), &[]).is_err());
+    }
+    for (what, from, to) in [
+        ("size", &b"\n3\n"[..], &b"\n3\r\n"[..]),
+        ("version", b"rpl-seal/v1\n", b"rpl-seal/v1\r\n"),
+        (
+            "blank line",
+            "\n\n\u{2014}".as_bytes(),
+            "\n\r\n\u{2014}".as_bytes(),
+        ),
+    ] {
+        let spliced = replace(note, from, to);
+        assert!(
+            SealRecord::from_parts(&spliced, record.tokens()).is_err(),
+            "note {what}"
+        );
+        let mut whole = bytes[..bytes.len() - note.len()].to_vec();
+        whole.extend_from_slice(&spliced);
+        assert!(
+            SealRecord::from_bytes(&whole).is_err(),
+            "record, note {what}"
+        );
+    }
+    // The canonical record still parses.
+    assert_eq!(SealRecord::from_bytes(&bytes).unwrap(), record);
+}
+
+/// O3 (`committed_before`) and the replacement case (`receipt_status_with_leaf`) on a counted
+/// seal: both take the counted record's times.
+#[test]
+fn o3_and_replacement_on_a_counted_seal() {
+    // O3: committed before `deadline` when T_late + 999 + margin < deadline; T_late is the
+    // counted record's latest time, not a later duplicate's.
+    let mut w = World::new();
+    let first = w.record(3, &[("a", 10), ("b", 20), ("c", 30)]);
+    let late_dup = w.record(3, &[("a", 900), ("b", 900), ("c", 900)]);
+    w.append(&first);
+    w.append(&late_dup);
+    w.log.append(b"cover");
+    let (_, alarms, counted) = scan(&w);
+    assert_eq!(alarms.len(), 1);
+    let seal = &counted[0];
+    let t_late = (T0 + 30) * 1000;
+    assert_eq!(latest_time(seal), Some(t_late));
+    assert_eq!(committed_before(seal, t_late + 1000, 0), Some(true));
+    assert_eq!(committed_before(seal, t_late + 999, 0), Some(false));
+    assert_eq!(committed_before(seal, t_late + 1000, 1), Some(false));
+    assert_eq!(committed_before(seal, t_late + 1001, 1), Some(true));
+
+    // Replacement: a receipt for entry 5 (deadline T0 + 60 s), and a log that holds another
+    // entry at 5. A counted seal of size 6 whose times are well before the deadline proves the
+    // replacement at once; the receipted entry itself proves inclusion.
+    let check = |held: &[u8]| {
+        let mut w = World::new();
+        let receipted = b"receipted entry";
+        assert_eq!(w.log.append(held), 5);
+        let leaf = record_hash(receipted);
+        let note = BatchTree::new(&[leaf])
+            .unwrap()
+            .batch(ORIGIN, 5, T0 * 1000, (T0 + 60) * 1000)
+            .sign(&w.signer)
+            .unwrap();
+        let receipt = Receipt::open(&note, 5, leaf, &[], &w.policy).unwrap();
+        let seal = w.append_and_count(&w.record(6, &[("a", 1), ("b", 2), ("c", 3)]));
+        let proof = w.log.inclusion_proof(5, 6).unwrap();
+        let held_leaf = record_hash(held);
+        (
+            receipt_status_with_leaf(&receipt, &seal, None, Some((&held_leaf, &proof)), 0, 0),
+            receipt_status(&receipt, &seal, None, 0, 0),
+            // A held leaf whose proof doesn't verify is ignored.
+            receipt_status_with_leaf(&receipt, &seal, None, Some((&held_leaf, &[])), 0, 0),
+        )
+    };
+    assert_eq!(
+        check(b"another entry"),
+        (
+            ReceiptStatus::Overdue,
+            ReceiptStatus::Pending,
+            ReceiptStatus::Pending
+        )
+    );
+    assert_eq!(
+        check(b"receipted entry"),
+        (
+            ReceiptStatus::Included,
+            ReceiptStatus::Pending,
+            ReceiptStatus::Pending
+        )
     );
 }

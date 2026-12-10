@@ -338,13 +338,17 @@ impl TileSet {
     /// # Errors
     ///
     /// [`TileError::MissingTile`] if a needed tile isn't in the set,
-    /// [`TileError::InconsistentRoot`] if the tiles don't hash to `cp.root`,
-    /// [`TileError::InvalidRange`] if `size > cp.size`, or [`TileError::Tlog`].
+    /// [`TileError::InconsistentRoot`] if the tiles don't hash to `cp.root` (or `cp` is empty
+    /// with a root other than [`EMPTY_HASH`]), [`TileError::InvalidRange`] if `size > cp.size`,
+    /// or [`TileError::Tlog`].
     pub fn root_at(&self, cp: &Checkpoint, size: u64) -> Result<Hash, TileError> {
         if size > cp.size {
             return Err(TileError::InvalidRange);
         }
         stored_hash_count(cp.size)?;
+        if cp.size == 0 && cp.root != EMPTY_HASH {
+            return Err(TileError::InconsistentRoot);
+        }
         if size == cp.size {
             return Ok(cp.root);
         }

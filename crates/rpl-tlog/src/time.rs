@@ -11,10 +11,11 @@
 //!   before `T_late + 1 s` on that honest attester's clock. A faulty attester can only push
 //!   `T_late` later, which makes [`committed_before`] fail: a liveness cost, never a safety one.
 //! - **`T_ckpt`** ([`checkpoint_time`]) is the median: the **lower middle** element
-//!   `t_{⌊(m−1)/2⌋}` of the sorted times `t_0 ≤ … ≤ t_{m−1}` (SPEC §7.2; to be pinned by O23's Lean
-//!   proof, which follows). With `f` faulty attesters and `2f < k ≤ m`, it
-//!   lies between the smallest and largest honest time ([`lower_median`] says why; the tests check
-//!   it exhaustively for small `m`). O9a judges overdue receipts on it
+//!   `t_{⌊(m−1)/2⌋}` of the sorted times `t_0 ≤ … ≤ t_{m−1}` (SPEC §7.2). With `f` faulty
+//!   attesters and `2f < k ≤ m`, it lies between the smallest and largest honest time: O23,
+//!   proved in Lean (`lean/ProvenanceLedger/Time.lean`: `O23_ckpt`, with `O23_late` for
+//!   `T_late`, and `tCkpt_eq_lowerMedian`, which shows the proof's `T_ckpt` is this lower median).
+//!   [`lower_median`] says why, and the tests check it exhaustively for small `m`. O9a judges overdue receipts on it
 //!   ([`crate::receipt_status`], D54).
 //!
 //! Every function returns `None` for a checkpoint with no attestations (for example one opened

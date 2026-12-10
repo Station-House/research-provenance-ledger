@@ -30,9 +30,11 @@
 //! **Which records count.** Scanning valid seal records in log order, the first for a size is the
 //! one that counts, and each must name a size strictly larger than every earlier valid record's
 //! ([`SealScanner`]). **`S` is a seal exactly when its record counts**, so relying parties scan
-//! the log's seal records in log order against a trusted checkpoint `M` (a verifier and a mirror
-//! already hold the tiles: [`SealScanner::scan_tiles`]) and take a seal's times only from the
-//! scan's [`SealAttestedCheckpoint`]. [`SealRecord::verify`] checks one record's validity and
+//! the log in order against a trusted checkpoint `M`, reading **every** entry from leaf 0 (the
+//! genesis) with no gaps, each authenticated against `M` (a verifier and a mirror already hold
+//! the tiles: [`SealScanner::scan_tiles`]), and take a seal's times only from the scan's
+//! [`SealAttestedCheckpoint`]. The tree has no index of its seal records: only an authenticated
+//! read of every earlier leaf shows that no earlier record for the size exists. [`SealRecord::verify`] checks one record's validity and
 //! finality but returns a [`VerifiedSealRecord`], which has no [`crate::time::AttestedTimes`]:
 //! two valid records for one `S` carry different tokens, and parties that each took "a" valid
 //! record could reach different O3 or O9a verdicts. Agreement needs the counted one.
@@ -310,14 +312,19 @@ pub enum SealError {
         /// `P_k_tsa`.
         need: usize,
     },
-    /// A scanner was fed an entry at or before one it already saw.
-    #[error("entry {leaf_index} is not after entry {previous}")]
+    /// A scanner was fed an entry other than the next one: a scan observes every entry, from
+    /// leaf 0, contiguously.
+    #[error("entry {leaf_index} observed where entry {expected} was expected")]
     OutOfOrder {
         /// The entry's leaf index.
         leaf_index: LeafIndex,
-        /// The last leaf index observed.
-        previous: LeafIndex,
+        /// The leaf index the scan needs next (0 for a new scanner).
+        expected: LeafIndex,
     },
+    /// Leaf 0 of the trusted checkpoint's tree isn't the log's genesis (SPEC §7.8): the tree
+    /// isn't this log's.
+    #[error("leaf 0 is not the log's genesis")]
+    GenesisMismatch,
     /// A scanner needed the log's root at a seal's size and wasn't given one its proof proves.
     #[error("the log's root at the sealed size is missing or not proven")]
     InvalidLogRoot,
@@ -510,6 +517,56 @@ fn decimal_len(n: u64) -> usize {
     n.checked_ilog10().map_or(1, |d| d as usize + 1)
 }
 
+/// A token-hash line of the note: 44 base64 characters and a newline.
+const HASH_LINE_LEN: usize = 45;
+
+/// The length of the canonical checkpoint text `<origin>\n<size>\n<base64 root>\n`.
+fn checkpoint_text_len(cp: &Checkpoint) -> usize {
+    cp.origin
+        .len()
+        .saturating_add(1)
+        .saturating_add(decimal_len(cp.size))
+        .saturating_add(1)
+        .saturating_add(HASH_LINE_LEN)
+}
+
+/// The length of what [`push_lengths`] writes: the count line, one line per token length, and
+/// the empty line.
+fn lengths_len(tokens: &[Vec<u8>]) -> usize {
+    tokens.iter().fold(
+        decimal_len(tokens.len() as u64).saturating_add(2),
+        |acc, t| {
+            acc.saturating_add(decimal_len(t.len() as u64))
+                .saturating_add(1)
+        },
+    )
+}
+
+/// The tokens' total length.
+fn tokens_len(tokens: &[Vec<u8>]) -> usize {
+    tokens.iter().fold(0, |acc, t| acc.saturating_add(t.len()))
+}
+
+/// The length of the `rpl-seal/v1` note text for `cp` with `n` token hashes.
+fn note_text_len(cp: &Checkpoint, n: usize) -> usize {
+    (SEAL_NOTE_VERSION.len() + 1)
+        .saturating_add(checkpoint_text_len(cp))
+        .saturating_add(decimal_len(n as u64))
+        .saturating_add(1)
+        .saturating_add(n.saturating_mul(HASH_LINE_LEN))
+}
+
+fn too_large(len: usize) -> Result<(), SealError> {
+    if len > MAX_SEAL_RECORD_LEN {
+        Err(SealError::TooLarge {
+            len,
+            max: MAX_SEAL_RECORD_LEN,
+        })
+    } else {
+        Ok(())
+    }
+}
+
 /// `S`'s checkpoint and its tokens, as the operator hands them to the sequencer (`POST /seal`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealRequest {
@@ -531,21 +588,21 @@ impl SealRequest {
         checkpoint_shape(&self.checkpoint)?;
         tokens_shape(&self.tokens)?;
         let cp = &self.checkpoint;
-        let mut out = format!(
-            "{SEAL_REQUEST_VERSION}\n{}",
-            rpl_tsa::checkpoint_text(&cp.origin, cp.size, &cp.root.0)
-        )
-        .into_bytes();
+        // The length, checked before anything is allocated.
+        let len = (SEAL_REQUEST_VERSION.len() + 1)
+            .saturating_add(checkpoint_text_len(cp))
+            .saturating_add(lengths_len(&self.tokens))
+            .saturating_add(tokens_len(&self.tokens));
+        too_large(len)?;
+        let mut out = Vec::with_capacity(len);
+        out.extend_from_slice(SEAL_REQUEST_VERSION.as_bytes());
+        out.push(b'\n');
+        out.extend_from_slice(rpl_tsa::checkpoint_text(&cp.origin, cp.size, &cp.root.0).as_bytes());
         push_lengths(&mut out, &self.tokens);
         for t in &self.tokens {
             out.extend_from_slice(t);
         }
-        if out.len() > MAX_SEAL_RECORD_LEN {
-            return Err(SealError::TooLarge {
-                len: out.len(),
-                max: MAX_SEAL_RECORD_LEN,
-            });
-        }
+        debug_assert_eq!(out.len(), len);
         Ok(out)
     }
 
@@ -556,12 +613,7 @@ impl SealRequest {
     /// [`SealError::TooLarge`] for more than [`MAX_SEAL_RECORD_LEN`] bytes, or
     /// [`SealError::Malformed`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SealError> {
-        if bytes.len() > MAX_SEAL_RECORD_LEN {
-            return Err(SealError::TooLarge {
-                len: bytes.len(),
-                max: MAX_SEAL_RECORD_LEN,
-            });
-        }
+        too_large(bytes.len())?;
         let mut lines = Lines { rest: bytes };
         if lines.next("request version")? != SEAL_REQUEST_VERSION.as_bytes() {
             return Err(SealError::Malformed("request version"));
@@ -585,23 +637,25 @@ impl SealRequest {
 
     /// The exact length of the seal record this request becomes when signed by a key of `alg`
     /// (every composite signature of one algorithm has the same length), so a sequencer can
-    /// refuse an oversize record before signing.
+    /// refuse an oversize record before signing. Computed from the lengths alone (no token is
+    /// hashed), saturating at `usize::MAX`.
     #[must_use]
     pub fn record_len(&self, alg: Algorithm) -> usize {
-        let header: usize = SEAL_RECORD_MAGIC.len()
-            + decimal_len(self.tokens.len() as u64)
-            + 1
-            + self
-                .tokens
-                .iter()
-                .map(|t| decimal_len(t.len() as u64) + 1)
-                .sum::<usize>()
-            + 1;
-        let tokens: usize = self.tokens.iter().map(Vec::len).sum();
-        let text = self.note_text().len();
+        let origin = self.checkpoint.origin.len();
         // "— " (U+2014 is three bytes, then a space), the name, a space, base64(key ID ‖ sig), "\n".
-        let line = 4 + self.checkpoint.origin.len() + 1 + b64_len(4 + alg.signature_len()) + 1;
-        header + tokens + text + 1 + line
+        let line = origin
+            .saturating_add(4 + 1 + 1)
+            .saturating_add(b64_len(4 + alg.signature_len()));
+        [
+            SEAL_RECORD_MAGIC.len(),
+            lengths_len(&self.tokens),
+            tokens_len(&self.tokens),
+            note_text_len(&self.checkpoint, self.tokens.len()),
+            1,
+            line,
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
     }
 
     /// Signs this request into a seal record with the log's `signer` (kind 3). This is the
@@ -622,12 +676,7 @@ impl SealRequest {
             });
         }
         let len = self.record_len(signer.public_key().algorithm());
-        if len > MAX_SEAL_RECORD_LEN {
-            return Err(SealError::TooLarge {
-                len,
-                max: MAX_SEAL_RECORD_LEN,
-            });
-        }
+        too_large(len)?;
         let text = self.note_text();
         let line = signer
             .sign_line(SignatureKind::SealRecord, text.as_bytes())
@@ -765,7 +814,15 @@ impl SealRecord {
     /// note's; [`SealError::TooLarge`] if the record exceeds [`MAX_SEAL_RECORD_LEN`].
     pub fn from_parts(note: &[u8], tokens: &[Vec<u8>]) -> Result<Self, SealError> {
         tokens_shape(tokens)?;
-        let mut bytes = SEAL_RECORD_MAGIC.to_vec();
+        // The length, checked before anything is allocated.
+        let len = SEAL_RECORD_MAGIC
+            .len()
+            .saturating_add(lengths_len(tokens))
+            .saturating_add(tokens_len(tokens))
+            .saturating_add(note.len());
+        too_large(len)?;
+        let mut bytes = Vec::with_capacity(len);
+        bytes.extend_from_slice(SEAL_RECORD_MAGIC);
         push_lengths(&mut bytes, tokens);
         for t in tokens {
             bytes.extend_from_slice(t);
@@ -782,12 +839,7 @@ impl SealRecord {
     /// [`SealError::TooLarge`] for more than [`MAX_SEAL_RECORD_LEN`] bytes, or
     /// [`SealError::Malformed`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SealError> {
-        if bytes.len() > MAX_SEAL_RECORD_LEN {
-            return Err(SealError::TooLarge {
-                len: bytes.len(),
-                max: MAX_SEAL_RECORD_LEN,
-            });
-        }
+        too_large(bytes.len())?;
         let body = bytes
             .strip_prefix(SEAL_RECORD_MAGIC)
             .ok_or(SealError::Malformed("record magic"))?;
@@ -1002,6 +1054,15 @@ fn trusted_head<'a>(
     Ok(mirrored.checkpoint())
 }
 
+/// Leaf 0 is the log's genesis (SPEC §7.8).
+fn check_genesis(policy: &WitnessPolicy, entry: &[u8]) -> Result<(), SealError> {
+    if record_hash(entry) == *policy.genesis_pin() {
+        Ok(())
+    } else {
+        Err(SealError::GenesisMismatch)
+    }
+}
+
 /// `leaf_index < size(head)` and the inclusion proof of `leaf` at `leaf_index` in `head`.
 fn check_covered(
     head: &Checkpoint,
@@ -1030,9 +1091,10 @@ struct Counted {
 }
 
 /// A seal record that is **valid** and **final** at its leaf index ([`SealRecord::verify`]):
-/// `S`'s checkpoint and the attestations its tokens make (the first valid token per authority).
+/// `S`'s checkpoint and the authorities its tokens attest by (the first valid token per
+/// authority).
 ///
-/// It does **not** implement [`AttestedTimes`], so it can't be passed to
+/// It does **not** implement [`AttestedTimes`], and it exposes no token times, so it can't be passed to
 /// [`crate::checkpoint_time`] or [`crate::receipt_status`]: whether it **counts** for `S` needs
 /// the log-order scan ([`SealScanner`], whose [`SealAttestedCheckpoint`]s do). There is no way to
 /// turn one into the other outside the scan.
@@ -1077,11 +1139,19 @@ impl VerifiedSealRecord {
         Hash(self.record_hash)
     }
 
-    /// The attestations: the first valid token per authority, in the order their authorities
-    /// first verified.
+    /// The names of the authorities that met rule 5 (the first valid token per authority), in
+    /// the order they first verified.
+    ///
+    /// Deliberately names only: this record hasn't been shown to **count** (it may be a later
+    /// duplicate of the one that does), so its tokens' times must not be used for `T_ckpt`,
+    /// `T_late`, O3 or O9a. The attestations and their times are on the scan's
+    /// [`SealAttestedCheckpoint`] ([`SealAttestedCheckpoint::attestations`]).
     #[must_use]
-    pub fn attestations(&self) -> &[TimeAttestation] {
-        &self.attestations
+    pub fn authorities(&self) -> Vec<&str> {
+        self.attestations
+            .iter()
+            .map(|a| a.authority_name.as_str())
+            .collect()
     }
 
     /// The tokens that were ignored as invalid, by index, with why (valid tokens of an authority
@@ -1089,15 +1159,6 @@ impl VerifiedSealRecord {
     #[must_use]
     pub fn ignored_tokens(&self) -> &[(usize, TsaError)] {
         &self.ignored_tokens
-    }
-
-    /// The attested `genTime`s by authority name.
-    #[must_use]
-    pub fn times_by_authority(&self) -> BTreeMap<&str, UnixMillis> {
-        self.attestations
-            .iter()
-            .map(|a| (a.authority_name.as_str(), a.gen_time_ms))
-            .collect()
     }
 }
 
@@ -1132,7 +1193,8 @@ impl SealAttestedCheckpoint {
         self.0.leaf_index
     }
 
-    /// The counted attestations (see [`VerifiedSealRecord::attestations`]).
+    /// The counted attestations: the first valid token per authority, in the order their
+    /// authorities first verified.
     #[must_use]
     pub fn attestations(&self) -> &[TimeAttestation] {
         &self.0.attestations
@@ -1141,7 +1203,11 @@ impl SealAttestedCheckpoint {
     /// The counted `genTime`s by authority name.
     #[must_use]
     pub fn times_by_authority(&self) -> BTreeMap<&str, UnixMillis> {
-        self.0.times_by_authority()
+        self.0
+            .attestations
+            .iter()
+            .map(|a| (a.authority_name.as_str(), a.gen_time_ms))
+            .collect()
     }
 }
 
@@ -1261,7 +1327,8 @@ pub enum SealAlarm {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SealVerdict {
-    /// The entry doesn't start with [`SEAL_RECORD_MAGIC`].
+    /// The entry isn't a seal record: the genesis at leaf 0, or an entry that doesn't start with
+    /// [`SEAL_RECORD_MAGIC`].
     NotASealRecord,
     /// A valid record that counts: the first valid one for its size, larger than every earlier
     /// valid record's.
@@ -1279,16 +1346,21 @@ pub enum SealVerdict {
 /// counts, each must name a size strictly larger than every earlier valid record's, and
 /// misbehaviour raises a [`SealAlarm`].
 ///
-/// Every entry is checked against one trusted checkpoint `M` (opened under the policy and
-/// checked against the mirror) that covers it. The caller must feed **every** entry that starts
-/// with [`SEAL_RECORD_MAGIC`] (feeding all entries is fine), in increasing leaf-index order:
-/// a skipped record can change which record counts. [`SealScanner::scan_tiles`] reads them all
-/// from tiles, which makes the scan complete by construction.
+/// The scan is against one trusted checkpoint `M` (opened under the policy and checked against
+/// the mirror) and reads **every** entry of `M`'s tree from leaf 0, contiguously, each
+/// authenticated against `M`: leaf 0 must be the log's genesis, and every entry, seal record or
+/// not, must come with its inclusion proof in `M`. A tree has no index of its seal records, so
+/// only an authenticated read of every earlier leaf shows that no earlier record exists; a
+/// skipped or substituted entry could change which record counts. [`SealScanner::observe`]
+/// enforces this one entry at a time, and [`SealScanner::scan_tiles`] reads the whole tree from
+/// tiles. Either way a [`SealAttestedCheckpoint`] exists only for a record whose every
+/// predecessor has been read and authenticated.
 #[derive(Debug)]
 pub struct SealScanner<'p> {
     policy: &'p WitnessPolicy,
     head: Checkpoint,
-    last: Option<LeafIndex>,
+    /// The entries observed so far are exactly `0..next`.
+    next: LeafIndex,
     floor: u64,
     counted_at: BTreeMap<u64, LeafIndex>,
     counted: Vec<SealAttestedCheckpoint>,
@@ -1309,7 +1381,7 @@ impl<'p> SealScanner<'p> {
         Ok(Self {
             policy,
             head,
-            last: None,
+            next: 0,
             floor: 0,
             counted_at: BTreeMap::new(),
             counted: Vec::new(),
@@ -1318,7 +1390,11 @@ impl<'p> SealScanner<'p> {
     }
 
     /// Observes the entry `entry` at `leaf_index`, with its inclusion proof in the trusted
-    /// checkpoint `M`.
+    /// checkpoint `M`. Entries are observed in order from leaf 0, with no gaps: `leaf_index`
+    /// must be [`SealScanner::observed`]. Every entry's inclusion proof is checked before
+    /// anything else is looked at, and leaf 0 must be the log's genesis
+    /// ([`WitnessPolicy::genesis_pin`]). After an error nothing has changed, so the entry can be
+    /// observed again with the right proofs.
     ///
     /// If the entry is a seal record signed with kind 3 by the log key, with `0 < size(S) ≤
     /// leaf_index`, the scan needs **the log's own root** at `size(S)` to tell a consistent seal
@@ -1330,10 +1406,11 @@ impl<'p> SealScanner<'p> {
     ///
     /// # Errors
     ///
-    /// [`SealError::OutOfOrder`] if `leaf_index` isn't after the last observed entry;
-    /// [`SealError::NotCovered`] or [`SealError::InvalidInclusion`] if an entry that starts with
-    /// the magic isn't proven at `leaf_index` in `M`; [`SealError::InvalidLogRoot`] if
-    /// `log_root` is needed and missing, for another size, or not proven by its proof. These
+    /// [`SealError::OutOfOrder`] if `leaf_index` isn't the next entry (0 first);
+    /// [`SealError::NotCovered`] or [`SealError::InvalidInclusion`] if the entry isn't proven at
+    /// `leaf_index` in `M`; [`SealError::GenesisMismatch`] if leaf 0 isn't the log's genesis
+    /// (the tree isn't this log's); [`SealError::InvalidLogRoot`] if `log_root` is needed and
+    /// missing, for another size, or not proven by its proof. Apart from `GenesisMismatch`, these
     /// are the caller's mistakes, not verdicts.
     pub fn observe(
         &mut self,
@@ -1342,12 +1419,29 @@ impl<'p> SealScanner<'p> {
         inclusion: &[Hash],
         log_root: Option<(Hash, &[Hash])>,
     ) -> Result<SealVerdict, SealError> {
-        self.check_order(leaf_index)?;
-        if !entry.starts_with(SEAL_RECORD_MAGIC) {
-            self.last = Some(leaf_index);
+        if leaf_index != self.next {
+            return Err(SealError::OutOfOrder {
+                leaf_index,
+                expected: self.next,
+            });
+        }
+        // Every entry, seal record or not, is authenticated against M first: a substituted
+        // entry or an index beyond M fails here.
+        check_covered(&self.head, leaf_index, &record_hash(entry), inclusion)?;
+        // leaf_index < size(M) ≤ u64::MAX, so this never fails.
+        let next = leaf_index.checked_add(1).ok_or(SealError::NotCovered {
+            leaf_index,
+            size: self.head.size,
+        })?;
+        if leaf_index == 0 {
+            check_genesis(self.policy, entry)?;
+            self.next = next;
             return Ok(SealVerdict::NotASealRecord);
         }
-        check_covered(&self.head, leaf_index, &record_hash(entry), inclusion)?;
+        if !entry.starts_with(SEAL_RECORD_MAGIC) {
+            self.next = next;
+            return Ok(SealVerdict::NotASealRecord);
+        }
         let head = self.head.clone();
         let verdict = self.judge(leaf_index, entry, |size| {
             let (root, proof) = log_root.ok_or(SealError::InvalidLogRoot)?;
@@ -1361,18 +1455,16 @@ impl<'p> SealScanner<'p> {
             }
             Ok(root)
         })?;
-        self.last = Some(leaf_index);
+        self.next = next;
         Ok(verdict)
     }
 
-    fn check_order(&self, leaf_index: LeafIndex) -> Result<(), SealError> {
-        match self.last {
-            Some(previous) if leaf_index <= previous => Err(SealError::OutOfOrder {
-                leaf_index,
-                previous,
-            }),
-            _ => Ok(()),
-        }
+    /// How many entries have been observed: the scan has read and authenticated exactly the
+    /// leaves `0..observed()`, and the next entry to observe is `observed()`. The scan is
+    /// complete for `M` when this is `size(M)`.
+    #[must_use]
+    pub fn observed(&self) -> LeafIndex {
+        self.next
     }
 
     /// The verdict on a seal record already proven at `leaf_index` in the trusted checkpoint;
@@ -1511,9 +1603,9 @@ impl<'p> SealScanner<'p> {
     }
 
     /// Scans every entry of the trusted checkpoint `mirrored` from `tiles`: the entries are read
-    /// and checked against its root ([`TileSet::entries`]), so the scan is complete, and the
-    /// log's root at each seal record's size is computed from the hash tiles
-    /// ([`TileSet::root_at`]).
+    /// and checked against its root ([`TileSet::entries`]), so the scan is complete, leaf 0 must
+    /// be the log's genesis, and the log's root at each seal record's size is computed from the
+    /// hash tiles ([`TileSet::root_at`]).
     ///
     /// The caller fetches the entry bundles and hash tiles for the whole tree
     /// ([`crate::tiles::entry_tiles`]`(0..size, size)`) and, for each seal record, the tiles of
@@ -1522,8 +1614,9 @@ impl<'p> SealScanner<'p> {
     ///
     /// # Errors
     ///
-    /// [`ScanError::Seal`] as [`SealScanner::new`], or [`ScanError::Tile`] if a tile is
-    /// missing or the tiles are inconsistent with `mirrored`.
+    /// [`ScanError::Seal`] as [`SealScanner::new`] or with [`SealError::GenesisMismatch`] if
+    /// leaf 0 isn't the log's genesis, or [`ScanError::Tile`] if a tile is missing or the tiles
+    /// are inconsistent with `mirrored`.
     pub fn scan_tiles(
         policy: &'p WitnessPolicy,
         mirrored: &CosignedCheckpoint,
@@ -1535,12 +1628,13 @@ impl<'p> SealScanner<'p> {
             return Ok(scanner);
         }
         let entries = tiles.entries(&head, 0..head.size)?;
-        for (index, entry) in (0u64..).zip(&entries) {
+        check_genesis(policy, entries.first().map_or(&[][..], Vec::as_slice))?;
+        for (index, entry) in (0u64..).zip(&entries).skip(1) {
             if entry.starts_with(SEAL_RECORD_MAGIC) {
                 scanner.judge(index, entry, |size| tiles.root_at(&head, size))?;
             }
-            scanner.last = Some(index);
         }
+        scanner.next = head.size;
         Ok(scanner)
     }
 }

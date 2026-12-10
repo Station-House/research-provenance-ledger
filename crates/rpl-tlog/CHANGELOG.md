@@ -25,10 +25,15 @@ already `#[non_exhaustive]`, so its new variant isn't a breaking change).
     hashes, at least `P_k_tsa` authorities taking the first valid token per authority) and
     finality (a trusted checkpoint `M` covering the record, with the record's inclusion proof
     and the consistency proof from `S` to `M`; no full tree). It returns a
-    `VerifiedSealRecord`, which deliberately does **not** implement `AttestedTimes`: `S` is a
-    seal only when its record counts, which only the log-order scan can decide;
+    `VerifiedSealRecord`, which deliberately does **not** implement `AttestedTimes` and exposes
+    no token times (only the names of the authorities that met the rule, `authorities()`): `S`
+    is a seal only when its record counts, which only the log-order scan can decide;
   - `SealScanner` (with `scan_tiles`): the log-order scan deciding which records count (the
-    first valid record per size, sizes strictly increasing). Its counted seals,
+    first valid record per size, sizes strictly increasing). It reads **every** entry of a
+    trusted checkpoint `M`'s tree from leaf 0, contiguously, each authenticated against `M`
+    (`observe` takes every entry's inclusion proof, refuses a gap or a repeat with
+    `SealError::OutOfOrder`, and `observed()` says how far it has read), and leaf 0 must be the
+    log's genesis (`SealError::GenesisMismatch`, also from `scan_tiles`). Its counted seals,
     `SealAttestedCheckpoint` (made only by the scan), implement `AttestedTimes` with the counted
     tokens' `genTime`s (one per authority), so `checkpoint_time`, `latest_time`,
     `committed_before` and `receipt_status` work on them unchanged. Relying parties scan seal
@@ -45,7 +50,8 @@ already `#[non_exhaustive]`, so its new variant isn't a breaking change).
     `add-entry` refuses, so only `/seal` appends seal records.
 - `SignatureKind::SealRecord` (kind 3); `WitnessPolicy` verifies kind-3 notes.
 - `tiles::root_tiles(size, tree_size)` and `TileSet::root_at(cp, size)`: the log's root at an
-  earlier size, from hash tiles authenticated against a checkpoint.
+  earlier size, from hash tiles authenticated against a checkpoint (an empty checkpoint must
+  have the empty root).
 - `api::SEAL_PATH` (`"seal"`).
 - TEST-ONLY: the fixture authorities `tests/fixtures/tsa` (P-384 certificates and their committed
   private keys, with `gen.sh`), the token builder `tests/common/tsa.rs`, and the example
@@ -54,12 +60,18 @@ already `#[non_exhaustive]`, so its new variant isn't a breaking change).
 
 ### Migration
 
-None needed. To use seal records: a verifier in the timestamp-authority phase scans the log's
-seal records with `SealScanner` (or verifies one with `SealRecord::verify` and a covering
+None needed. To use seal records: a verifier in the timestamp-authority phase scans the log
+with `SealScanner`, every entry from leaf 0 (or verifies one with `SealRecord::verify` and a covering
 checkpoint, which shows validity and finality only), and passes the scan's counted
 `SealAttestedCheckpoint` wherever a witnessed `CosignedCheckpoint` went before
 (`checkpoint_time`, `receipt_status`, …). A sequencer refuses
 `add-entry` bodies for which `seal::is_reserved_entry` holds.
+
+### Documentation
+
+- `time`: `T_ckpt`'s bound (O23) is now proved in Lean (`lean/ProvenanceLedger/Time.lean`:
+  `O23_ckpt`, `O23_late`, and `tCkpt_eq_lowerMedian`, which ties the proof's `T_ckpt` to
+  `lower_median`).
 
 ### Not in this release
 

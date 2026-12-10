@@ -645,7 +645,7 @@ async fn verify_seal(
         .expect("the seal record verifies");
     // Valid and final, with three authorities; its times count only once the scan counts it
     // (later_seal_and_scan).
-    assert_eq!(seal.attestations().len(), 3);
+    assert_eq!(seal.authorities().len(), 3);
     println!(
         "seal record {index} is valid and final against a checkpoint of size {}: 3 authorities",
         head.size
