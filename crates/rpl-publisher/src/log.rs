@@ -65,8 +65,11 @@ fn tile_cap(path: &str) -> usize {
     }
 }
 
-/// A [`TileError`] from tiles the log served and the caller fetched: every one of them is the
-/// log's tiles failing its own signed root (or a planning bug), so it's a safety stop.
+/// A [`TileError`] from tiles the log served and the caller fetched. A tile that doesn't
+/// authenticate against the signed root ([`TileError::InconsistentRoot`]) or a malformed entry
+/// bundle is a read fault, no evidence about the log (any party on the path can corrupt a tile):
+/// [`crate::ErrorClass::Transient`]. Anything else is a planning bug: a safety stop
+/// ([`PublishError::class`]).
 fn tile_error(e: TileError) -> PublishError {
     PublishError::Tiles(e)
 }
@@ -160,12 +163,15 @@ impl<'a, H: Http, C: Clock> LogClient<'a, H, C> {
     }
 
     /// The consistency proof from `old` to `new`, computed from `new`'s tiles (each checked
-    /// against `new`'s signed root) and checked again with [`verify_extends`].
+    /// against `new`'s signed root, [`TileSet::prove_consistency`]) and checked again with
+    /// [`verify_extends`].
     ///
     /// # Errors
     ///
     /// [`PublishError::Rollback`] if `new` is smaller, [`PublishError::Inconsistent`] if no proof
-    /// exists (a fork, or tiles that don't match `new`'s root).
+    /// exists (a fork: tiles authenticated against `new`'s root show another root at `old`'s
+    /// size, or different origins), [`PublishError::Tiles`] if a tile doesn't authenticate
+    /// against `new`'s root (a read fault, no verdict: transient) or can't be planned.
     pub(crate) async fn prove_extends(
         &self,
         old: &Checkpoint,
@@ -187,9 +193,11 @@ impl<'a, H: Http, C: Clock> LogClient<'a, H, C> {
         }
         let paths = consistency_tiles(old.size, new.size).map_err(tile_error)?;
         self.fetch_tiles(set, paths).await?;
-        let proof = match set.consistency_proof(old, new) {
-            Ok(p) => p,
-            Err(TileError::InconsistentRoot) => return Err(inconsistent()),
+        // Only authenticated tiles give a verdict: a tile that doesn't authenticate against
+        // `new.root` is `Err(InconsistentRoot)`, a read fault, never `Inconsistent`.
+        let proof = match set.prove_consistency(old, new) {
+            Ok(Some(p)) => p,
+            Ok(None) => return Err(inconsistent()),
             Err(e) => return Err(tile_error(e)),
         };
         if !verify_extends(old, new, &proof) {

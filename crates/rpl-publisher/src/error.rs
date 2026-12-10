@@ -13,8 +13,9 @@ use crate::{config::ConfigError, io::HttpError, tokens::TokenError};
 pub enum ErrorClass {
     /// The configuration (an option out of range): nothing was read or sent. Exit code 1.
     Config,
-    /// Something transient (the network, an authority, the log's availability): nothing unsafe
-    /// happened, and the next scheduled run tries again. Exit code 2.
+    /// Something transient (the network, an authority, the log's availability, a tile that
+    /// doesn't authenticate against the log's signed root): nothing unsafe happened, and the
+    /// next scheduled run tries again. Exit code 2.
     Transient,
     /// The sequencer refused the seal request (`409`, `422`, `401`, …) or the nudge: reported,
     /// not retried beyond the one floor recovery ([`crate::seal_once`]). A `409` is expected now
@@ -132,8 +133,9 @@ pub enum PublishError {
         /// What the log served.
         served: Box<Checkpoint>,
     },
-    /// No consistency proof from `old` to `new` (from `new`'s tiles): a fork, or tiles that
-    /// don't match `new`'s signed root.
+    /// No consistency proof from `old` to `new`: a fork. Tiles authenticated against `new`'s
+    /// signed root show another root at `old`'s size (or the two name different logs). A tile
+    /// that doesn't authenticate is [`PublishError::Tiles`] instead, never this.
     #[error("size {} (root mismatch) is not a prefix of size {}", .old.size, .new.size)]
     Inconsistent {
         /// The older checkpoint (the mirror's head, or the sealed checkpoint).
@@ -141,7 +143,12 @@ pub enum PublishError {
         /// The newer.
         new: Box<Checkpoint>,
     },
-    /// The log's tiles are inconsistent with its signed checkpoint, or malformed.
+    /// A tile the log served doesn't authenticate against its signed checkpoint
+    /// ([`TileError::InconsistentRoot`]) or is a malformed entry bundle
+    /// ([`TileError::MalformedBundle`]): a read fault from any party on the path, no evidence
+    /// about the log, so [`ErrorClass::Transient`]. Any other tile error (a tile still missing
+    /// after it was fetched, an invalid range, a `tlog` error) is a planning bug and
+    /// [`ErrorClass::Safety`].
     #[error("tiles: {0}")]
     Tiles(TileError),
     /// The seal scan failed (for example, leaf 0 isn't the genesis).
@@ -221,7 +228,10 @@ impl PublishError {
             | Self::LogStatus { .. }
             | Self::Tokens(_)
             | Self::NotCovered { .. }
-            | Self::FloorNotPassed { .. } => ErrorClass::Transient,
+            | Self::FloorNotPassed { .. }
+            | Self::Tiles(TileError::InconsistentRoot | TileError::MalformedBundle) => {
+                ErrorClass::Transient
+            }
             Self::SealRefused { .. } | Self::NudgeRefused { .. } => ErrorClass::Refused,
             Self::BadCheckpoint(_)
             | Self::BadMirrorHead(_)

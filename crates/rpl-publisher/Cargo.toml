@@ -1,7 +1,7 @@
 [package]
 name = "rpl-publisher"
 description = "The Research Provenance Ledger's host-agnostic seal publisher: fetches RFC 3161 tokens for a checkpoint, appends the seal record through the sequencer's POST /seal, verifies that the record counts and that the new checkpoint is consistent, and only then mirrors it"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -28,7 +28,7 @@ required-features = ["native"]
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 # Fresh RFC 3161 request nonces from the OS (or the Workers runtime on wasm32).
 getrandom = "0.4"
-rpl-tlog = { path = "../rpl-tlog", version = "0.4.2" }
+rpl-tlog = { path = "../rpl-tlog", version = "0.4.3" }
 signed_note.workspace = true
 thiserror.workspace = true
 tlog_checkpoint.workspace = true
