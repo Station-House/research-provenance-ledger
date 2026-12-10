@@ -7,14 +7,16 @@
 //
 // Secrets (dev only: the gitignored `.dev.vars`, which `wrangler dev` loads; in production
 // `wrangler secret put`): SEAL_TOKEN (the operator's bearer token for the sequencer's POST /seal
-// and POST /seal/nudge) and GITHUB_TOKEN (the mirror's fine-grained push token: Contents read and
-// write on the mirror repository only; see README.md for the token and the branch protection).
+// and POST /seal/nudge), GITHUB_TOKEN (the mirror's fine-grained push token: Contents read and
+// write on the mirror repository only; see README.md for the token and the branch protection) and
+// STATE_HMAC_KEY (at least 32 bytes, e.g. `openssl rand -hex 32`: authenticates the state
+// objects in the bucket; keep a copy for `rpl-publisher bootstrap-worker-state`).
 //
 // Production (placeholders only; no production environment is defined here, and nothing here is
 // deployed): an `env.production` with its own `name`, `"workers_dev": false`, no routes, the
 // cron `*/10 * * * *`, a build command `DEPLOY_ENV=production worker-build --release` (which
-// embeds `config.production.json` and the production genesis), `limits.cpu_ms` sized for the
-// daily forced rescan (README.md), and the R2 binding `publisher_state` on a dedicated,
+// embeds `config.production.json` and the production genesis), `limits.cpu_ms` sized for a
+// sealing run plus one rolling-audit step (README.md), and the R2 binding `publisher_state` on a dedicated,
 // private bucket (`<PRODUCTION_STATE_BUCKET>`), never the log's public tile bucket.
 {
     "name": "rpl-publisher",
@@ -42,8 +44,8 @@
                 ]
             },
             // Local only: names Miniflare's simulated bucket. A dedicated bucket for the
-            // publisher's state (the saved seal scan, the safety latch, the trusted mirror
-            // commit, the failure count, the last forced rescan's day).
+            // publisher's state (the saved seal scan, the rolling audit's progress, the mirror's
+            // verified commit, the safety latch, the failure count).
             "r2_buckets": [
                 {
                     "binding": "publisher_state",
