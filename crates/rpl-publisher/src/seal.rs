@@ -175,7 +175,12 @@ async fn publish<M: Mirror>(
 ///    left (byte-identical to no entry, or present in a mirror with no entries) is a safety
 ///    alarm ([`PublishError::BadHeadCopy`]) and is never overwritten;
 /// 2. `GET /checkpoint` and opens it: `S`; checks that `S` extends `H` (`size(S) ≥ size(H)`, a
-///    consistency proof from `S`'s tiles), else stops with a safety error;
+///    consistency proof from `S`'s tiles). A rollback, or a fork proven from tiles that
+///    authenticate against `S`'s signed root, stops with a safety error
+///    ([`PublishError::Rollback`], [`PublishError::Inconsistent`]); a tile that doesn't
+///    authenticate (a read fault, no evidence about the log) stops with a transient error
+///    ([`PublishError::TileRead`]) and nothing is mirrored. The same holds for every tile read
+///    below (steps 3 and 7, the floor recovery);
 /// 3. scans every entry of `S` from leaf 0 ([`SealScanner`]; any alarm stops the run) and finds
 ///    the latest counted seal `C` (size `s`, record index `i`);
 /// 4. if the mirror doesn't cover `C`'s record (`size(H) ≤ i`), mirrors `S` (which covers it;
@@ -199,8 +204,9 @@ async fn publish<M: Mirror>(
 /// `rpl-seal-floor: f` and `size(S) ≤ f` (an earlier seal moved the sequencer's floor and its
 /// record was lost), the run:
 ///
-/// 1. re-reads `GET /checkpoint` and checks that it extends `S` (else a safety stop, with no
-///    nudge sent); if its size is above `f`, that checkpoint is `S'`;
+/// 1. re-reads `GET /checkpoint` and checks that it extends `S` (else a safety stop on a
+///    rollback or an authenticated fork, a transient stop on a tile read fault; either way
+///    with no nudge sent); if its size is above `f`, that checkpoint is `S'`;
 /// 2. otherwise (the log is idle at the floor) posts `POST /seal/nudge` **once** (the sequencer
 ///    appends `rpl-seal-nudge/v1\n<f>\n` only while its size is at most `f`), then polls
 ///    `GET /checkpoint` (bounded) for a size above `f`: `S'` (none: [`PublishError::FloorNotPassed`],
@@ -559,7 +565,9 @@ async fn check_published_head<M: Mirror>(
 ///
 /// # Errors
 ///
-/// [`PublishError`]: a safety error for any inconsistency.
+/// [`PublishError`]: a safety error for any inconsistency; a transient one
+/// ([`PublishError::TileRead`]) for a tile that doesn't authenticate, which is no evidence about
+/// the log or the mirror.
 pub async fn check_mirror<H: Http, M: Mirror, C: Clock>(
     log_config: &LogConfig,
     options: &Options,

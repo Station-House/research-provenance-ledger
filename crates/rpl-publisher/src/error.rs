@@ -156,7 +156,9 @@ pub enum PublishError {
     /// CDN, a cache, storage) can corrupt, so a read fault and no evidence about the log
     /// ([`ErrorClass::Transient`], exit 2; the next run fetches again). Nothing is mirrored
     /// after it. A persistent `TileRead` is an operator alert: receipted entries stay unsealed
-    /// and can pass `P_mmd`, so monitoring should page on consecutive exit-2 runs.
+    /// and can pass `P_mmd`, so monitoring should page on consecutive exit-2 runs. It won't
+    /// clear by itself: the log serves tiles as immutable, so a cache keeps a corrupted copy
+    /// until an operator purges it (or repairs the log's storage).
     #[error("unauthenticated tile: {0}")]
     TileRead(TileError),
     /// The seal scan failed (for example, leaf 0 isn't the genesis).

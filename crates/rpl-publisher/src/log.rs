@@ -70,6 +70,12 @@ fn tile_cap(path: &str) -> usize {
 /// bundle is unauthenticated bytes, a read fault and no evidence about the log (any party on the
 /// path can corrupt a tile): [`PublishError::TileRead`], transient. Anything else is a planning
 /// bug: [`PublishError::Tiles`], a safety stop.
+///
+/// The one mapping for every call that reads fetched tile bytes (`prove_consistency`, the scan,
+/// `entries`, `inclusion_proof`): it classifies by the error, never by the call site, so a
+/// planning bug surfacing from a read stays a safety stop. Calls that only plan paths
+/// (`consistency_tiles`, `entry_tiles`, `inclusion_tiles`) read no bytes and map straight to
+/// [`PublishError::Tiles`].
 pub(crate) fn tile_error(e: TileError) -> PublishError {
     match e {
         TileError::InconsistentRoot | TileError::MalformedBundle => PublishError::TileRead(e),
@@ -195,7 +201,8 @@ impl<'a, H: Http, C: Clock> LogClient<'a, H, C> {
                 served: Box::new(new.clone()),
             });
         }
-        let paths = consistency_tiles(old.size, new.size).map_err(tile_error)?;
+        // Planning reads no tile bytes: its errors are the caller's (`Tiles`, a safety stop).
+        let paths = consistency_tiles(old.size, new.size).map_err(PublishError::Tiles)?;
         self.fetch_tiles(set, paths).await?;
         // Only authenticated tiles give a verdict: a tile that doesn't authenticate against
         // `new.root` is `Err(InconsistentRoot)`, a read fault, never `Inconsistent`.
@@ -220,8 +227,11 @@ impl<'a, H: Http, C: Clock> LogClient<'a, H, C> {
     ) -> Result<SealScanner<'a>, PublishError> {
         let size = cp.checkpoint().size;
         if size > 0 {
-            self.fetch_tiles(set, entry_tiles(0..size, size).map_err(tile_error)?)
-                .await?;
+            self.fetch_tiles(
+                set,
+                entry_tiles(0..size, size).map_err(PublishError::Tiles)?,
+            )
+            .await?;
         }
         for _ in 0..MAX_SCAN_ROUNDS {
             match SealScanner::scan_tiles(self.policy(), cp, set) {
@@ -229,7 +239,7 @@ impl<'a, H: Http, C: Clock> LogClient<'a, H, C> {
                 Err(ScanError::Tile(TileError::MissingTile(path))) => {
                     if set.contains(&path) {
                         // The scan asked again for a tile it holds: never loop.
-                        return Err(tile_error(TileError::MissingTile(path)));
+                        return Err(PublishError::Tiles(TileError::MissingTile(path)));
                     }
                     self.fetch_tiles(set, vec![path]).await?;
                 }
@@ -254,7 +264,7 @@ impl<'a, H: Http, C: Clock> LogClient<'a, H, C> {
         }
         self.fetch_tiles(
             set,
-            entry_tiles(range.clone(), cp.size).map_err(tile_error)?,
+            entry_tiles(range.clone(), cp.size).map_err(PublishError::Tiles)?,
         )
         .await?;
         set.entries(cp, range).map_err(tile_error)
@@ -503,6 +513,41 @@ mod tests {
         assert_eq!(tile_cap("tile/0/000"), MAX_HASH_TILE_LEN);
     }
 
+    /// `tile_error` classifies by the `TileError`, not by the call: only a tile that doesn't
+    /// authenticate and a malformed bundle are `TileRead` (transient, exit 2); a missing tile,
+    /// an invalid range and a `tlog` error stay `Tiles` (safety, exit 4), even from a read.
+    #[test]
+    fn tile_error_classifies_by_variant() {
+        use core::mem::discriminant;
+        let read_faults: [fn() -> TileError; 2] = [
+            || TileError::InconsistentRoot,
+            || TileError::MalformedBundle,
+        ];
+        for make in read_faults {
+            let err = tile_error(make());
+            assert!(
+                matches!(&err, PublishError::TileRead(inner) if discriminant(inner) == discriminant(&make())),
+                "{err:?}"
+            );
+            assert_eq!(err.class(), crate::ErrorClass::Transient, "{err:?}");
+            assert_eq!(err.class().exit_code(), 2);
+        }
+        let planning: [fn() -> TileError; 3] = [
+            || TileError::MissingTile("tile/0/000".into()),
+            || TileError::InvalidRange,
+            || TileError::Tlog(rpl_tlog::TlogError::InvalidTile),
+        ];
+        for make in planning {
+            let err = tile_error(make());
+            assert!(
+                matches!(&err, PublishError::Tiles(inner) if discriminant(inner) == discriminant(&make())),
+                "{err:?}"
+            );
+            assert_eq!(err.class(), crate::ErrorClass::Safety, "{err:?}");
+            assert_eq!(err.class().exit_code(), 4);
+        }
+    }
+
     /// The same tampered tile, the level-0 hash tile every read below needs, is
     /// [`PublishError::TileRead`] (transient) in each of the three paths that read tiles:
     /// `prove_extends`, `scan` and `entries`; never `Inconsistent`, `Tiles` or a scan alarm.
@@ -646,6 +691,17 @@ mod tests {
                     .unwrap(),
                 [b"entry 1".to_vec(), b"entry 2".to_vec()]
             );
+
+            // A planning error (a range past the checkpoint) reads no bytes: `Tiles`, safety.
+            let err = client
+                .entries(&s, 5..size + 3, &mut TileSet::default())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, PublishError::Tiles(TileError::InvalidRange)),
+                "{err:?}"
+            );
+            assert_eq!(err.class(), ErrorClass::Safety);
 
             // The one level-0 hash tile, which all three read, tampered.
             let hash_tile = consistency_tiles(h.size, s.size).unwrap();
