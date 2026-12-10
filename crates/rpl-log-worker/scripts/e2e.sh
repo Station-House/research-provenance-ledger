@@ -6,7 +6,11 @@
 #    (--test-only-tsa-dir), so the test can mint its own TEST-ONLY tokens for `POST /seal`;
 # 2. `wrangler -e dev dev` with local state in a new temporary directory, built against the
 #    dev genesis (RPL_GENESIS_FILE=.dev/genesis.bin);
-# 3. waits until it answers, runs `cargo test -p rpl-log-worker --test e2e -- --ignored`;
+# 3. waits until it answers, runs `cargo test -p rpl-log-worker --test e2e -- --ignored`, then
+#    the seal publisher's end-to-end test against the same Worker
+#    (`cargo test -p rpl-publisher --features native --test e2e -- --ignored`: the
+#    `rpl-publisher` CLI seals the log with TEST-ONLY authorities served by the test itself on
+#    loopback, mirrors to a temporary directory, and checks that a second run is a no-op);
 # 4. stops wrangler and removes the temporary state, whatever the outcome.
 #
 # Environment: PORT (default 8787). Needs Rust (with the wasm32-unknown-unknown target), Node
@@ -76,3 +80,6 @@ token="$(sed -n 's/^SUBMIT_TOKEN=//p' .dev.vars)"
 seal_token="$(sed -n 's/^SEAL_TOKEN=//p' .dev.vars)"
 BASE_URL="$base" SUBMIT_TOKEN="$token" SEAL_TOKEN="$seal_token" \
     cargo test -p rpl-log-worker --test e2e -- --ignored --nocapture
+BASE_URL="$base" SUBMIT_TOKEN="$token" SEAL_TOKEN="$seal_token" \
+    RPL_PUBLISHER_GENESIS="$here/.dev/genesis.bin" \
+    cargo test -p rpl-publisher --features native --test e2e -- --ignored --nocapture

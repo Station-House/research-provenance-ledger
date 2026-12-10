@@ -122,15 +122,34 @@ pub fn generalized_time(unix_secs: u64) -> String {
 /// A token by the fixture authority whose certificate is `cert` (`a`, `b`, `c`, `d` or `d2`), over
 /// `imprint`, with `genTime` at `unix_secs` (whole seconds).
 pub fn token(cert: &str, imprint: &[u8; 32], unix_secs: u64) -> Vec<u8> {
+    token_with(cert, imprint, unix_secs, &TokenOptions::default())
+}
+
+/// Optional `TSTInfo` fields for [`token_with`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TokenOptions<'a> {
+    /// The `nonce` (big-endian unsigned, as a request sends it); none if `None`.
+    pub nonce: Option<&'a [u8]>,
+    /// The `serialNumber` (big-endian unsigned); `unix_secs` if `None`. A longer serial makes a
+    /// longer token.
+    pub serial: Option<&'a [u8]>,
+}
+
+/// [`token`], with a nonce and serial number of the caller's choice.
+pub fn token_with(cert: &str, imprint: &[u8; 32], unix_secs: u64, opts: &TokenOptions) -> Vec<u8> {
     let cert_der = fixture(&format!("{cert}.cer"));
     let key = p384::ecdsa::SigningKey::from_pkcs8_der(&fixture(&format!("{cert}.pk8"))).unwrap();
-    let tst = seq(&[
+    let mut fields = vec![
         uint(&[1]),
         oid("1.2.3.4.1"),
         seq(&[seq(&[oid(SHA256), vec![0x05, 0x00]]), octets(imprint)]),
-        uint(&unix_secs.to_be_bytes()),
+        uint(opts.serial.unwrap_or(&unix_secs.to_be_bytes())),
         tlv(0x18, generalized_time(unix_secs).as_bytes()),
-    ]);
+    ];
+    if let Some(nonce) = opts.nonce {
+        fields.push(uint(nonce));
+    }
+    let tst = seq(&fields);
     let parsed = x509_cert::Certificate::from_der(&cert_der).unwrap();
     let tbs = parsed.tbs_certificate();
     let issuer = tbs.issuer().to_der().unwrap();

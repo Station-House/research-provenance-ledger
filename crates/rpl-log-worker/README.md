@@ -314,7 +314,10 @@ RPL_GENESIS_FILE=.dev/genesis.bin npx wrangler -e dev dev       # local only (Mi
   from `.dev.vars`), and stops wrangler. The seal part posts TEST-ONLY seals (auth, refusals,
   two concurrent requests for one size giving one record, the floor, `add-entry`'s refusal of
   the record's bytes) and verifies the records through `rpl-tlog` once a later checkpoint covers
-  them.
+  them. Then the seal publisher's end-to-end test (`crates/rpl-publisher`, `tests/e2e.rs`) runs
+  against the same Worker: its CLI takes a real seal with TEST-ONLY authorities served by the
+  test on loopback, mirrors it to a temporary directory, re-verifies the mirror, and checks that a
+  second run is a no-op.
 
 ## Security notes
 

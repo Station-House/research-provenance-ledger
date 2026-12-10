@@ -1,0 +1,100 @@
+//! # rpl-publisher
+//!
+//! The Research Provenance Ledger's **seal publisher** for the timestamp-authority phase (SPEC
+//! §7.1 Seals, §7.2, §7.3, D57, D59): every `P_seal` the host runs [`seal_once`], which takes
+//! the log's latest checkpoint as a seal `S`, fetches RFC 3161 tokens over it from the
+//! configured authorities, has the sequencer append the seal record (`POST /seal`), verifies
+//! that the record **counts** and that the checkpoint covering it is consistent with the
+//! mirror, and only then publishes that checkpoint to the checkpoint mirror.
+//!
+//! **Host-agnostic.** Where the publisher runs (a Cron Worker, a scheduled CI job, a VM) and
+//! where the mirror lives (a Git repository, an R2 bucket) are open, so every effect goes
+//! through a trait: [`Http`], [`Clock`], [`Entropy`] and [`Mirror`]. The library has no
+//! runtime, network or filesystem dependency and builds for wasm32. The `native` feature adds
+//! `native::ReqwestHttp`, `native::TokioClock`, the directory-backed `DirMirror` (whose
+//! layout is the mirror format) and the `rpl-publisher` CLI (`seal-once`, `check-mirror`; see
+//! the crate's README). There is no daemon loop: the host's scheduler runs one
+//! [`seal_once`] per tick.
+//!
+//! # API
+//!
+//! - [`LogConfig`], [`PublisherConfig`], [`AuthorityEndpoint`], [`SecretToken`], [`Options`]:
+//!   the validated configuration (authorities must be in the genesis's `P_tsa_list`, at least
+//!   `P_k_tsa` of them; the log URL must be `https`, or `http` to a loopback host).
+//! - [`fetch_tokens`]: one RFC 3161 request per authority, concurrently, each under a timeout,
+//!   each with a fresh nonce and `certReq`; a token counts only if it verifies under **that
+//!   authority's** genesis pins with the nonce sent; then [`fit_budget`].
+//! - [`seal_once`]: one run, returning a [`SealOutcome`] (`Idle`, `CaughtUp` or `Sealed`) or a
+//!   [`PublishError`] whose [`ErrorClass`] says how serious it is.
+//! - [`check_mirror`]: re-verifies every mirrored checkpoint against the log.
+//!
+//! # Safety argument
+//!
+//! **The mirror never receives a fork.** A checkpoint is mirrored only over the head `H` the
+//! run read and opened under the genesis policy, with a consistency proof from `H` computed
+//! from the new checkpoint's tiles (every tile checked against its log-signed root) and checked
+//! again with `verify_extends`; the mirror re-checks the proof and refuses unless its head is
+//! still `H` ([`mirror::check_update`]). Every mirrored checkpoint therefore extends every
+//! earlier one. A rollback (`size(S) < size(H)`) or a missing proof is a
+//! [`ErrorClass::Safety`] stop before any token is fetched.
+//!
+//! **The mirror never receives a checkpoint whose seal record didn't count.** In a sealing run,
+//! `M` is mirrored only if a scan of **every** entry of `M` from leaf 0 (`rpl-tlog`'s
+//! [`rpl_tlog::SealScanner`], the same scan relying parties run) counts the record at the
+//! receipt's index, that entry hashes to the receipt's entry hash and is a seal record of
+//! exactly `S` with the tokens this run sent, and the scan raised no alarm. In a catch-up
+//! mirror (below), the checkpoint mirrored covers the latest record the scan counted. So every
+//! mirrored checkpoint covers a counted seal record, which [`check_mirror`] re-verifies.
+//!
+//! **Idempotence.** The skip rule reads the floor from the **log's scan**, not from the
+//! mirror: with `C` the latest counted seal (size `s`), a run seals only if some entry at an
+//! index `≥ s` isn't a seal record. A seal record is final once a mirrored checkpoint covers
+//! it and needs no seal of its own, so without new entries a second run finds only `C`'s record
+//! past `s` and does nothing ([`SealOutcome::Idle`]: no request to any authority, no `POST`, no
+//! write). The rule is fail-safe: it is computed only from a complete, authenticated scan (any
+//! read or tile failure stops the run), and an error in either direction is harmless: a seal
+//! taken needlessly is refused by the sequencer's floor (`409`) or adds one counted record, and
+//! a seal is skipped only when every entry is already sealed or is itself a seal record.
+//!
+//! **Crash at each step.** Nothing before the `POST` writes anything. A crash
+//!
+//! - before or during token fetching: nothing was sent; the next run starts over;
+//! - after the `POST` was sent: the sequencer may or may not have appended the record (it
+//!   writes its durable floor first). If it did, the next run's scan counts it, the mirror's head
+//!   doesn't cover it, so the run mirrors the log's checkpoint (step 4 of [`seal_once`], after
+//!   the same consistency and scan checks) and returns [`SealOutcome::CaughtUp`]. If it didn't
+//!   (the floor moved and the record was lost), the next run seals again; a `409` for a size at or
+//!   below the floor is reported (exit code 3) until the log grows past it;
+//! - while polling for `M`, or during verification: as above; nothing was mirrored;
+//! - inside [`Mirror::publish`]: `DirMirror` writes the immutable entry with a no-overwrite
+//!   link and then renames the head copy; the largest entry is authoritative, so a crash between
+//!   the two leaves a head the next run reads and extends.
+//!
+//! A run that hits a safety stop ([`ErrorClass::Safety`]) mirrors nothing, and every later run
+//! hits it again: a fork, an alarm or an uncounted record needs a person.
+
+pub mod config;
+#[cfg(feature = "native")]
+pub mod dir_mirror;
+pub mod error;
+pub mod io;
+mod log;
+pub mod mirror;
+#[cfg(feature = "native")]
+pub mod native;
+pub mod seal;
+pub mod tokens;
+
+pub use config::{
+    AuthorityEndpoint, ConfigError, LogConfig, Options, PublisherConfig, SecretToken,
+};
+#[cfg(feature = "native")]
+pub use dir_mirror::{DirMirror, DirMirrorError};
+pub use error::{ErrorClass, PublishError};
+pub use io::{Clock, Entropy, Http, HttpError, HttpResponse, OsEntropy};
+pub use log::MAX_CHECKPOINT_NOTE_LEN;
+pub use mirror::{HeadUpdate, Mirror, MirrorRefusal};
+pub use seal::{MirrorReport, SealOutcome, SealSummary, check_mirror, seal_once};
+pub use tokens::{
+    AuthorityFailure, DroppedTokens, FetchedToken, TokenError, TokenSet, fetch_tokens, fit_budget,
+};
