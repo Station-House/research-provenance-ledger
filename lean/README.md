@@ -12,7 +12,8 @@ lake env lean AxiomCheck.lean   # every theorem: propext and Quot.sound only
 |---|---|
 | `ProvenanceLedger/Log.lean` | The transparency log's model (`spec/quint/log.qnt`): its seven invariants, proved for every reachable state with no bound. A checkpoint's root is idealised as its history, so a consistency proof is `prefixOf`. |
 | `ProvenanceLedger/Merkle.lean` | The Merkle bridge: the real proofs give that `prefixOf`. |
-| `ProvenanceLedger/Witness/Log.lean`, `ProvenanceLedger/Witness/Merkle.lean` | For every theorem with hypotheses, a satisfying instance (`wit`) and a counterexample for each dropped hypothesis (`drop_`, built with `weaken%`). |
+| `ProvenanceLedger/Time.lean` | O23: a seal's `T_ckpt` (the lower middle of its sorted attestation times, computed as `rpl_tlog::time::lower_median` does) lies between two honest times when `2·f < k ≤ m` (`O23_ckpt`), and `T_late` is no earlier than an honest time when `f < k ≤ m` (`O23_late`). `ckpt_tight`: with `2·f = m`, one backdated attester puts `T_ckpt` below every honest time. |
+| `ProvenanceLedger/Witness/Log.lean`, `ProvenanceLedger/Witness/Merkle.lean`, `ProvenanceLedger/Witness/Time.lean` | For every theorem with hypotheses, a satisfying instance (`wit`) and a counterexample for each dropped hypothesis (`drop_`, built with `weaken%`). |
 | `MerkleVectors.lean` | `lake exe merkle-vectors`: the conformance vectors the Rust tests check `tlog_core` against. |
 
 ## The Merkle bridge (SPEC §20 O27)

@@ -66,6 +66,13 @@ open ProvenanceLedger.Merkle in
 open ProvenanceLedger.Merkle in
 #print axioms extends_headOf_iff_prefixOf
 
+open ProvenanceLedger.Time in
+#print axioms O23_ckpt
+open ProvenanceLedger.Time in
+#print axioms O23_late
+open ProvenanceLedger.Time in
+#print axioms ckpt_tight
+
 open Lean Elab Command in
 /-- Checks every theorem declared in a `ProvenanceLedger` module against the allowed axioms. -/
 elab "#check_axioms" : command => do
