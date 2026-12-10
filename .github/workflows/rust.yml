@@ -21,6 +21,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Clippy (serde feature)
         run: cargo clippy --all-targets --features serde -- -D warnings
+      - name: Clippy (rpl-sig, all backend features)
+        run: cargo clippy -p rpl-sig --all-targets --all-features -- -D warnings
       - name: Test
         run: cargo test --features serde
       - name: Docs
