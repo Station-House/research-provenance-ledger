@@ -2,20 +2,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use base64::{Engine, prelude::BASE64_STANDARD};
-use ed25519_dalek::SigningKey;
+mod common;
+
 use rpl_tlog::{
-    Alarm, Checkpoint, ClientState, CompareVerdict, ConsistencyProofs, CosignedCheckpoint,
-    EMPTY_HASH, Gate, Hash, KeyName, ServeOutcome, TileError, WitnessPolicy,
+    Alarm, Checkpoint, ClientState, CompareVerdict, ConsistencyProofs, EMPTY_HASH, Gate, Hash,
+    ServeOutcome, TileError,
     api::MAX_ENTRY_LEN,
     checkpoint::verify_extends,
     memlog::MemLog,
     tiles::{TilePath, TileSet, consistency_tiles, entry_bundles, entry_tiles, inclusion_tiles},
 };
-use signed_note::{Note, SignatureType, compute_key_id, new_encoded_ed25519_verifier_key};
-use tlog_checkpoint::{CheckpointSigner, CheckpointText, Ed25519CheckpointSigner};
 use tlog_core::verify_inclusion_proof;
-use tlog_cosignature::CosignatureV1CheckpointSigner;
+
+use common::TestKeys;
 
 const ORIGIN: &str = "example.org/rpl-tiles-test";
 const OTHER_ORIGIN: &str = "other.example/log";
@@ -59,59 +58,6 @@ fn assert_missing_tile(res: Result<impl std::fmt::Debug, TileError>, expected: &
     match res {
         Err(TileError::MissingTile(got)) => assert_eq!(got, expected),
         other => panic!("expected MissingTile({expected}), got {other:?}"),
-    }
-}
-
-struct TestKeys {
-    origin: String,
-    log: Ed25519CheckpointSigner,
-    log_vkey: String,
-    witnesses: Vec<CosignatureV1CheckpointSigner>,
-    witness_vkeys: Vec<String>,
-}
-
-impl TestKeys {
-    fn new(origin: &str, n: usize, seed_base: u8) -> Self {
-        let log_name = KeyName::new(origin.into()).unwrap();
-        let log_sk = SigningKey::from_bytes(&[seed_base; 32]);
-        let log_vkey = new_encoded_ed25519_verifier_key(&log_name, &log_sk.verifying_key());
-        let log = Ed25519CheckpointSigner::new(log_name, log_sk);
-
-        let mut witnesses = Vec::with_capacity(n);
-        let mut witness_vkeys = Vec::with_capacity(n);
-        for i in 0..n {
-            let name = KeyName::new(format!("w{i}.example")).unwrap();
-            let sk = SigningKey::from_bytes(&[seed_base + 10 + u8::try_from(i).unwrap(); 32]);
-            let pk = sk.verifying_key().to_bytes();
-            let id = compute_key_id(&name, &[SignatureType::CosignatureV1 as u8], pk.as_slice());
-            let mut raw = vec![SignatureType::CosignatureV1 as u8];
-            raw.extend_from_slice(&pk);
-            witness_vkeys.push(format!("{name}+{id:08x}+{}", BASE64_STANDARD.encode(raw)));
-            witnesses.push(CosignatureV1CheckpointSigner::new(name, sk));
-        }
-
-        Self {
-            origin: origin.to_owned(),
-            log,
-            log_vkey,
-            witnesses,
-            witness_vkeys,
-        }
-    }
-
-    fn policy(&self, k: usize) -> WitnessPolicy {
-        let w: Vec<&str> = self.witness_vkeys.iter().map(String::as_str).collect();
-        WitnessPolicy::from_vkeys(&self.origin, &[&self.log_vkey], &w, k).unwrap()
-    }
-
-    fn cosigned(&self, cp: &Checkpoint, cosigners: &[usize], time_ms: u64) -> CosignedCheckpoint {
-        let text = CheckpointText::new(&cp.origin, cp.size, cp.root, &[]).unwrap();
-        let mut sigs = vec![self.log.sign(time_ms, &text).unwrap()];
-        for &i in cosigners {
-            sigs.push(self.witnesses[i].sign(time_ms, &text).unwrap());
-        }
-        let bytes = Note::new(&text.to_bytes(), &sigs).unwrap().to_bytes();
-        self.policy(cosigners.len()).open(&bytes).unwrap()
     }
 }
 

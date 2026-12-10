@@ -89,7 +89,7 @@ pub enum WitnessAlg {
     /// C2SP `subtree/v1` checkpoint cosignatures with ML-DSA-44 (wire code 1, parameter 0).
     SubtreeV1MlDsa44,
     /// Composite cosignatures under an `rpl-sig` key (wire code 2, parameter the `rpl-sig` code).
-    /// **Reserved:** a genesis may list one, but `WitnessPolicy::from_genesis` (in `witness`) rejects it
+    /// **Reserved:** a genesis may list one, but [`crate::WitnessPolicy::from_genesis`] rejects it
     /// as unsupported in this release.
     Composite(Algorithm),
 }

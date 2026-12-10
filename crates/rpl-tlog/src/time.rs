@@ -15,15 +15,15 @@ use crate::{UnixMillis, witness::CosignedCheckpoint};
 /// Whether every honest cosigner's clock at cosigning was strictly more than `margin_ms` before
 /// `deadline`.
 ///
-/// A C2SP `cosignature/v1` timestamp of `t` seconds means the witness's clock read in
+/// A C2SP `subtree/v1` timestamp of `t` seconds means the witness's clock read in
 /// `[t · 1000, t · 1000 + 999]` ms. Taking the upper end of that second, the check is
 /// `latest_cosign_time + 999 + margin_ms < deadline` in checked arithmetic; overflow returns
 /// `Some(false)`.
 ///
 /// The beacon check (SPEC §7.6, O3) is `committed_before(cp, round_time(r), margin_ms)` for the
 /// first checkpoint including the record that names round `r`, where `margin_ms` is `P_clock_skew`
-/// (or `Δ_R`). Returns `None` if `cp` carries no cosignatures, which proves nothing about time
-/// (v1, unwitnessed).
+/// (or `Δ_R`). Returns `None` if `cp` carries no counted cosignatures, which proves nothing about
+/// time (unwitnessed; Ed25519 `cosignature/v1` lines never count, D51).
 #[must_use]
 pub fn committed_before(
     cp: &CosignedCheckpoint,
