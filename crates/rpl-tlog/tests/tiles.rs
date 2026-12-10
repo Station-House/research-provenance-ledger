@@ -687,8 +687,9 @@ fn client_state_end_to_end_with_tileset() {
     ));
     assert!(fork_client.is_alarmed());
 
-    // 5. Corrupting a tile on an honest extension also maps InconsistentRoot -> Ok(None), raising
-    // an alarm rather than a transport error.
+    // 5. Corrupting a tile on an honest extension is a read error (v0.4.3): the tile doesn't
+    // authenticate against the extension's root, so it is no evidence about the log. `serve`
+    // returns the error and leaves the client as it was, with no alarm.
     let mut honest_ext = log.truncated(300);
     honest_ext.append(b"honest-entry");
     let cp_ext = keys.cosigned(&honest_ext.checkpoint(), &[0, 1], 40_000);
@@ -699,9 +700,11 @@ fn client_state_end_to_end_with_tileset() {
         bytes[0] ^= 0x01; // tamper with hash tile
         bad_tiles.insert(path, bytes);
     }
+    let before = client.snapshot();
     assert!(matches!(
-        client.serve(&cp_ext, 40_500, &bad_tiles).unwrap(),
-        ServeOutcome::Alarm(Alarm::Rollback { .. })
+        client.serve(&cp_ext, 40_500, &bad_tiles),
+        Err(TileError::InconsistentRoot)
     ));
-    assert!(client.is_alarmed());
+    assert_eq!(client.snapshot(), before);
+    assert!(!client.is_alarmed());
 }

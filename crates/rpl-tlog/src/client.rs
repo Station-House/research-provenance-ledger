@@ -35,7 +35,8 @@ use crate::{
 
 /// A source of consistency proofs, usually the log itself.
 pub trait ConsistencyProofs {
-    /// A transport or storage error: no verdict, retry later.
+    /// A transport or storage error, including data that fails authentication (a tampered
+    /// tile, [`crate::tiles::TileSet::prove_consistency`]): no verdict, retry later.
     type Error;
 
     /// A proof that `new` extends `old` (`old.size < new.size`), or `Ok(None)` if the source has
