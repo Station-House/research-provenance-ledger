@@ -7,7 +7,8 @@
 //! - A config asking for the **TEST-ONLY** hooks (`test_only_hooks`) is refused unless the
 //!   build has the `test-only-hooks` feature, which only the `dev` wrangler environment's build
 //!   enables: a release build can't be configured into a hook it doesn't contain, and can't
-//!   silently ignore a config that expects one.
+//!   silently ignore a config that expects one. The feature itself is refused for any
+//!   `DEPLOY_ENV` other than `dev`, so it can't be copied into a production build by mistake.
 //! - The genesis is `RPL_GENESIS_FILE` if set (a path relative to this crate, or absolute), else
 //!   `genesis.<DEPLOY_ENV>.bin`. It must decode as an `rpl_tlog::Genesis` whose origin is the
 //!   config's origin. The committed `genesis.dev.bin` is a **build-only** genesis: nobody holds
@@ -44,8 +45,13 @@ fn main() {
     config
         .validate()
         .unwrap_or_else(|e| panic!("{}: {e}", config_path.display()));
+    let hooks_feature = env::var_os("CARGO_FEATURE_TEST_ONLY_HOOKS").is_some();
+    assert!(
+        !hooks_feature || deploy_env == "dev",
+        "the TEST-ONLY `test-only-hooks` feature is allowed only with DEPLOY_ENV=dev, not {deploy_env}"
+    );
     config
-        .check_hooks(env::var_os("CARGO_FEATURE_TEST_ONLY_HOOKS").is_some())
+        .check_hooks(hooks_feature)
         .unwrap_or_else(|e| panic!("{}: {e}", config_path.display()));
 
     let genesis_path = match env::var("RPL_GENESIS_FILE") {
