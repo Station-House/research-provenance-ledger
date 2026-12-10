@@ -1,18 +1,20 @@
 //! The log's signer: the composite key from the `LOG_SIGNING_KEY` secret, checked against the
-//! embedded genesis, and Azul's [`CheckpointSource`] over it.
+//! embedded genesis, and Azul's [`CheckpointSource`] over it, which opens a stored checkpoint
+//! signed by any genesis log key ([`GenesisCheckpointKeys`]).
 
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeSet,
     rc::Rc,
 };
 
 use generic_log_worker::CheckpointSource;
 use getrandom::{SysRng, rand_core::UnwrapErr};
 use rpl_tlog::{
-    LogSigner, SignatureKind,
+    CompositeNoteVerifier, Genesis, LogBinding, LogSigner, SignatureKind,
     rpl_sig::{Algorithm, SigningKey},
 };
-use signed_note::{NoteSignature, VerifierList};
+use signed_note::{KeyName, Note, NoteSignature, NoteVerifier, VerifierList};
 use tlog_checkpoint::{CheckpointText, UnixTimestampMillis};
 use worker::Env;
 use zeroize::Zeroizing;
@@ -86,8 +88,145 @@ pub fn build_signer(env: &Env) -> Result<Rc<RplSigner>, String> {
         .map_err(|e| format!("refusing to start: {e}"))
 }
 
+/// The genesis's log keys as kind-1 (checkpoint) verifiers, under the genesis binding: every
+/// key a stored checkpoint may be signed by, and no other.
+///
+/// Azul opens a stored checkpoint with `tlog_checkpoint::open_checkpoint`, which requires a
+/// valid signature from **every** verifier in the list it is given (and rejects any line from a
+/// listed key that doesn't verify). A list of all the genesis keys would therefore open no
+/// checkpoint the sequencer writes (each carries one log signature), so
+/// [`GenesisCheckpointKeys::verifiers_for`] lists exactly the one genesis key that signed the
+/// stored copies Azul is about to open. Azul still verifies that key's signature itself; the
+/// selection only decides which genesis key it requires.
+pub struct GenesisCheckpointKeys {
+    keys: Vec<CompositeNoteVerifier>,
+}
+
+impl GenesisCheckpointKeys {
+    /// The kind-1 verifiers of `genesis`'s log keys, named by its origin and bound to its origin
+    /// and pin ([`LogBinding::rpl`]).
+    ///
+    /// # Errors
+    ///
+    /// A message if the origin isn't a key name, the binding can't be built, or two keys share a
+    /// signed-note key ID (a valid genesis never has either; checked again here).
+    pub fn new(genesis: &Genesis) -> Result<Self, String> {
+        let name = KeyName::new(genesis.origin().to_owned()).map_err(|e| e.to_string())?;
+        let binding =
+            LogBinding::rpl(genesis.origin(), genesis.pin()).map_err(|e| e.to_string())?;
+        let keys: Vec<CompositeNoteVerifier> = genesis
+            .log_keys()
+            .iter()
+            .map(|key| {
+                CompositeNoteVerifier::new(
+                    name.clone(),
+                    key.clone(),
+                    SignatureKind::Checkpoint,
+                    &binding,
+                )
+            })
+            .collect();
+        if keys.is_empty() {
+            return Err("the genesis lists no log key".into());
+        }
+        let ids: BTreeSet<u32> = keys.iter().map(NoteVerifier::key_id).collect();
+        if ids.len() != keys.len() {
+            return Err("two genesis log keys share a signed-note key ID".into());
+        }
+        Ok(Self { keys })
+    }
+
+    /// The position in the genesis's key list of the one log key that signed the checkpoint
+    /// `note`.
+    ///
+    /// Every signature line naming a genesis key (the origin as key name, and that key's
+    /// signed-note key ID) must verify under it, and the lines must name exactly one genesis
+    /// key. Other lines (Azul's grease, and any line of a key outside the genesis) are ignored:
+    /// they can't make a note acceptable, since a genesis key's valid line is still required.
+    ///
+    /// # Errors
+    ///
+    /// A message if the note doesn't parse, carries no line of a genesis key, carries a line of
+    /// a genesis key that doesn't verify, or carries lines of two or more genesis keys (fail
+    /// closed: the sequencer never writes such a note, so the stored copy isn't its own).
+    pub fn signer_of(&self, note: &[u8]) -> Result<usize, String> {
+        let note = Note::from_bytes(note).map_err(|e| format!("the checkpoint note: {e}"))?;
+        let mut signers = BTreeSet::new();
+        for sig in note.signatures() {
+            let Some(i) = self
+                .keys
+                .iter()
+                .position(|v| v.name() == sig.name() && v.key_id() == sig.id())
+            else {
+                continue;
+            };
+            if !self.keys[i].verify(note.text(), sig.signature()) {
+                return Err(format!(
+                    "the checkpoint carries a signature line of genesis log key {i} that doesn't \
+                     verify"
+                ));
+            }
+            signers.insert(i);
+        }
+        let mut it = signers.iter();
+        match (it.next(), it.next()) {
+            (None, _) => Err("the checkpoint is signed by no genesis log key".into()),
+            (Some(&i), None) => Ok(i),
+            (Some(_), Some(_)) => Err(format!(
+                "the checkpoint is signed by more than one genesis log key ({signers:?}); the \
+                 sequencer never writes such a note, so it refuses to choose"
+            )),
+        }
+    }
+
+    /// The verifier list Azul opens the stored checkpoint `copies` with: the kind-1 verifier of
+    /// the one genesis key that signed all of them ([`GenesisCheckpointKeys::signer_of`]), and
+    /// that key's position in the genesis.
+    ///
+    /// # Errors
+    ///
+    /// A message if there is no copy, a copy fails [`GenesisCheckpointKeys::signer_of`], or the
+    /// copies are signed by different genesis keys. Azul opens every copy with the one list, so
+    /// no list would open them all; that state arises from a crash between Azul's two
+    /// checkpoint writes in the first round under a new key (see the README's failover
+    /// section), or from tampering with storage.
+    pub fn verifiers_for(&self, copies: &[Vec<u8>]) -> Result<(VerifierList, usize), String> {
+        let mut signer = None;
+        for (n, copy) in copies.iter().enumerate() {
+            let i = self
+                .signer_of(copy)
+                .map_err(|e| format!("stored checkpoint copy {n}: {e}"))?;
+            match signer {
+                None => signer = Some(i),
+                Some(j) if j == i => {}
+                Some(j) => {
+                    return Err(format!(
+                        "the stored checkpoint copies are signed by different genesis log keys \
+                         ({j} and {i}); no verifier list opens both, so the sequencer refuses to \
+                         load (a crash between the two checkpoint writes of the first round under \
+                         a new key; see the README's failover section)"
+                    ));
+                }
+            }
+        }
+        let i = signer.ok_or("no stored checkpoint to open")?;
+        Ok((VerifierList::new(vec![Box::new(self.keys[i].clone())]), i))
+    }
+}
+
+/// The stored copies of the log's current checkpoint that Azul is about to open: the Sequencer's
+/// Durable Object copy and the public bucket's (both are opened when the sequencer loads), or
+/// the bucket's alone (the Cleaner). A copy that doesn't exist is left out.
+pub trait CheckpointCopies {
+    /// Reads the copies.
+    fn read(&self) -> impl Future<Output = Result<Vec<Vec<u8>>, String>>;
+}
+
 /// Azul's checkpoint source over the composite signer: one kind-1 composite signature per
-/// checkpoint.
+/// checkpoint, with the active key (`LOG_SIGNING_KEY`); and, to open a stored checkpoint, the
+/// verifier of whichever genesis log key signed it ([`GenesisCheckpointKeys`]), so that after a
+/// failover to another genesis key the sequencer still loads the checkpoint the previous key
+/// signed, and the next checkpoint, signed by the new key, extends it.
 ///
 /// It caches the last checkpoint text it signed and its signature line. Azul closes a round on
 /// every alarm, and an idle round asks to sign byte-identical text again (same origin, size and
@@ -96,18 +235,23 @@ pub fn build_signer(env: &Env) -> Result<Rc<RplSigner>, String> {
 /// is the same on every idle checkpoint. (The note as a whole still differs: Azul adds fresh
 /// random grease lines each round.) The cache is in memory only; after an eviction the first
 /// idle round signs once more.
-pub struct RplCheckpointSource {
+pub struct RplCheckpointSource<C> {
     signer: Rc<RplSigner>,
+    keys: Rc<GenesisCheckpointKeys>,
+    copies: C,
     last: RefCell<Option<(Vec<u8>, Vec<NoteSignature>)>>,
     signings: Cell<u64>,
 }
 
-impl RplCheckpointSource {
-    /// A checkpoint source over `signer`, with an empty cache.
+impl<C: CheckpointCopies> RplCheckpointSource<C> {
+    /// A checkpoint source over `signer`, opening the stored `copies` under `keys`, with an
+    /// empty cache.
     #[must_use]
-    pub fn new(signer: Rc<RplSigner>) -> Self {
+    pub fn new(signer: Rc<RplSigner>, keys: Rc<GenesisCheckpointKeys>, copies: C) -> Self {
         Self {
             signer,
+            keys,
+            copies,
             last: RefCell::new(None),
             signings: Cell::new(0),
         }
@@ -139,9 +283,22 @@ impl RplCheckpointSource {
         *self.last.borrow_mut() = Some((text, lines.clone()));
         Ok(lines)
     }
+
+    async fn verifiers_now(&self) -> Result<VerifierList, String> {
+        let copies = self.copies.read().await?;
+        let (list, i) = self.keys.verifiers_for(&copies)?;
+        if self.keys.keys[i].key_id() != self.signer.key_id() {
+            log::warn!(
+                "the stored checkpoint is signed by genesis log key {i}, not the active key \
+                 ({SIGNING_KEY_SECRET}): a failover; the next checkpoint is signed by the active \
+                 key"
+            );
+        }
+        Ok(list)
+    }
 }
 
-impl CheckpointSource for RplCheckpointSource {
+impl<C: CheckpointCopies> CheckpointSource for RplCheckpointSource<C> {
     fn sign<'a>(
         &'a self,
         _timestamp: UnixTimestampMillis,
@@ -151,23 +308,244 @@ impl CheckpointSource for RplCheckpointSource {
     }
 
     fn verifiers(&self) -> impl Future<Output = Result<VerifierList, String>> + '_ {
-        std::future::ready(Ok(VerifierList::new(vec![Box::new(
-            self.signer.verifier(SignatureKind::Checkpoint),
-        )])))
+        self.verifiers_now()
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::batch_writer::tests::{fast_key, genesis_with, genesis_with_keys};
+    use futures_util::FutureExt as _;
+    use tlog_checkpoint::{CheckpointError, open_checkpoint};
+
+    /// Fixed checkpoint copies.
+    pub(crate) struct Fixed(pub(crate) Vec<Vec<u8>>);
+
+    impl CheckpointCopies for Fixed {
+        fn read(&self) -> impl Future<Output = Result<Vec<Vec<u8>>, String>> {
+            std::future::ready(Ok(self.0.clone()))
+        }
+    }
+
+    /// A signer for `key` under `genesis`.
+    pub(crate) fn signer(genesis: &Genesis, key: &SigningKey) -> RplSigner {
+        let key = SigningKey::from_bytes(key.public_key().algorithm(), &key.to_bytes()).unwrap();
+        LogSigner::new(genesis, key, UnwrapErr(SysRng)).unwrap()
+    }
+
+    /// A checkpoint note as Azul writes one: two grease lines (one under the origin, with a key
+    /// ID that is no genesis key's), then the `signers`' lines.
+    pub(crate) fn azul_note(origin: &str, size: u64, root: u8, signers: &[&RplSigner]) -> Vec<u8> {
+        let text = CheckpointText::new(origin, size, rpl_tlog::Hash([root; 32]), &[])
+            .unwrap()
+            .to_bytes();
+        let grease_id = 0x0bad_cafe;
+        assert!(signers.iter().all(|s| s.key_id() != grease_id));
+        let mut lines = vec![
+            NoteSignature::new(
+                KeyName::new("grease.invalid".into()).unwrap(),
+                7,
+                vec![1; 20],
+            ),
+            NoteSignature::new(KeyName::new(origin.into()).unwrap(), grease_id, vec![2; 30]),
+        ];
+        for s in signers {
+            lines.push(s.sign_line(SignatureKind::Checkpoint, &text).unwrap());
+        }
+        Note::new(&text, &lines).unwrap().to_bytes()
+    }
+
+    /// Azul's own open of `note` with `list` (the Sequencer's load and the Cleaner both use it).
+    fn azul_open(origin: &str, list: &VerifierList, note: &[u8]) -> Result<u64, CheckpointError> {
+        open_checkpoint(origin, list, u64::MAX, note).map(|(cp, _)| cp.size())
+    }
+
+    struct TwoKeys {
+        genesis: Genesis,
+        a: RplSigner,
+        b: RplSigner,
+        keys: GenesisCheckpointKeys,
+    }
+
+    fn two_keys() -> TwoKeys {
+        let (ka, kb) = (fast_key(11), fast_key(12));
+        let genesis = genesis_with_keys(&[&ka, &kb]);
+        TwoKeys {
+            a: signer(&genesis, &ka),
+            b: signer(&genesis, &kb),
+            keys: GenesisCheckpointKeys::new(&genesis).unwrap(),
+            genesis,
+        }
+    }
+
+    /// Azul's `open_checkpoint` needs a valid signature from **every** listed verifier: a list
+    /// of all the genesis keys opens no checkpoint the sequencer writes. This is why the
+    /// verifier list names only the key that signed.
+    #[test]
+    fn azul_needs_every_listed_key() {
+        let t = two_keys();
+        let origin = t.genesis.origin();
+        let note = azul_note(origin, 5, 1, &[&t.a]);
+        let all = VerifierList::new(vec![
+            Box::new(t.a.verifier(SignatureKind::Checkpoint)),
+            Box::new(t.b.verifier(SignatureKind::Checkpoint)),
+        ]);
+        assert!(matches!(
+            azul_open(origin, &all, &note),
+            Err(CheckpointError::MissingVerifierSignature)
+        ));
+        // The active signer's verifier alone (v0.3.0's list) doesn't open the other key's.
+        let only_b = VerifierList::new(vec![Box::new(t.b.verifier(SignatureKind::Checkpoint))]);
+        assert!(azul_open(origin, &only_b, &note).is_err());
+    }
+
+    #[test]
+    fn a_checkpoint_signed_by_either_genesis_key_opens() {
+        let t = two_keys();
+        let origin = t.genesis.origin();
+        for (i, s) in [&t.a, &t.b].into_iter().enumerate() {
+            let note = azul_note(origin, 5, 1, &[s]);
+            assert_eq!(t.keys.signer_of(&note), Ok(i));
+            // Both of the Sequencer's copies, as after any round.
+            let (list, j) = t.keys.verifiers_for(&[note.clone(), note.clone()]).unwrap();
+            assert_eq!(j, i);
+            assert_eq!(azul_open(origin, &list, &note).unwrap(), 5);
+            // The list holds that key only: the other key's checkpoint doesn't open with it.
+            let other = azul_note(origin, 5, 1, &[if i == 0 { &t.b } else { &t.a }]);
+            assert!(azul_open(origin, &list, &other).is_err());
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_of_a_key_outside_the_genesis_is_refused() {
+        let t = two_keys();
+        let origin = t.genesis.origin();
+        // A key outside the genesis, signing under the same origin and pin: its line names no
+        // genesis key, so the note has no genesis signature.
+        let kc = fast_key(13);
+        let outside = signer(&genesis_with(&kc), &kc);
+        let note = azul_note(origin, 5, 1, &[&outside]);
+        let e = t.keys.signer_of(&note).unwrap_err();
+        assert!(e.contains("no genesis log key"), "{e}");
+        assert!(t.keys.verifiers_for(&[note]).is_err());
+        // Genesis key A, but under another genesis (another pin): same signed-note key ID as
+        // A's, but the signature doesn't verify under this genesis's binding.
+        let ka = fast_key(11);
+        let elsewhere = signer(&genesis_with_keys(&[&ka]), &ka);
+        assert_eq!(elsewhere.key_id(), t.a.key_id());
+        let note = azul_note(origin, 5, 1, &[&elsewhere]);
+        let e = t.keys.signer_of(&note).unwrap_err();
+        assert!(e.contains("doesn't verify"), "{e}");
+        // Grease alone, or a note that doesn't parse.
+        let text = CheckpointText::new(origin, 5, rpl_tlog::Hash([1; 32]), &[])
+            .unwrap()
+            .to_bytes();
+        let grease = NoteSignature::new(KeyName::new(origin.into()).unwrap(), 1, vec![1; 8]);
+        let note = Note::new(&text, &[grease]).unwrap().to_bytes();
+        assert!(t.keys.signer_of(&note).is_err());
+        assert!(t.keys.signer_of(b"not a note").is_err());
+        assert!(t.keys.verifiers_for(&[]).is_err());
+    }
+
+    #[test]
+    fn a_note_with_lines_of_two_genesis_keys_is_refused() {
+        let t = two_keys();
+        let origin = t.genesis.origin();
+        // Both valid: the sequencer never writes one, so it refuses to choose.
+        let both = azul_note(origin, 5, 1, &[&t.a, &t.b]);
+        let e = t.keys.signer_of(&both).unwrap_err();
+        assert!(e.contains("more than one genesis log key"), "{e}");
+        assert!(t.keys.verifiers_for(&[both]).is_err());
+        // They disagree: A's line is valid, B's is over other text (it doesn't verify here).
+        let text = CheckpointText::new(origin, 5, rpl_tlog::Hash([1; 32]), &[])
+            .unwrap()
+            .to_bytes();
+        let other_text = CheckpointText::new(origin, 6, rpl_tlog::Hash([1; 32]), &[])
+            .unwrap()
+            .to_bytes();
+        let a_line = t.a.sign_line(SignatureKind::Checkpoint, &text).unwrap();
+        let b_line =
+            t.b.sign_line(SignatureKind::Checkpoint, &other_text)
+                .unwrap();
+        for lines in [[a_line.clone(), b_line.clone()], [b_line, a_line.clone()]] {
+            let note = Note::new(&text, &lines).unwrap().to_bytes();
+            let e = t.keys.signer_of(&note).unwrap_err();
+            assert!(e.contains("doesn't verify"), "{e}");
+        }
+        // A valid line of A beside an invalid line of A: also refused (Azul would verify only
+        // the first).
+        let bad_a = NoteSignature::new(a_line.name().clone(), a_line.id(), vec![0; 40]);
+        let note = Note::new(&text, &[a_line, bad_a]).unwrap().to_bytes();
+        assert!(t.keys.signer_of(&note).is_err());
+    }
+
+    /// The Sequencer opens two copies with one list: copies signed by different genesis keys
+    /// (a crash between the two writes of the first round after a failover) fail closed.
+    #[test]
+    fn copies_signed_by_different_genesis_keys_are_refused() {
+        let t = two_keys();
+        let origin = t.genesis.origin();
+        let a = azul_note(origin, 5, 1, &[&t.a]);
+        let b = azul_note(origin, 5, 1, &[&t.b]);
+        let Err(e) = t.keys.verifiers_for(&[b, a]) else {
+            panic!("copies signed by two keys opened");
+        };
+        assert!(e.contains("different genesis log keys"), "{e}");
+    }
+
+    /// The failover, at the checkpoint source: the stored checkpoint is A's, the secret is
+    /// B; the source opens A's checkpoint, signs the next one with B, and then opens B's.
+    #[test]
+    fn the_source_opens_the_previous_keys_checkpoint_and_signs_with_the_active_key() {
+        let t = two_keys();
+        let origin = t.genesis.origin().to_owned();
+        let b = Rc::new(t.b);
+        let keys = Rc::new(t.keys);
+        let a_note = azul_note(&origin, 5, 1, &[&t.a]);
+        let source = RplCheckpointSource::new(
+            Rc::clone(&b),
+            Rc::clone(&keys),
+            Fixed(vec![a_note.clone(), a_note.clone()]),
+        );
+        let list = source.verifiers().now_or_never().unwrap().unwrap();
+        assert_eq!(azul_open(&origin, &list, &a_note).unwrap(), 5);
+        let next = CheckpointText::new(&origin, 7, rpl_tlog::Hash([2; 32]), &[]).unwrap();
+        let lines = source.sign(0, &next).now_or_never().unwrap().unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].id(), b.key_id(), "signed by the active key");
+        let b_note = Note::new(&next.to_bytes(), &lines).unwrap().to_bytes();
+        let source = RplCheckpointSource::new(
+            Rc::clone(&b),
+            keys,
+            Fixed(vec![b_note.clone(), b_note.clone()]),
+        );
+        let list = source.verifiers().now_or_never().unwrap().unwrap();
+        assert_eq!(azul_open(&origin, &list, &b_note).unwrap(), 7);
+        // A one-key genesis still works as before.
+        let k = fast_key(14);
+        let one = genesis_with(&k);
+        let s = Rc::new(signer(&one, &k));
+        let note = azul_note(one.origin(), 3, 1, &[&s]);
+        let source = RplCheckpointSource::new(
+            s,
+            Rc::new(GenesisCheckpointKeys::new(&one).unwrap()),
+            Fixed(vec![note.clone(), note.clone()]),
+        );
+        let list = source.verifiers().now_or_never().unwrap().unwrap();
+        assert_eq!(azul_open(one.origin(), &list, &note).unwrap(), 3);
+    }
 
     #[test]
     fn idle_checkpoints_reuse_the_cached_signature() {
-        use futures_util::FutureExt as _;
-        let key = crate::batch_writer::tests::fast_key(3);
-        let genesis = crate::batch_writer::tests::genesis_with(&key);
+        let key = fast_key(3);
+        let genesis = genesis_with(&key);
         let signer = Rc::new(LogSigner::new(&genesis, key, UnwrapErr(SysRng)).unwrap());
-        let source = RplCheckpointSource::new(Rc::clone(&signer));
+        let source = RplCheckpointSource::new(
+            Rc::clone(&signer),
+            Rc::new(GenesisCheckpointKeys::new(&genesis).unwrap()),
+            Fixed(vec![]),
+        );
         let sign = |size: u64, root: u8| {
             let text = CheckpointText::new(genesis.origin(), size, rpl_tlog::Hash([root; 32]), &[])
                 .unwrap();

@@ -1,0 +1,48 @@
+# Changelog
+
+Earlier versions are recorded in the repository's history and SPEC §7.1's import bullet.
+
+## 0.4.0 (2026-12-10)
+
+A genesis with any number of log keys, and failover to a standby key (SPEC D61). **Behaviour
+change:** v0.3.0 opened a stored checkpoint only with the active key (`LOG_SIGNING_KEY`), and its
+Cleaner refused to start unless the genesis had exactly one log key.
+
+### Changed
+
+- **Stored checkpoints open under whichever genesis log key signed them.** Azul's
+  `tlog_checkpoint::open_checkpoint` requires a valid signature from every verifier in its list,
+  so the Sequencer's `CheckpointSource::verifiers` (used when Azul loads the log) and the
+  Cleaner's verifier source now read the stored copies first and list the kind-1 verifier of the
+  one genesis key that signed them (`signer::GenesisCheckpointKeys`). Fail closed: every line of
+  a genesis key on a copy must verify, the lines must name exactly one genesis key, and the
+  Sequencer's two copies (Durable Object storage and bucket) must name the same one. A copy
+  signed only by a key outside the genesis never opens. Azul still verifies the chosen key's
+  signature itself.
+- **The Cleaner starts under a genesis with several log keys** (the one-key refusal is gone), and
+  reads the bucket's checkpoint once more per run to pick the key.
+- **Failover.** With the standby key as `LOG_SIGNING_KEY`, the Worker loads the checkpoint the
+  previous key signed and signs the next one, which extends it, with the standby key. Receipt
+  batches the previous key wrote are still checked against the genesis policy, and `/seal`'s
+  trusted head opens under the genesis policy (both were already so; now tested across a
+  failover). The Sequencer logs a warning when it loads a checkpoint signed by a genesis key
+  other than the active one.
+- The public bucket's R2 adapter moved to `src/storage.rs`, beside the checkpoint-copy readers.
+
+### Residual
+
+- A crash between Azul's two checkpoint writes in the **first round after a failover** leaves
+  the Durable Object copy and the bucket's copy signed by different genesis keys. Azul opens both
+  with one verifier list, so the Sequencer refuses to load (fail closed), and no tool here
+  repairs the bucket's copy yet. See the README.
+
+### Tests
+
+- Unit tests: Azul's every-listed-key rule; a checkpoint of either genesis key opens; a key outside
+  the genesis (and a genesis key under another genesis) is refused; notes with lines of two
+  genesis keys (both valid, or disagreeing) are refused; copies of two keys are refused; the
+  checkpoint source across a failover; the Cleaner under a two-key genesis across a failover;
+  receipt batches and seals across a failover.
+- `scripts/e2e.sh` now runs under a two-key genesis and ends with a failover: it restarts
+  `wrangler dev` on the same state with the standby key and checks both keys' checkpoints and
+  receipts, the publisher's scan from genesis and the mirror.

@@ -15,6 +15,7 @@ mod metadata;
 mod seal;
 mod sequencer_do;
 mod signer;
+mod storage;
 
 /// TEST-ONLY: RFC 3161 tokens by the fixture authorities of `rpl-tlog`'s tests, for the unit
 /// tests of `/seal`.

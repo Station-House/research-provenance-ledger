@@ -2,61 +2,67 @@
 // Cloudflare, Inc.; BSD-3-Clause, https://opensource.org/licenses/BSD-3-Clause).
 
 //! The Cleaner Durable Object: Azul's `GenericCleaner`, deleting partial tiles that full tiles
-//! have superseded. It verifies the checkpoint it reads with the genesis's log key, and never
-//! reads the signing secret.
+//! have superseded. It opens the checkpoint it reads with the verifier of whichever genesis log
+//! key signed it ([`GenesisCheckpointKeys`]), so it runs under a genesis with any number of log
+//! keys and across a failover, and it never reads the signing secret.
 
 use std::{rc::Rc, time::Duration};
 
-use generic_log_worker::{CheckpointVerifierSource, CleanerConfig, GenericCleaner};
-use rpl_tlog::{CompositeNoteVerifier, LogBinding, SignatureKind};
+use generic_log_worker::{
+    CheckpointVerifierSource, CleanerConfig, GenericCleaner, load_public_bucket,
+};
+use rpl_tlog::Genesis;
 use signed_note::{KeyName, VerifierList};
 use tlog_entry::{PendingLogEntry, TlogTilesPendingLogEntry};
 #[allow(clippy::wildcard_imports)]
 use worker::*;
 
-use crate::{CONFIG, GENESIS};
+use crate::{
+    CONFIG, GENESIS,
+    signer::{CheckpointCopies, GenesisCheckpointKeys},
+    storage::{BucketCheckpoint, R2Store},
+};
 
-/// The checkpoint verifier (kind 1, the log's binding), built once.
-struct Verifiers(Rc<VerifierList>);
+/// The Cleaner's checkpoint verifiers: for each checkpoint Azul's Cleaner opens (the public
+/// bucket's), the kind-1 verifier of the genesis log key that signed it, read from the bucket
+/// just before (one more read per cleaning run). If the sequencer replaces the checkpoint with
+/// one signed by another genesis key between the two reads (the first round after a failover),
+/// that run fails to open it and the next run succeeds.
+struct Verifiers<C> {
+    keys: GenesisCheckpointKeys,
+    copies: C,
+}
 
-impl CheckpointVerifierSource for Verifiers {
-    fn verifiers(&self) -> impl Future<Output = Result<Rc<VerifierList>>> + '_ {
-        std::future::ready(Ok(Rc::clone(&self.0)))
+impl<C: CheckpointCopies> CheckpointVerifierSource for Verifiers<C> {
+    async fn verifiers(&self) -> Result<Rc<VerifierList>> {
+        let copies = self.copies.read().await.map_err(Error::RustError)?;
+        let (list, _) = self.keys.verifiers_for(&copies).map_err(Error::RustError)?;
+        Ok(Rc::new(list))
     }
 }
 
-/// The checkpoint verifier from the genesis's log key: no secret is read. With more than one
-/// log key the Cleaner can't tell which one signs (Azul's `open_checkpoint` needs exactly the
-/// signing key's verifier), so it fails closed until key rotation is designed.
-fn verifiers() -> std::result::Result<(KeyName, Verifiers), String> {
-    crate::check_config()?;
-    let [key] = GENESIS.log_keys() else {
-        return Err(format!(
-            "refusing to start: the genesis lists {} log keys; the Cleaner supports exactly one \
-             until key rotation is designed",
-            GENESIS.log_keys().len()
-        ));
-    };
-    let name = KeyName::new(CONFIG.origin.clone()).map_err(|e| e.to_string())?;
-    let binding = LogBinding::rpl(GENESIS.origin(), GENESIS.pin()).map_err(|e| e.to_string())?;
-    let verifier = CompositeNoteVerifier::new(
-        name.clone(),
-        key.clone(),
-        SignatureKind::Checkpoint,
-        &binding,
-    );
-    Ok((
-        name,
-        Verifiers(Rc::new(VerifierList::new(vec![Box::new(verifier)]))),
-    ))
+/// The Cleaner's key name and verifier source for `genesis`, over the checkpoint `copies`: no
+/// secret is read. Any number of genesis log keys (at least one) is accepted.
+fn verifiers<C: CheckpointCopies>(
+    genesis: &Genesis,
+    copies: C,
+) -> std::result::Result<(KeyName, Verifiers<C>), String> {
+    let name = KeyName::new(genesis.origin().to_owned()).map_err(|e| e.to_string())?;
+    let keys = GenesisCheckpointKeys::new(genesis)?;
+    Ok((name, Verifiers { keys, copies }))
 }
 
 #[durable_object(alarm)]
-struct Cleaner(std::result::Result<GenericCleaner<Verifiers>, String>);
+struct Cleaner(std::result::Result<GenericCleaner<Verifiers<BucketCheckpoint<R2Store>>>, String>);
 
 impl DurableObject for Cleaner {
     fn new(state: State, env: Env) -> Self {
-        let (origin, verifiers) = match verifiers() {
+        let setup = crate::check_config().and_then(|()| {
+            let bucket = load_public_bucket(&env, &CONFIG.name)
+                .map_err(|e| format!("public bucket: {e}"))?;
+            verifiers(&GENESIS, BucketCheckpoint(R2Store(bucket)))
+        });
+        let (origin, verifiers) = match setup {
             Ok(v) => v,
             Err(e) => {
                 log::error!("{}: cleaner refusing to start: {e}", CONFIG.name);
@@ -86,5 +92,84 @@ impl DurableObject for Cleaner {
             Ok(c) => c.alarm().await,
             Err(e) => Err(Error::RustError(format!("cleaner refused to start: {e}"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use futures_util::FutureExt as _;
+
+    use super::*;
+    use crate::{
+        batch_writer::{
+            BatchStore,
+            tests::{fast_key, genesis_with, genesis_with_keys},
+        },
+        signer::tests::{azul_note, signer},
+    };
+
+    /// A bucket holding only Azul's `checkpoint` object (or nothing).
+    #[derive(Default)]
+    struct Bucket(RefCell<Option<Vec<u8>>>);
+
+    impl BatchStore for &Bucket {
+        fn get(
+            &self,
+            key: &str,
+        ) -> impl Future<Output = std::result::Result<Option<Vec<u8>>, String>> {
+            assert_eq!(key, "checkpoint");
+            std::future::ready(Ok(self.0.borrow().clone()))
+        }
+
+        fn put_if_absent(
+            &self,
+            _: &str,
+            _: Vec<u8>,
+        ) -> impl Future<Output = std::result::Result<bool, String>> {
+            std::future::ready(Err("the Cleaner's verifier source never writes".into()))
+        }
+    }
+
+    /// Opens the bucket's checkpoint as Azul's Cleaner does: the source's list, then
+    /// `open_checkpoint` (`GenericCleaner::current_size`).
+    fn cleaner_size(v: &Verifiers<BucketCheckpoint<&Bucket>>, bucket: &Bucket) -> Result<u64> {
+        let list = v.verifiers().now_or_never().unwrap()?;
+        let note = bucket.0.borrow().clone().unwrap();
+        tlog_checkpoint::open_checkpoint(GENESIS.origin(), &list, u64::MAX, &note)
+            .map(|(cp, _)| cp.size())
+            .map_err(|e| Error::RustError(e.to_string()))
+    }
+
+    /// The Cleaner starts under a two-key genesis (v0.3.0 refused anything but one key), and
+    /// opens a checkpoint signed by either key, before and after a failover, but none signed
+    /// by a key outside the genesis.
+    #[test]
+    fn the_cleaner_starts_with_two_keys_and_follows_a_failover() {
+        let (ka, kb) = (fast_key(21), fast_key(22));
+        let genesis = genesis_with_keys(&[&ka, &kb]);
+        let bucket = Bucket::default();
+        let (name, v) = verifiers(&genesis, BucketCheckpoint(&bucket)).unwrap();
+        assert_eq!(name.as_str(), genesis.origin());
+        // No checkpoint yet: an error, not a panic.
+        assert!(v.verifiers().now_or_never().unwrap().is_err());
+        let (a, b) = (signer(&genesis, &ka), signer(&genesis, &kb));
+        *bucket.0.borrow_mut() = Some(azul_note(genesis.origin(), 300, 1, &[&a]));
+        assert_eq!(cleaner_size(&v, &bucket).unwrap(), 300);
+        *bucket.0.borrow_mut() = Some(azul_note(genesis.origin(), 600, 2, &[&b]));
+        assert_eq!(cleaner_size(&v, &bucket).unwrap(), 600);
+        let kc = fast_key(23);
+        let outside = signer(&genesis_with(&kc), &kc);
+        *bucket.0.borrow_mut() = Some(azul_note(genesis.origin(), 900, 3, &[&outside]));
+        assert!(v.verifiers().now_or_never().unwrap().is_err());
+        *bucket.0.borrow_mut() = Some(azul_note(genesis.origin(), 900, 3, &[&a, &b]));
+        assert!(v.verifiers().now_or_never().unwrap().is_err());
+    }
+
+    #[test]
+    fn the_cleaner_starts_with_the_embedded_genesis() {
+        let bucket = Bucket::default();
+        assert!(verifiers(&GENESIS, BucketCheckpoint(&bucket)).is_ok());
     }
 }
