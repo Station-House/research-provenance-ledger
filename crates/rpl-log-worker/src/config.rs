@@ -65,6 +65,14 @@ pub struct Config {
     /// A Durable Object location hint, or `null`.
     #[serde(default)]
     pub location_hint: Option<String>,
+    /// **TEST-ONLY** hooks for the local end-to-end test (default `false`; only
+    /// `config.dev.json` sets it). They take effect only if, in addition, the embedded genesis
+    /// pins nothing but TEST-ONLY authorities (`crate::test_only_hooks`). Today there is one:
+    /// `POST /seal` with the header `rpl-test-only-drop-seal-record: 1` moves the seal floor and
+    /// then drops the record, as a crash before its sequencing round would, so the test can
+    /// reach the stuck-floor state that `POST /seal/nudge` resolves.
+    #[serde(default)]
+    pub test_only_hooks: bool,
 }
 
 impl Config {

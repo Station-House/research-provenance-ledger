@@ -2,8 +2,8 @@
 // Cloudflare, Inc.; BSD-3-Clause, https://opensource.org/licenses/BSD-3-Clause).
 
 //! The Worker's HTTP API (the crate README documents it): `POST /add-entry`, the operator's
-//! `POST /seal` (timestamp-authority phase), `GET /receipt/<index>`, and the public objects
-//! `GET /checkpoint`, `GET /tile/...` and `GET /receipt-batch/...`.
+//! `POST /seal` and `POST /seal/nudge` (timestamp-authority phase), `GET /receipt/<index>`, and the
+//! public objects `GET /checkpoint`, `GET /tile/...` and `GET /receipt-batch/...`.
 
 use axum::{
     Router,
@@ -20,8 +20,9 @@ use generic_log_worker::{
 };
 use rpl_tlog::{
     Checkpoint, LeafIndex, Note,
+    api::SEAL_FLOOR_HEADER,
     genesis::BootstrapPhase,
-    seal::{MAX_SEAL_RECORD_LEN, is_reserved_entry},
+    seal::{MAX_SEAL_RECORD_LEN, is_reserved_entry, is_seal_nudge},
 };
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
@@ -39,7 +40,7 @@ use crate::{
         BATCH_KEY_PREFIX, BatchObject, ListFrom, ListPage, batch_key, find_batch_start,
         parse_batch_key,
     },
-    seal::{SEAL_ENDPOINT, SealOutcome},
+    seal::{SEAL_ENDPOINT, SEAL_NUDGE_ENDPOINT, SealOutcome, TEST_ONLY_DROP_RECORD_HEADER},
 };
 
 /// The Worker secret holding the interim submission token.
@@ -78,6 +79,7 @@ async fn main(req: HttpRequest, env: Env, _ctx: Context) -> Result<axum::http::R
     let response = Router::new()
         .route("/add-entry", post(add_entry))
         .route("/seal", post(seal))
+        .route("/seal/nudge", post(seal_nudge))
         .route("/receipt/{index}", get(get_receipt))
         .route("/checkpoint", get(get_checkpoint))
         .route("/tile/{*path}", get(get_tile))
@@ -244,6 +246,16 @@ fn reserved_entry() -> AxumResponse {
     )
 }
 
+/// The `add-entry` refusal for a body that starts with the seal-nudge prefix: only
+/// `/seal/nudge` appends a nudge, so a nudge always means the operator moved an idle log past a
+/// stuck seal floor.
+fn nudge_entry() -> AxumResponse {
+    plain(
+        StatusCode::BAD_REQUEST,
+        "entries starting with rpl-seal-nudge/ are reserved for the operator's seal nudge\n",
+    )
+}
+
 /// `POST /add-entry`.
 #[worker::send]
 async fn add_entry(State(env): State<Env>, headers: HeaderMap, body: Body) -> AxumResponse {
@@ -259,6 +271,9 @@ async fn add_entry(State(env): State<Env>, headers: HeaderMap, body: Body) -> Ax
     };
     if is_reserved_entry(&data) {
         return reserved_entry();
+    }
+    if is_seal_nudge(&data) {
+        return nudge_entry();
     }
     match sequence_and_receipt(&env, data.to_vec()).await {
         Ok(resp) => resp,
@@ -285,13 +300,46 @@ async fn seal(State(env): State<Env>, headers: HeaderMap, body: Body) -> AxumRes
             "the seal request must be 1 to 65535 bytes\n",
         );
     };
-    match seal_and_receipt(&env, data.to_vec()).await {
+    // TEST-ONLY: forwarded only when the hooks are on (`crate::test_only_hooks`).
+    let drop_record = crate::test_only_hooks()
+        && headers
+            .get(TEST_ONLY_DROP_RECORD_HEADER)
+            .is_some_and(|v| v.as_bytes() == b"1");
+    match seal_and_receipt(&env, SEAL_ENDPOINT, Some(data.to_vec()), drop_record).await {
         Ok(resp) => resp,
         Err(e) => internal(e),
     }
 }
 
-async fn seal_and_receipt(env: &Env, request: Vec<u8>) -> Result<AxumResponse> {
+/// `POST /seal/nudge`: the operator's seal nudge, handled by the Sequencer Durable Object
+/// (`crate::seal`) under the same gate as `/seal`, with the same credential; answers with the
+/// nudge's receipt, as `add-entry` does. The body is ignored (send none).
+#[worker::send]
+async fn seal_nudge(State(env): State<Env>, headers: HeaderMap) -> AxumResponse {
+    if GENESIS.bootstrap() != BootstrapPhase::TimestampAuthority {
+        return plain(
+            StatusCode::NOT_FOUND,
+            "no seal nudges outside the timestamp-authority phase\n",
+        );
+    }
+    if !authorized_by(&env, &headers, SEAL_TOKEN_SECRET) {
+        return unauthorized();
+    }
+    match seal_and_receipt(&env, SEAL_NUDGE_ENDPOINT, None, false).await {
+        Ok(resp) => resp,
+        Err(e) => internal(e),
+    }
+}
+
+/// Forwards a seal (`body`) or a nudge to the Sequencer Durable Object's `endpoint`, and answers
+/// with the appended entry's receipt, or the refusal (its status, message and, on a floor
+/// refusal, the `rpl-seal-floor` header).
+async fn seal_and_receipt(
+    env: &Env,
+    endpoint: &str,
+    body: Option<Vec<u8>>,
+    test_only_drop_record: bool,
+) -> Result<AxumResponse> {
     let stub = get_durable_object_stub(
         env,
         &CONFIG.name,
@@ -299,11 +347,16 @@ async fn seal_and_receipt(env: &Env, request: Vec<u8>) -> Result<AxumResponse> {
         generic_log_worker::SEQUENCER_BINDING,
         CONFIG.location_hint.as_deref(),
     )?;
+    let do_headers = Headers::new();
+    if test_only_drop_record {
+        do_headers.set(TEST_ONLY_DROP_RECORD_HEADER, "1")?;
+    }
     let req = Request::new_with_init(
-        &format!("http://fake_url.com{SEAL_ENDPOINT}"),
+        &format!("http://fake_url.com{endpoint}"),
         &RequestInit {
             method: Method::Post,
-            body: Some(request.into()),
+            headers: do_headers,
+            body: body.map(Into::into),
             ..Default::default()
         },
     )?;
@@ -320,19 +373,34 @@ async fn seal_and_receipt(env: &Env, request: Vec<u8>) -> Result<AxumResponse> {
     if resp.status_code() != 200 {
         let status =
             StatusCode::from_u16(resp.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let floor = resp.headers().get(SEAL_FLOOR_HEADER).ok().flatten();
         let text = resp.text().await.unwrap_or_default();
-        return Ok((
-            status,
-            [
-                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            text,
-        )
-            .into_response());
+        return Ok(refusal_response(status, text, floor.as_deref()));
     }
     let outcome: SealOutcome = deserialize(&resp.bytes().await?)?;
     receipt_after_sequencing(env, &outcome.metadata, &outcome.record).await
+}
+
+/// A refusal from the Sequencer Durable Object, passed on: its status and message, and on the
+/// `409` refusing `size(S) ≤ floor` the floor as the `rpl-seal-floor` header (a decimal; anything
+/// else from the object is dropped, so a client never reads a malformed floor).
+fn refusal_response(status: StatusCode, text: String, floor: Option<&str>) -> AxumResponse {
+    let mut resp = (
+        status,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        text,
+    )
+        .into_response();
+    if status == StatusCode::CONFLICT
+        && let Some(floor) = floor.and_then(parse_index)
+    {
+        resp.headers_mut()
+            .insert(SEAL_FLOOR_HEADER, HeaderValue::from(floor));
+    }
+    resp
 }
 
 /// Submits the entry to the sequencer (through a batcher if configured) unless the long-term
@@ -642,6 +710,30 @@ mod tests {
         assert!(is_reserved_entry(b"rpl-seal-record/v1\n1\n"));
         assert!(!is_reserved_entry(b"an ordinary entry"));
         assert_ne!(SEAL_TOKEN_SECRET, SUBMIT_TOKEN_SECRET);
+        // Seal nudges too: only /seal/nudge appends one.
+        let resp = nudge_entry();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(is_seal_nudge(&rpl_tlog::seal::seal_nudge_entry(7)));
+        assert!(!is_reserved_entry(&rpl_tlog::seal::seal_nudge_entry(7)));
+        assert!(!is_seal_nudge(b"an ordinary entry"));
+    }
+
+    /// Only the floor refusal carries `rpl-seal-floor`, and only a canonical decimal passes.
+    #[test]
+    fn the_floor_header_marks_only_floor_refusals() {
+        let floor = refusal_response(StatusCode::CONFLICT, "below\n".into(), Some("42"));
+        assert_eq!(floor.status(), StatusCode::CONFLICT);
+        assert_eq!(floor.headers()[SEAL_FLOOR_HEADER], "42");
+        assert_eq!(floor.headers()[header::CACHE_CONTROL], "no-store");
+        let gate = refusal_response(StatusCode::CONFLICT, "busy\n".into(), None);
+        assert!(gate.headers().get(SEAL_FLOOR_HEADER).is_none());
+        for bad in ["", "042", "-1", "x", "18446744073709551616"] {
+            let r = refusal_response(StatusCode::CONFLICT, String::new(), Some(bad));
+            assert!(r.headers().get(SEAL_FLOOR_HEADER).is_none(), "{bad:?}");
+        }
+        let other = refusal_response(StatusCode::UNPROCESSABLE_ENTITY, String::new(), Some("4"));
+        assert!(other.headers().get(SEAL_FLOOR_HEADER).is_none());
     }
 
     #[test]

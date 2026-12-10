@@ -1,6 +1,7 @@
-//! `POST /seal`: appending one seal record (SPEC §7.2, D57), independent of the Workers runtime
-//! so it can be tested natively. The Sequencer Durable Object runs [`handle_seal`] over its R2
-//! bucket, its Durable Object storage and its own pool ([`Sealer`]).
+//! `POST /seal`: appending one seal record (SPEC §7.2, D57), and `POST /seal/nudge`: appending
+//! one seal nudge when the log is stuck at the seal floor; independent of the Workers runtime so
+//! they can be tested natively. The Sequencer Durable Object runs [`Sealer::seal`] and
+//! [`Sealer::nudge`] over its R2 bucket, its Durable Object storage and its own pool.
 //!
 //! # What is checked before anything is appended
 //!
@@ -11,7 +12,8 @@
 //! 2. the genesis is in the timestamp-authority phase;
 //! 3. the body is a well-formed `rpl-seal-request/v1` (`rpl_tlog::seal`);
 //! 4. `size(S)` is above the persisted **seal floor** (the size of the last seal record this
-//!    log appended);
+//!    log appended); the `409` for `size(S) ≤ floor` names the floor ([`Refusal::floor`], the
+//!    `rpl-seal-floor` response header), so the operator can tell it from the gate's `409`;
 //! 5. `S` names the log's origin, `0 < size(S) ≤` the log's current size, and `S`'s root is the
 //!    log's own root at `size(S)`, computed from the hash tiles the log has written and
 //!    authenticated against the log's current checkpoint (never taken from the request);
@@ -49,17 +51,44 @@
 //!   strictly increase.
 //! - **Crashes.** If the isolate dies after the floor write and before the record is sequenced
 //!   (the pool is in memory), the record is lost and the floor has moved: the operator takes a
-//!   later, larger seal. A missing seal only delays; a duplicate would be a misbehaviour proof.
+//!   later, larger seal (on an idle log, after a nudge: below). A missing seal only delays; a
+//!   duplicate would be a misbehaviour proof.
 //!   The pool and the latch are both in memory, so a restart loses both together: no record is
 //!   left in a pool without its latch. If the floor write fails, nothing is appended. If the Durable Object's storage were lost,
 //!   Azul's sequencer refuses to run at all (its checkpoint is kept in the same storage).
 //! - **Nothing else appends seal records.** `POST /add-entry` refuses any entry that starts with
 //!   `rpl-seal-record/` (`rpl_tlog::seal::is_reserved_entry`), so a copy of a valid record can't be
 //!   resubmitted as a duplicate.
+//!
+//! # The seal nudge
+//!
+//! A lost record leaves the floor at `size(S)` while the log's size may stay at `size(S)`: on an
+//! idle log every later seal is refused, and the entries `S` covered stay unsealed past their
+//! merge deadlines. The floor rule is **not** relaxed. Instead [`Sealer::nudge`] (the operator's
+//! `POST /seal/nudge`, with `SEAL_TOKEN`) appends one ordinary entry,
+//! `rpl-seal-nudge/v1\n<floor>\n` (`rpl_tlog::seal::seal_nudge_entry`), so that a seal of the
+//! larger tree passes the floor. It runs under the same [`SealGate`] as a seal, and the same
+//! checks bound it:
+//!
+//! - it reads the floor and the log's current checkpoint exactly as a seal does (Durable Object
+//!   storage; the bucket's checkpoint opened under the genesis), and refuses with `409` unless
+//!   `size ≤ floor`, so it can never add entries to a log that is not stuck;
+//! - it holds the pool latch until its entry leaves the pool, like a seal record, so at most one
+//!   nudge (or seal record) is in a pool at a time: one nudge per stuck floor and round.
+//!
+//! **Safety.** A nudge is not a seal record (it doesn't start with `rpl-seal-record/`, and it
+//! carries no signature), so it can't count, alarm or move the floor. In the race where the
+//! bucket's checkpoint is stale and the "lost" record was in fact sequenced, a nudge only appends
+//! one harmless entry after it: the next seal is for a larger size, and sizes still strictly
+//! increase. `POST /add-entry` refuses entries starting with `rpl-seal-nudge/`, so only the
+//! operator appends one.
 
 use std::{cell::Cell, future::Future, pin::Pin, rc::Rc};
 
-use futures_util::FutureExt as _;
+use futures_util::{
+    FutureExt as _,
+    future::{LocalBoxFuture, Shared},
+};
 
 use rpl_tlog::{
     Checkpoint, LogSigner, SealError, SealRequest, WitnessPolicy,
@@ -73,6 +102,13 @@ use crate::{RplSequenceMetadata, batch_writer::BatchStore};
 
 /// The Sequencer Durable Object's internal path for a seal request (not a public route).
 pub(crate) const SEAL_ENDPOINT: &str = "/rpl_seal";
+
+/// The Sequencer Durable Object's internal path for a seal nudge (not a public route).
+pub(crate) const SEAL_NUDGE_ENDPOINT: &str = "/rpl_seal_nudge";
+
+/// **TEST-ONLY.** The request header that, with `crate::test_only_hooks`, makes `/seal` drop
+/// its record after the floor write ([`Sealer::test_only_drop_record`]). Ignored otherwise.
+pub(crate) const TEST_ONLY_DROP_RECORD_HEADER: &str = "rpl-test-only-drop-seal-record";
 
 /// The Durable Object storage key of the seal floor (a decimal string).
 pub(crate) const SEAL_FLOOR_KEY: &str = "rpl_seal_floor";
@@ -96,6 +132,9 @@ pub(crate) trait Appender {
         entry: Vec<u8>,
     ) -> impl Future<Output = Result<RplSequenceMetadata, String>> + 'static;
 }
+
+/// What an append resolves to: the entry's metadata once sequenced, or why it wasn't.
+type AppendResult = Result<RplSequenceMetadata, String>;
 
 /// A task, run to completion independently of the request that started it.
 pub(crate) type Task = Pin<Box<dyn Future<Output = ()>>>;
@@ -132,19 +171,36 @@ pub(crate) struct SealOutcome {
     pub record: Vec<u8>,
 }
 
-/// Why a seal request was refused: an HTTP status and a message.
+/// Why a seal or nudge request was refused: an HTTP status and a message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Refusal {
     /// The status.
     pub status: u16,
     /// The message (one line, ending with a newline).
     pub message: String,
+    /// The seal floor, on (and only on) the `409` refusing `size(S) ≤ floor`: sent as the
+    /// `rpl-seal-floor` response header, so the operator can tell that refusal from the gate's.
+    pub floor: Option<u64>,
 }
 
 fn refuse(status: u16, message: impl std::fmt::Display) -> Refusal {
     Refusal {
         status,
         message: format!("{message}\n"),
+        floor: None,
+    }
+}
+
+/// The `409` for `size(S) ≤ floor`, naming the floor ([`Refusal::floor`]).
+fn below_floor(size: u64, floor: u64) -> Refusal {
+    Refusal {
+        floor: Some(floor),
+        ..refuse(
+            409,
+            format!(
+                "seal sizes must strictly increase: size {size} is not above the seal floor {floor}"
+            ),
+        )
     }
 }
 
@@ -174,11 +230,11 @@ impl SealGate {
         if self.pooled.get() {
             return Err(refuse(
                 409,
-                "a seal record is still waiting for its sequencing round; retry",
+                "a seal record or nudge is still waiting for its sequencing round; retry",
             ));
         }
         if self.busy.replace(true) {
-            return Err(refuse(409, "another seal is in progress; retry"));
+            return Err(refuse(409, "another seal or nudge is in progress; retry"));
         }
         Ok(SealPass(self))
     }
@@ -287,6 +343,10 @@ pub(crate) struct Sealer<'a, S, F, A, D, R> {
     pub policy: &'a WitnessPolicy,
     /// The configured `max_entry_size`.
     pub max_entry_size: usize,
+    /// **TEST-ONLY** (the dev configuration's `test_only_hooks`, with a TEST-ONLY genesis, and a
+    /// request header; see `crate::test_only_hooks`): after the floor write, drop the record
+    /// instead of appending it, as a crash before its round would. Always `false` otherwise.
+    pub test_only_drop_record: bool,
 }
 
 impl<S: BatchStore, F: FloorStore, A: Appender, D: Detach, R: CryptoRng> Sealer<'_, S, F, A, D, R> {
@@ -306,16 +366,90 @@ impl<S: BatchStore, F: FloorStore, A: Appender, D: Detach, R: CryptoRng> Sealer<
         self.seal_exclusive(body).await
     }
 
+    /// Handles one `POST /seal/nudge` (see the [module documentation](self)): appends the seal
+    /// nudge for the current floor, only while the log's size is at most the floor, and returns
+    /// it with its metadata.
+    ///
+    /// # Errors
+    ///
+    /// `404` outside the timestamp-authority phase; `409` while a seal or nudge is in progress
+    /// or in the pool, when the log's size is above the floor (nothing to unstick), or for a log
+    /// with no checkpoint; `413` if the nudge is over `max_entry_size`; `503` if the append
+    /// fails; `500` for an internal failure.
+    pub(crate) async fn nudge(&self) -> Result<SealOutcome, Refusal> {
+        let _pass = self.gate.try_enter()?;
+        if self.policy.bootstrap() != BootstrapPhase::TimestampAuthority {
+            return Err(refuse(
+                404,
+                "seal nudges exist only in the timestamp-authority phase",
+            ));
+        }
+        let current = self
+            .floor
+            .get_floor()
+            .await
+            .map_err(|e| refuse(500, e))?
+            .unwrap_or(0);
+        let head = current_head(self.store, self.policy).await?;
+        if head.size > current {
+            return Err(refuse(
+                409,
+                format!(
+                    "the log's size {} is above the seal floor {current}: no nudge needed",
+                    head.size
+                ),
+            ));
+        }
+        let entry = rpl_tlog::seal::seal_nudge_entry(current);
+        if entry.len() > self.max_entry_size {
+            return Err(refuse(
+                413,
+                format!(
+                    "the nudge would be {} bytes, over max_entry_size {}",
+                    entry.len(),
+                    self.max_entry_size
+                ),
+            ));
+        }
+        let metadata = self
+            .append_detached(entry.clone())
+            .await
+            .map_err(|e| refuse(503, format!("the nudge's append failed ({e}); retry")))?;
+        Ok(SealOutcome {
+            metadata,
+            record: entry,
+        })
+    }
+
+    /// Appends `entry` from a **detached** task that owns the gate's pool latch until the append
+    /// completes (the entry has left the pool), and awaits it. A dropped request can't reopen the
+    /// gate while the entry waits for its round. No await separates the caller's last check from
+    /// starting the task.
+    fn append_detached(&self, entry: Vec<u8>) -> Shared<LocalBoxFuture<'static, AppendResult>> {
+        let hold = self.gate.hold_pool();
+        let append = self.appender.append(entry);
+        let task = async move {
+            let result = append.await;
+            drop(hold);
+            result
+        }
+        .boxed_local()
+        .shared();
+        self.detach.detach(Box::pin(task.clone().map(drop)));
+        task
+    }
+
     async fn seal_exclusive(&self, body: &[u8]) -> Result<SealOutcome, Refusal> {
         let Self {
-            gate,
+            gate: _,
             store,
             floor,
-            appender,
-            detach,
+            appender: _,
+            detach: _,
             signer,
             policy,
             max_entry_size,
+            test_only_drop_record,
         } = *self;
         if policy.bootstrap() != BootstrapPhase::TimestampAuthority {
             return Err(refuse(
@@ -343,13 +477,7 @@ impl<S: BatchStore, F: FloorStore, A: Appender, D: Detach, R: CryptoRng> Sealer<
             .map_err(|e| refuse(500, e))?
             .unwrap_or(0);
         if sealed.size <= current {
-            return Err(refuse(
-                409,
-                format!(
-                    "seal sizes must strictly increase: size {} is not above the seal floor {current}",
-                    sealed.size
-                ),
-            ));
+            return Err(below_floor(sealed.size, current));
         }
         let head = current_head(store, policy).await?;
         if sealed.size > head.size {
@@ -385,21 +513,19 @@ impl<S: BatchStore, F: FloorStore, A: Appender, D: Detach, R: CryptoRng> Sealer<
                 format!("writing the seal floor failed, nothing appended: {e}"),
             )
         })?;
+        if test_only_drop_record {
+            // TEST-ONLY: the floor moved and the record is lost, as after a crash before its
+            // round (an idle log is then stuck at the floor until a nudge).
+            return Err(refuse(
+                503,
+                "TEST-ONLY: the seal record was dropped after the floor write",
+            ));
+        }
         // From here the record can be in the pool. The append runs detached, owning the pool
         // latch until it completes (the record has left the pool), so a dropped request can't
         // reopen /seal while the record waits for its round. No await separates the floor
         // write above from starting the task.
-        let hold = gate.hold_pool();
-        let append = appender.append(record.clone());
-        let task = async move {
-            let result = append.await;
-            drop(hold);
-            result
-        }
-        .boxed_local()
-        .shared();
-        detach.detach(Box::pin(task.clone().map(drop)));
-        let metadata = task.await.map_err(|e| {
+        let metadata = self.append_detached(record.clone()).await.map_err(|e| {
             refuse(
                 503,
                 format!(
@@ -673,7 +799,31 @@ mod tests {
                 signer: &self.signer,
                 policy: &self.policy,
                 max_entry_size,
+                test_only_drop_record: false,
             }
+        }
+
+        async fn nudge_async(&self) -> Result<SealOutcome, Refusal> {
+            self.sealer(usize::try_from(crate::config::MAX_ENTRY_LEN).unwrap())
+                .nudge()
+                .await
+        }
+
+        fn nudge(&self) -> Result<SealOutcome, Refusal> {
+            block_on(self.nudge_async())
+        }
+
+        /// A seal whose record is lost after the floor write (a crash before its round).
+        fn lose_seal(&self, size: u64) {
+            let body = self.body(size, ABC);
+            let sealer = Sealer {
+                test_only_drop_record: true,
+                ..self.sealer(usize::try_from(crate::config::MAX_ENTRY_LEN).unwrap())
+            };
+            let r = block_on(sealer.seal(&body)).unwrap_err();
+            assert_eq!(r.status, 503);
+            assert!(r.message.contains("TEST-ONLY"), "{}", r.message);
+            assert_eq!(self.floor(), Some(size));
         }
 
         async fn seal_async(&self, body: &[u8]) -> Result<SealOutcome, Refusal> {
@@ -1141,5 +1291,211 @@ mod tests {
         let scan = SealScanner::scan_tiles(&f.policy, &m, &tiles).unwrap();
         assert_eq!(scan.counted().len(), 1);
         assert_eq!(scan.alarms(), []);
+    }
+    /// The floor refusal names the floor; the gate's refusal doesn't.
+    #[test]
+    fn the_floor_refusal_names_the_floor() {
+        let f = Fake::new(BootstrapPhase::TimestampAuthority);
+        f.seal(&f.body(4, ABC)).unwrap();
+        let r = f.seal(&f.body(4, ABC)).unwrap_err();
+        assert_eq!((r.status, r.floor), (409, Some(4)));
+        let r = f.seal(&f.body(3, ABC)).unwrap_err();
+        assert_eq!((r.status, r.floor), (409, Some(4)));
+        // Every other refusal, including the gate's 409, carries no floor.
+        let (a, b) = block_on(futures_util::future::join(
+            f.seal_async(&f.body(7, ABC)),
+            f.seal_async(&f.body(8, ABC)),
+        ));
+        assert!(a.is_ok());
+        let gate = b.unwrap_err();
+        assert_eq!((gate.status, gate.floor), (409, None));
+        let beyond = Fake::body_over(
+            &Checkpoint {
+                size: 99,
+                ..f.cp(9)
+            },
+            ABC,
+        );
+        assert_eq!(f.seal(&beyond).unwrap_err().floor, None);
+        assert_eq!(f.seal(b"junk").unwrap_err().floor, None);
+    }
+
+    /// Stuck at the floor (the record lost, the log idle): every seal is refused at the floor; a
+    /// nudge appends exactly the canonical entry; then a seal of the larger tree succeeds and
+    /// counts, with no alarm.
+    #[test]
+    fn a_nudge_unsticks_an_idle_log_and_a_larger_seal_follows() {
+        let f = Fake::new(BootstrapPhase::TimestampAuthority);
+        let size = f.log.borrow().size();
+        f.lose_seal(size);
+        assert_eq!(
+            *f.appended.borrow(),
+            Vec::<Vec<u8>>::new(),
+            "the record is lost"
+        );
+        let r = f.seal(&f.body(size, ABC)).unwrap_err();
+        assert_eq!((r.status, r.floor), (409, Some(size)));
+        // The nudge.
+        let out = f.nudge().unwrap();
+        assert_eq!(out.record, rpl_tlog::seal::seal_nudge_entry(size));
+        assert_eq!(out.metadata.leaf_index, size);
+        assert_eq!(*f.appended.borrow(), std::slice::from_ref(&out.record));
+        assert_eq!(f.floor(), Some(size), "a nudge moves no floor");
+        // The log is past the floor now: a second nudge is refused (it can't spam a live log).
+        let r = f.nudge().unwrap_err();
+        assert_eq!((r.status, r.floor), (409, None));
+        assert!(r.message.contains("no nudge needed"), "{}", r.message);
+        assert_eq!(f.appended.borrow().len(), 1);
+        // A seal of the larger tree passes the floor and counts.
+        let sealed = f.seal(&f.body(size + 1, ABC)).unwrap();
+        assert_eq!(f.floor(), Some(size + 1));
+        f.log.borrow_mut().append(b"cover");
+        let scan = f.scan();
+        let counted: Vec<(u64, u64)> = scan
+            .counted()
+            .iter()
+            .map(|c| (c.checkpoint().size, c.leaf_index()))
+            .collect();
+        assert_eq!(counted, [(size + 1, sealed.metadata.leaf_index)]);
+        assert_eq!(scan.alarms(), []);
+    }
+
+    /// A nudge is refused whenever the log's size is above the floor: before any seal (floor 0),
+    /// after a successful seal (its record follows the floor), and outside the phase.
+    #[test]
+    fn a_nudge_is_refused_unless_the_log_is_stuck() {
+        let f = Fake::new(BootstrapPhase::TimestampAuthority);
+        let r = f.nudge().unwrap_err();
+        assert_eq!((r.status, r.floor), (409, None));
+        f.seal(&f.body(4, ABC)).unwrap();
+        assert_eq!(f.nudge().unwrap_err().status, 409);
+        // Sealed the whole log: its record still puts the size above the floor.
+        let size = f.log.borrow().size();
+        f.seal(&f.body(size, ABC)).unwrap();
+        assert_eq!(f.nudge().unwrap_err().status, 409);
+        assert_eq!(f.appended.borrow().len(), 2, "only the two records");
+        // No checkpoint: 409, nothing appended.
+        let cp = f.objects.borrow_mut().remove("checkpoint").unwrap();
+        assert_eq!(f.nudge().unwrap_err().status, 409);
+        f.objects.borrow_mut().insert("checkpoint".into(), cp);
+        // A corrupt floor fails closed.
+        *f.floor.borrow_mut() = Some("01".into());
+        assert_eq!(f.nudge().unwrap_err().status, 500);
+        assert_eq!(f.appended.borrow().len(), 2);
+        let w = Fake::new(BootstrapPhase::Witnessed);
+        assert_eq!(w.nudge().unwrap_err().status, 404);
+        // Too small an entry limit: 413, nothing appended.
+        let g = Fake::new(BootstrapPhase::TimestampAuthority);
+        let size = g.log.borrow().size();
+        g.lose_seal(size);
+        let r = block_on(g.sealer(5).nudge()).unwrap_err();
+        assert_eq!(r.status, 413);
+        assert_eq!(*g.appended.borrow(), Vec::<Vec<u8>>::new());
+    }
+
+    /// The gate: two concurrent nudges, one runs.
+    #[test]
+    fn concurrent_nudges_append_one() {
+        let f = Fake::new(BootstrapPhase::TimestampAuthority);
+        let size = f.log.borrow().size();
+        f.lose_seal(size);
+        // Concurrently: one nudge runs, the other request (nudge or seal) is refused by the gate.
+        let (a, b) = block_on(futures_util::future::join(f.nudge_async(), f.nudge_async()));
+        assert!(a.is_ok());
+        let gate = b.unwrap_err();
+        assert_eq!((gate.status, gate.floor), (409, None));
+        assert!(gate.message.contains("in progress"), "{}", gate.message);
+        assert_eq!(f.appended.borrow().len(), 1);
+    }
+
+    /// A nudge and a seal exclude each other: the seal is refused by the gate, not the floor.
+    #[test]
+    fn a_nudge_and_a_seal_exclude_each_other() {
+        let f = Fake::new(BootstrapPhase::TimestampAuthority);
+        let size = f.log.borrow().size();
+        f.lose_seal(size);
+        let body = f.body(size, ABC);
+        let (nudged, sealed) = block_on(futures_util::future::join(
+            f.nudge_async(),
+            f.seal_async(&body),
+        ));
+        assert!(nudged.is_ok());
+        assert_eq!(
+            sealed.unwrap_err().floor,
+            None,
+            "the gate refused it, not the floor"
+        );
+    }
+
+    /// A nudge whose request is dropped while its entry waits in the pool keeps the gate closed
+    /// until its round: at most one nudge per round.
+    #[test]
+    fn a_dropped_nudge_keeps_the_gate_closed_until_its_round() {
+        let f = Fake::new(BootstrapPhase::TimestampAuthority);
+        let size = f.log.borrow().size();
+        f.lose_seal(size);
+        f.manual_rounds.set(true);
+        {
+            let mut fut = std::pin::pin!(f.nudge_async());
+            let mut cx = Context::from_waker(Waker::noop());
+            for _ in 0..1_000 {
+                if !f.pool.borrow().is_empty() {
+                    break;
+                }
+                assert!(fut.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(f.pool.borrow().len(), 1, "the nudge is in the pool");
+        }
+        let closed = |f: &Fake| {
+            let mut fut = std::pin::pin!(f.nudge_async());
+            let mut cx = Context::from_waker(Waker::noop());
+            let r = (0..1_000)
+                .find_map(|_| match fut.as_mut().poll(&mut cx) {
+                    Poll::Ready(r) => Some(r),
+                    Poll::Pending => None,
+                })
+                .expect("a second nudge was admitted while the first is in the pool")
+                .unwrap_err();
+            assert_eq!(r.status, 409);
+            assert!(r.message.contains("sequencing round"), "{}", r.message);
+        };
+        closed(&f);
+        f.drive();
+        closed(&f);
+        f.run_round();
+        f.drive();
+        assert!(f.tasks.borrow().is_empty());
+        assert_eq!(
+            *f.appended.borrow(),
+            [rpl_tlog::seal::seal_nudge_entry(size)]
+        );
+        f.manual_rounds.set(false);
+        assert!(f.seal(&f.body(size + 1, ABC)).is_ok());
+    }
+
+    /// The stale-read race: the "lost" record was in fact sequenced, but the bucket's checkpoint
+    /// still shows the size at the floor. A nudge then only appends one ordinary entry after the
+    /// record; the next seal is for a larger size; both records count, and nothing alarms.
+    #[test]
+    fn a_nudge_in_the_stale_checkpoint_race_raises_no_alarm() {
+        let f = Fake::new(BootstrapPhase::TimestampAuthority);
+        let size = f.log.borrow().size();
+        let stale = f.objects.borrow()["checkpoint"].clone();
+        let first = f.seal(&f.body(size, ABC)).unwrap();
+        assert_eq!(first.metadata.leaf_index, size);
+        // The bucket serves the checkpoint from before the record.
+        f.objects.borrow_mut().insert("checkpoint".into(), stale);
+        let nudge = f.nudge().unwrap();
+        assert_eq!(nudge.metadata.leaf_index, size + 1);
+        assert_eq!(nudge.record, rpl_tlog::seal::seal_nudge_entry(size));
+        // The round republished the real checkpoint; a seal of the larger tree follows.
+        let later = f.log.borrow().size();
+        f.seal(&f.body(later, ABC)).unwrap();
+        f.log.borrow_mut().append(b"cover");
+        let scan = f.scan();
+        let sizes: Vec<u64> = scan.counted().iter().map(|c| c.checkpoint().size).collect();
+        assert_eq!(sizes, [size, later]);
+        assert_eq!(scan.alarms(), []);
+        assert_eq!(f.floor(), Some(later));
     }
 }

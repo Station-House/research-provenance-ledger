@@ -11,5 +11,6 @@
     "max_batch_entries": 256,
     "batch_timeout_millis": 100,
     "clean_interval_secs": 60,
-    "location_hint": null
+    "location_hint": null,
+    "test_only_hooks": true
 }
