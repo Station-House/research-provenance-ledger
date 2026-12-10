@@ -11,8 +11,8 @@
 // No account ID here: the operator's shell selects the account (`CLOUDFLARE_ACCOUNT_ID`).
 //
 // Secrets: LOG_SIGNING_KEY (the log's composite key, read by the Sequencer only), SUBMIT_TOKEN
-// (bearer token for POST /add-entry) and SEAL_TOKEN (the operator's bearer token for POST /seal
-// and POST /seal/nudge, separate from SUBMIT_TOKEN). Every gate fails closed when its secret is
+// (bearer token for POST /add-entry) and SEAL_TOKEN (the operator's bearer token for POST /seal,
+// POST /seal/nudge and POST /init, separate from SUBMIT_TOKEN). Every gate fails closed when its secret is
 // unset. Dev: `rpl-ops dev-setup` writes them to the gitignored `.dev.vars`, which `wrangler dev`
 // loads. Staging and production: `wrangler secret put` (docs/DEPLOY.md); production leaves
 // SUBMIT_TOKEN unset until records are appended.

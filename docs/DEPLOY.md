@@ -68,7 +68,7 @@ creates it.
    checks that both configs say `"location_hint": "wnam"`.
 2. **Tools.** Rust stable with the `wasm32-unknown-unknown` target, `worker-build` 0.8.5
    (`cargo install --locked worker-build@0.8.5`), Node, `git`, `curl`, `openssl`, `xxd`, `age`
-   (production key only), the `cf` CLI (the zone steps) and `gh` (one repository secret). Then
+   (production key only), the `cf` CLI (the zone steps) and `gh` (one repository secret and one repository variable). Then
    the repository's pinned wrangler and the operator CLIs:
 
    ```sh
