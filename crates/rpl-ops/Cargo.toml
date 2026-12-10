@@ -1,7 +1,7 @@
 [package]
 name = "rpl-ops"
 description = "Operator CLI for the Research Provenance Ledger's log: composite key generation, genesis construction, and local dev setup for the sequencer Worker"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

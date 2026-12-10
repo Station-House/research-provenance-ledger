@@ -1,0 +1,29 @@
+# Changelog
+
+Earlier versions are recorded in the repository's history.
+
+## 0.1.2 (2026-12-10)
+
+### Added
+
+- `resign-checkpoint --genesis <genesis.bin> --checkpoint <note file> --key <key file> --out
+  <file> [--force]`, the tool of the sequencer's failover runbook (`crates/rpl-log-worker`'s
+  README): it opens the checkpoint note under the genesis policy (so the text must already carry
+  a valid kind-1 signature of a genesis log key), signs that exact checkpoint text with the
+  given code-1 genesis log key (kind 1, the genesis binding), and writes a note carrying only
+  the new key's signature line. It refuses a note that doesn't open, a key outside the genesis
+  or not of code 1, and any change to the text, and writes nothing then. Re-signing a tree head
+  that is already published adds no tree state, so it can't equivocate. It never uploads
+  anything.
+
+### Changed
+
+- `genesis` (and `dev-setup`) refuse a log key of any algorithm but code 1: the sequencer
+  Worker signs with code-1 keys only, so a key of code 2 or 3 pinned in a genesis (a standby
+  key, say) could never sign for the log. The genesis format itself still allows codes 1 to 3.
+
+- **TEST-ONLY** `dev-setup --test-only-standby-key`: the dev genesis pins a second, standby log
+  key after the active one (as SPEC D61's genesis does), and `<dir>/.dev/test-only-standby.vars`
+  (mode 0600) is a complete `.dev.vars` with the standby key as `LOG_SIGNING_KEY` and the same
+  tokens, for the sequencer's failover end-to-end test. A later `dev-setup --force` without the
+  flag removes the stale file.

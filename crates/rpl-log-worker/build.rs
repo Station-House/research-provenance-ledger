@@ -11,7 +11,8 @@
 //!   `DEPLOY_ENV` other than `dev`, so it can't be copied into a production build by mistake.
 //! - The genesis is `RPL_GENESIS_FILE` if set (a path relative to this crate, or absolute), else
 //!   `genesis.<DEPLOY_ENV>.bin`. It must decode as an `rpl_tlog::Genesis` whose origin is the
-//!   config's origin. The committed `genesis.dev.bin` is a **build-only** genesis: nobody holds
+//!   config's origin, and whose log keys are all code 1 (the only code the Worker signs with;
+//!   `rpl-ops genesis` refuses the others too). The committed `genesis.dev.bin` is a **build-only** genesis: nobody holds
 //!   its log key, so a Worker built with it refuses to sign. For local development,
 //!   `rpl-ops dev-setup` writes `.dev/genesis.bin` with a fresh key; build with
 //!   `RPL_GENESIS_FILE=.dev/genesis.bin`.
@@ -69,6 +70,18 @@ fn main() {
         genesis_path.display(),
         config_path.display()
     );
+    // The Worker decodes `LOG_SIGNING_KEY` as a code-1 key only (`signer::LOG_KEY_ALG`), so a
+    // genesis log key of another code could never sign: a standby key of code 2 or 3 would fail
+    // at failover. `rpl-ops genesis` refuses such a genesis too.
+    for (i, key) in genesis.log_keys().iter().enumerate() {
+        assert!(
+            key.algorithm() == rpl_tlog::rpl_sig::Algorithm::MlDsa87SlhDsaSha2_128s,
+            "{}: log_keys[{i}] has algorithm code {}, but the Worker signs with code-1 keys only \
+             (ML-DSA-87 + SLH-DSA-SHA2-128s)",
+            genesis_path.display(),
+            key.algorithm().code()
+        );
+    }
 
     fs::write(out.join("config.json"), &config_text).expect("writing config.json");
     fs::write(out.join("genesis.bin"), &genesis_bytes).expect("writing genesis.bin");

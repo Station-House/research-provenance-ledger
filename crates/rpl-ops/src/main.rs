@@ -3,7 +3,10 @@
 //! ```text
 //! rpl-ops keygen --origin <origin> --out <file>
 //! rpl-ops genesis --params <file.json> --out <genesis.bin> [--force]
-//! rpl-ops dev-setup [--dir <worker dir>] [--origin <origin>] [--test-only-tsa-dir <dir>] [--force]
+//! rpl-ops dev-setup [--dir <worker dir>] [--origin <origin>] [--test-only-tsa-dir <dir>]
+//!                   [--test-only-standby-key] [--force]
+//! rpl-ops resign-checkpoint --genesis <genesis.bin> --checkpoint <note file> --key <key file>
+//!                           --out <file> [--force]
 //! ```
 //!
 //! - `keygen` generates a code-1 composite key (ML-DSA-87 + SLH-DSA-SHA2-128s) for the log
@@ -11,7 +14,9 @@
 //!   new file with mode 0600, refusing to overwrite one. It prints the public key (base64) and
 //!   its RPL key ID.
 //! - `genesis` builds a genesis from a JSON description ([`params`] documents the schema),
-//!   writes its canonical encoding (the log's entry 0) and prints its pin.
+//!   writes its canonical encoding (the log's entry 0) and prints its pin. It refuses a log key
+//!   of any algorithm but code 1: the sequencer Worker signs with code-1 keys only, so a key of
+//!   another code (a standby key, say) could never sign for the log.
 //! - `dev-setup` generates, for the sequencer Worker's local development only, a dev key, a dev
 //!   genesis (the timestamp-authority phase with three placeholder authorities) and the Worker's
 //!   `.dev.vars` (`LOG_SIGNING_KEY`, and random `SUBMIT_TOKEN` and `SEAL_TOKEN`), in
@@ -19,7 +24,20 @@
 //!   with `--test-only-tsa-dir <dir>`, the dev genesis instead pins the certificates `<dir>/*.cer`
 //!   (the TEST-ONLY fixture authorities in `crates/rpl-tlog/tests/fixtures/tsa`), so a local
 //!   Worker accepts seal records with tokens signed by their committed keys; see
-//!   `test_only_tsas`. Nothing else in this tool reads test material.
+//!   `test_only_tsas`. Nothing else in this tool reads test material. **TEST-ONLY:** with
+//!   `--test-only-standby-key`, the dev genesis pins a second, standby log key after the active
+//!   one (as D61's genesis does), and `<dir>/.dev/test-only-standby.vars` (mode 0600) is a
+//!   complete `.dev.vars` with the standby key as `LOG_SIGNING_KEY` and the same tokens, so the
+//!   end-to-end test can restart the Worker under the standby key (a failover).
+//! - `resign-checkpoint` re-signs a checkpoint the log has already published with another
+//!   genesis log key, for the sequencer's failover runbook (`crates/rpl-log-worker/README.md`):
+//!   it opens the note (the bucket's current `checkpoint`) under the genesis policy, signs that
+//!   exact checkpoint text with the code-1 genesis log key in `--key` (a file as `keygen`
+//!   writes), and writes a note carrying only the new key's signature line to `--out` (mode
+//!   0644, refusing to overwrite unless `--force`). It refuses anything else. Re-signing a tree
+//!   head that is already published adds no tree state, so it can't equivocate; see
+//!   [`resign`]. It reads and writes local files only: uploading the result is the operator's
+//!   step.
 //!
 //! **Grease collisions.** Azul's checkpoint signing adds a grease signature line under the log's
 //! origin whose signed-note key ID is one of 256 fixed values (`SHA-256("grease\n" ‖ b)[:4]`).
@@ -28,6 +46,7 @@
 //! (a 2^-24 chance per key), and `genesis` rejects such a key.
 
 mod params;
+mod resign;
 
 use std::{
     collections::BTreeSet,
@@ -47,7 +66,7 @@ use rpl_tlog::{
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use params::{GenesisJson, dev_genesis_json, encode_hex};
+use params::{GenesisJson, dev_genesis_json, dev_genesis_json_with_keys, encode_hex};
 
 /// The log's key algorithm: code 1, ML-DSA-87 + SLH-DSA-SHA2-128s.
 const LOG_KEY_ALG: Algorithm = Algorithm::MlDsa87SlhDsaSha2_128s;
@@ -59,7 +78,10 @@ const DEV_VARS_HEADER: &str =
 const USAGE: &str = "usage:
   rpl-ops keygen --origin <origin> --out <file>
   rpl-ops genesis --params <file.json> --out <genesis.bin> [--force]
-  rpl-ops dev-setup [--dir <worker dir>] [--origin <origin>] [--test-only-tsa-dir <dir>] [--force]";
+  rpl-ops dev-setup [--dir <worker dir>] [--origin <origin>] [--test-only-tsa-dir <dir>]
+                    [--test-only-standby-key] [--force]
+  rpl-ops resign-checkpoint --genesis <genesis.bin> --checkpoint <note file> --key <key file>
+                            --out <file> [--force]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -135,12 +157,27 @@ fn run(args: &[String]) -> Result<(), String> {
             let o = Opts::parse(
                 rest,
                 &["--dir", "--origin", "--test-only-tsa-dir"],
-                &["--force"],
+                &["--test-only-standby-key", "--force"],
             )?;
             dev_setup(
                 Path::new(o.get("--dir").unwrap_or(".")),
                 o.get("--origin"),
                 o.get("--test-only-tsa-dir").map(Path::new),
+                o.flag("--test-only-standby-key"),
+                o.flag("--force"),
+            )
+        }
+        "resign-checkpoint" => {
+            let o = Opts::parse(
+                rest,
+                &["--genesis", "--checkpoint", "--key", "--out"],
+                &["--force"],
+            )?;
+            resign_checkpoint(
+                Path::new(o.require("--genesis")?),
+                Path::new(o.require("--checkpoint")?),
+                Path::new(o.require("--key")?),
+                Path::new(o.require("--out")?),
                 o.flag("--force"),
             )
         }
@@ -285,13 +322,26 @@ fn build_genesis(json: &GenesisJson) -> Result<Genesis, String> {
     Ok(genesis)
 }
 
-/// Rejects a genesis with a log key for which `bad` holds (a grease collision).
+/// Rejects a genesis with a log key the sequencer Worker can't sign with: a key of any
+/// algorithm but code 1 ([`LOG_KEY_ALG`]; the Worker decodes `LOG_SIGNING_KEY` as code 1 only,
+/// so a standby key of code 2 or 3 would fail at failover, and the genesis can't be changed),
+/// or one for which `bad` holds (a grease collision).
 fn check_log_keys(
     genesis: &Genesis,
     bad: impl Fn(&KeyName, &PublicKey) -> bool,
 ) -> Result<(), String> {
     let name = origin_name(genesis.origin())?;
     for (i, key) in genesis.log_keys().iter().enumerate() {
+        if key.algorithm() != LOG_KEY_ALG {
+            return Err(format!(
+                "log_keys[{i}]: algorithm code {}, but the sequencer (rpl-log-worker) signs with \
+                 code-{} keys only (ML-DSA-87 + SLH-DSA-SHA2-128s), so this key could never sign \
+                 for the log; use a code-{} key (rpl-ops keygen)",
+                key.algorithm().code(),
+                LOG_KEY_ALG.code(),
+                LOG_KEY_ALG.code()
+            ));
+        }
         if bad(&name, key) {
             return Err(format!(
                 "log_keys[{i}]: its signed-note key ID collides with one of Azul's grease lines \
@@ -317,6 +367,37 @@ fn genesis(params: &Path, out: &Path, force: bool) -> Result<(), String> {
     let genesis = build_genesis(&read_genesis_json(params)?)?;
     write_new_file(out, genesis.as_bytes(), force, false).map_err(io_err(out))?;
     print_genesis(&genesis, out);
+    Ok(())
+}
+
+/// `resign-checkpoint` (see [`resign`]): reads the genesis, the checkpoint note and the key,
+/// re-signs, and writes the new note to `out` only if every check passes.
+fn resign_checkpoint(
+    genesis_path: &Path,
+    checkpoint: &Path,
+    key: &Path,
+    out: &Path,
+    force: bool,
+) -> Result<(), String> {
+    let genesis = Genesis::from_bytes(&fs::read(genesis_path).map_err(io_err(genesis_path))?)
+        .map_err(|e| format!("{}: not a valid genesis: {e}", genesis_path.display()))?;
+    let note = fs::read(checkpoint).map_err(io_err(checkpoint))?;
+    let key = resign::read_key_file(key)?;
+    let r = resign::resign(&genesis, &note, key)?;
+    write_new_file(out, &r.note, force, false).map_err(io_err(out))?;
+    println!(
+        "wrote {}: the checkpoint of size {} (origin {}), its text unchanged, signed by genesis \
+         log key {} alone (the input was signed by genesis log key(s) {:?})",
+        out.display(),
+        r.size,
+        genesis.origin(),
+        r.signer,
+        r.input_signers
+    );
+    println!(
+        "Upload it as the bucket's `checkpoint` only as the runbook in crates/rpl-log-worker's \
+         README says (content type `text/plain; charset=utf-8`, cache control `no-store`)."
+    );
     Ok(())
 }
 
@@ -378,10 +459,39 @@ fn test_only_tsas(dir: &Path) -> Result<Vec<params::TsaJson>, String> {
         .collect())
 }
 
+/// The standby key's `.dev.vars` (TEST-ONLY), in `<dir>/.dev/`.
+const STANDBY_VARS: &str = "test-only-standby.vars";
+
+/// A `.dev.vars` with `key` as `LOG_SIGNING_KEY` and the two tokens, built in one zeroizing
+/// buffer reserved up front, so no secret is ever copied into a reallocated or temporary string.
+fn dev_vars(key: &SigningKey, token: &[u8; 32], seal_token: &[u8; 32]) -> Zeroizing<String> {
+    let secret = key.to_bytes();
+    let mut vars = Zeroizing::new(String::with_capacity(
+        DEV_VARS_HEADER.len()
+            + 16
+            + 2 * secret.len()
+            + 14
+            + 2 * token.len()
+            + 12
+            + 2 * seal_token.len()
+            + 2,
+    ));
+    vars.push_str(DEV_VARS_HEADER);
+    vars.push_str("LOG_SIGNING_KEY=");
+    push_hex(&mut vars, &secret);
+    vars.push_str("\nSUBMIT_TOKEN=");
+    push_hex(&mut vars, token);
+    vars.push_str("\nSEAL_TOKEN=");
+    push_hex(&mut vars, seal_token);
+    vars.push('\n');
+    vars
+}
+
 fn dev_setup(
     dir: &Path,
     origin: Option<&str>,
     test_only_tsa_dir: Option<&Path>,
+    test_only_standby_key: bool,
     force: bool,
 ) -> Result<(), String> {
     let origin = match origin {
@@ -394,7 +504,15 @@ fn dev_setup(
     fs::create_dir_all(&dev_dir).map_err(io_err(&dev_dir))?;
 
     let key = new_log_key(&origin)?;
-    let mut json = dev_genesis_json(&origin, key.public_key());
+    // Two fresh keys are distinct, with distinct note key IDs but with probability 2^-32;
+    // `build_genesis` refuses a genesis where they aren't.
+    let standby = test_only_standby_key
+        .then(|| new_log_key(&origin))
+        .transpose()?;
+    let mut json = match &standby {
+        Some(s) => dev_genesis_json_with_keys(&origin, &[key.public_key(), s.public_key()]),
+        None => dev_genesis_json(&origin, key.public_key()),
+    };
     if let Some(tsas) = test_only {
         json.timestamp_authorities = tsas;
     }
@@ -411,27 +529,20 @@ fn dev_setup(
     getrandom::fill(token.as_mut()).map_err(|e| format!("random source: {e}"))?;
     let mut seal_token = Zeroizing::new([0u8; 32]);
     getrandom::fill(seal_token.as_mut()).map_err(|e| format!("random source: {e}"))?;
-    // Built in one zeroizing buffer reserved up front, so no secret is ever copied into a
-    // reallocated or temporary string.
-    let secret = key.to_bytes();
-    let mut vars = Zeroizing::new(String::with_capacity(
-        DEV_VARS_HEADER.len()
-            + 16
-            + 2 * secret.len()
-            + 14
-            + 2 * token.len()
-            + 12
-            + 2 * seal_token.len()
-            + 2,
-    ));
-    vars.push_str(DEV_VARS_HEADER);
-    vars.push_str("LOG_SIGNING_KEY=");
-    push_hex(&mut vars, &secret);
-    vars.push_str("\nSUBMIT_TOKEN=");
-    push_hex(&mut vars, token.as_ref());
-    vars.push_str("\nSEAL_TOKEN=");
-    push_hex(&mut vars, seal_token.as_ref());
-    vars.push('\n');
+    let standby_path = dev_dir.join(STANDBY_VARS);
+    if let Some(standby) = &standby {
+        let vars = dev_vars(standby, &token, &seal_token);
+        write_new_file(&standby_path, vars.as_bytes(), force, true)
+            .map_err(io_err(&standby_path))?;
+    } else if force {
+        // A standby file from an earlier setup names a key this genesis doesn't pin.
+        match fs::remove_file(&standby_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err(&standby_path)(e)),
+        }
+    }
+    let vars = dev_vars(&key, &token, &seal_token);
     let vars_path = dir.join(".dev.vars");
     write_new_file(&vars_path, vars.as_bytes(), force, true).map_err(io_err(&vars_path))?;
 
@@ -443,6 +554,14 @@ fn dev_setup(
     println!("  {}", json_path.display());
     print_genesis(&genesis, &bin_path);
     println!("key_id: {}", encode_hex(&rpl_key_id(key.public_key())));
+    if let Some(standby) = &standby {
+        println!(
+            "TEST-ONLY: standby log key_id {}; {} (mode 0600) is a .dev.vars with it as \
+             LOG_SIGNING_KEY, for a failover test",
+            encode_hex(&rpl_key_id(standby.public_key())),
+            standby_path.display()
+        );
+    }
     if test_only_tsa_dir.is_some() {
         println!(
             "TEST-ONLY: the dev genesis pins the TEST-ONLY authorities {:?}; never use it for a \
@@ -522,6 +641,60 @@ mod tests {
         assert!(!collides_with_grease(&name, keys[2].public_key()));
     }
 
+    /// A log key of code 2 or 3 is refused (the sequencer signs with code 1 only), alone or as
+    /// a standby key beside a code-1 key, by `build_genesis` and by the `genesis` command, which
+    /// then writes nothing.
+    #[test]
+    fn a_genesis_with_a_log_key_not_of_code_1_is_refused() {
+        let key = |alg: Algorithm, seed: u8| {
+            let n = alg.slh_dsa_n();
+            SigningKey::from_seeds(
+                alg,
+                &[seed; 32],
+                &vec![seed; n],
+                &vec![seed; n],
+                &vec![seed; n],
+            )
+            .unwrap()
+        };
+        let active = key(LOG_KEY_ALG, 1);
+        let dir = tmp_dir("genesis-codes");
+        for (code, alg) in [
+            (2, Algorithm::MlDsa87SlhDsaSha2_192s),
+            (3, Algorithm::MlDsa87SlhDsaSha2_128f),
+        ] {
+            let other = key(alg, 2);
+            for (keys, i) in [
+                (vec![other.public_key()], 0),
+                (vec![active.public_key(), other.public_key()], 1),
+            ] {
+                let json = dev_genesis_json_with_keys("x.example/log", &keys);
+                // rpl-tlog's format allows it.
+                assert!(Genesis::new(json.to_params().unwrap()).is_ok());
+                let err = build_genesis(&json).unwrap_err();
+                assert!(
+                    err.contains(&format!("log_keys[{i}]: algorithm code {code}"))
+                        && err.contains("code-1 keys only"),
+                    "{err}"
+                );
+                let params = dir.join("g.json");
+                fs::write(&params, serde_json::to_string(&json).unwrap()).unwrap();
+                let out = dir.join("g.bin");
+                assert!(genesis(&params, &out, false).is_err());
+                assert!(!out.exists());
+            }
+        }
+        // Code 1 alone, and two code-1 keys, pass.
+        let standby = key(LOG_KEY_ALG, 3);
+        build_genesis(&dev_genesis_json("x.example/log", active.public_key())).unwrap();
+        build_genesis(&dev_genesis_json_with_keys(
+            "x.example/log",
+            &[active.public_key(), standby.public_key()],
+        ))
+        .unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn an_invalid_origin_is_rejected_before_any_key_is_generated() {
         for bad in ["", "has space", "a+b", "line\nbreak"] {
@@ -599,7 +772,7 @@ mod tests {
             r#"{ "origin": "rpl-dev.example/log" }"#,
         )
         .unwrap();
-        dev_setup(&dir, None, None, false).unwrap();
+        dev_setup(&dir, None, None, false, false).unwrap();
         let genesis =
             Genesis::from_bytes(&fs::read(dir.join(".dev/genesis.bin")).unwrap()).unwrap();
         assert_eq!(genesis.origin(), "rpl-dev.example/log");
@@ -631,11 +804,65 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         // Refuses to overwrite without --force; replaces everything with it.
-        assert!(dev_setup(&dir, None, None, false).is_err());
-        dev_setup(&dir, Some("other.example/log"), None, true).unwrap();
+        assert!(dev_setup(&dir, None, None, false, false).is_err());
+        dev_setup(&dir, Some("other.example/log"), None, false, true).unwrap();
         let g2 = Genesis::from_bytes(&fs::read(dir.join(".dev/genesis.bin")).unwrap()).unwrap();
         assert_eq!(g2.origin(), "other.example/log");
         assert_ne!(g2.log_keys(), genesis.log_keys());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// TEST-ONLY: `--test-only-standby-key` pins a standby key after the active one and writes
+    /// its `.dev.vars` beside the active one's, with the same tokens; a later setup without it
+    /// removes the stale standby file.
+    #[test]
+    fn dev_setup_can_pin_a_test_only_standby_key() {
+        let dir = tmp_dir("dev-setup-standby");
+        fs::write(
+            dir.join("config.dev.json"),
+            r#"{ "origin": "rpl-dev.example/log" }"#,
+        )
+        .unwrap();
+        dev_setup(&dir, None, None, true, false).unwrap();
+        let genesis =
+            Genesis::from_bytes(&fs::read(dir.join(".dev/genesis.bin")).unwrap()).unwrap();
+        assert_eq!(genesis.log_keys().len(), 2);
+        let vars = |path: &Path| {
+            let text = fs::read_to_string(path).unwrap();
+            let get = |name: &str| {
+                text.lines()
+                    .find_map(|l| l.strip_prefix(&format!("{name}=")))
+                    .unwrap()
+                    .to_owned()
+            };
+            let key = SigningKey::from_bytes(
+                LOG_KEY_ALG,
+                &params::decode_hex(&get("LOG_SIGNING_KEY")).unwrap(),
+            )
+            .unwrap();
+            (
+                key.public_key().clone(),
+                get("SUBMIT_TOKEN"),
+                get("SEAL_TOKEN"),
+            )
+        };
+        let standby_path = dir.join(".dev").join(STANDBY_VARS);
+        let (active, t1, s1) = vars(&dir.join(".dev.vars"));
+        let (standby, t2, s2) = vars(&standby_path);
+        assert_eq!(genesis.log_keys(), [active, standby]);
+        assert_eq!((t1, s1), (t2, s2), "the same tokens");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&standby_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Without the flag (and --force): one key, and the stale standby file is gone.
+        dev_setup(&dir, None, None, false, true).unwrap();
+        let genesis =
+            Genesis::from_bytes(&fs::read(dir.join(".dev/genesis.bin")).unwrap()).unwrap();
+        assert_eq!(genesis.log_keys().len(), 1);
+        assert!(!standby_path.exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -648,7 +875,7 @@ mod tests {
         )
         .unwrap();
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rpl-tlog/tests/fixtures/tsa");
-        dev_setup(&dir, None, Some(&fixtures), false).unwrap();
+        dev_setup(&dir, None, Some(&fixtures), false, false).unwrap();
         let genesis =
             Genesis::from_bytes(&fs::read(dir.join(".dev/genesis.bin")).unwrap()).unwrap();
         let tsas: Vec<(&str, usize)> = genesis
@@ -673,12 +900,12 @@ mod tests {
         );
         // A directory without certificates fails before anything is written.
         let empty = tmp_dir("dev-setup-tsa-empty");
-        let err = dev_setup(&empty, Some("x.example/log"), Some(&empty), false).unwrap_err();
+        let err = dev_setup(&empty, Some("x.example/log"), Some(&empty), false, false).unwrap_err();
         assert!(err.contains("no *.cer"), "{err}");
         assert!(!empty.join(".dev").exists());
         // A *.cer that isn't a file is refused, not skipped.
         fs::create_dir(empty.join("x.cer")).unwrap();
-        let err = dev_setup(&empty, Some("x.example/log"), Some(&empty), false).unwrap_err();
+        let err = dev_setup(&empty, Some("x.example/log"), Some(&empty), false, false).unwrap_err();
         assert!(err.contains("not a regular file"), "{err}");
         assert!(!empty.join(".dev").exists());
         fs::remove_dir_all(&dir).unwrap();

@@ -23,15 +23,17 @@ use worker::*;
 use crate::seal::TEST_ONLY_DROP_RECORD_HEADER;
 use crate::{
     CONFIG, RplLogEntry, RplSequenceMetadata,
-    batch_writer::{BatchStore, Round, write_receipt_batch},
+    batch_writer::{Round, write_receipt_batch},
     seal::{
         Appender, Detach, FloorStore, Refusal, SEAL_ENDPOINT, SEAL_FLOOR_KEY, SEAL_NUDGE_ENDPOINT,
         SealGate, SealOutcome, Sealer, Task, parse_floor,
     },
-    signer::{RplCheckpointSource, RplSigner, build_signer},
+    signer::{GenesisCheckpointKeys, RplCheckpointSource, RplSigner, build_signer},
+    storage::{BucketCheckpoint, R2Store, SequencerCheckpoints},
 };
 
-type Inner = GenericSequencer<RplLogEntry, RplSequenceMetadata, RplCheckpointSource>;
+type Inner =
+    GenericSequencer<RplLogEntry, RplSequenceMetadata, RplCheckpointSource<SequencerCheckpoints>>;
 
 /// A running sequencer: Azul's, plus what `/seal` needs.
 struct Running {
@@ -62,6 +64,10 @@ impl DurableObject for Sequencer {
             Ok(p) => Rc::new(p),
             Err(e) => return Sequencer(Err(format!("genesis policy: {e}"))),
         };
+        let keys = match GenesisCheckpointKeys::new(&crate::GENESIS) {
+            Ok(k) => Rc::new(k),
+            Err(e) => return Sequencer(Err(format!("genesis log keys: {e}"))),
+        };
         let bucket = match load_public_bucket(&env, &CONFIG.name) {
             Ok(b) => b,
             Err(e) => return Sequencer(Err(format!("public bucket: {e}"))),
@@ -75,7 +81,14 @@ impl DurableObject for Sequencer {
         let config = SequencerConfig {
             name: CONFIG.name.clone(),
             origin,
-            checkpoint_source: RplCheckpointSource::new(Rc::clone(&signer)),
+            checkpoint_source: RplCheckpointSource::new(
+                Rc::clone(&signer),
+                keys,
+                SequencerCheckpoints {
+                    storage: state.storage(),
+                    bucket: BucketCheckpoint(R2Store(bucket.clone())),
+                },
+            ),
             checkpoint_extension: Box::new(|_| vec![]),
             sequence_interval: Duration::from_millis(CONFIG.p_batch_millis),
             max_sequence_skips: CONFIG.max_sequence_skips,
@@ -334,37 +347,4 @@ fn receipt_batch_callback(
             })
         },
     )
-}
-
-/// The public bucket as a [`BatchStore`]: reads, and create-only writes through an R2
-/// conditional put (`onlyIf: { etagDoesNotMatch: "*" }`).
-struct R2Store(Bucket);
-
-impl BatchStore for R2Store {
-    async fn get(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, String> {
-        let Some(obj) = self.0.get(key).execute().await.map_err(|e| e.to_string())? else {
-            return Ok(None);
-        };
-        let body = obj.body().ok_or_else(|| format!("{key}: no body"))?;
-        body.bytes().await.map(Some).map_err(|e| e.to_string())
-    }
-
-    async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> std::result::Result<bool, String> {
-        let written = self
-            .0
-            .put(key, bytes)
-            .http_metadata(HttpMetadata {
-                content_type: Some("text/plain; charset=utf-8".into()),
-                cache_control: Some("public, max-age=604800, immutable".into()),
-                ..Default::default()
-            })
-            .only_if(Conditional {
-                etag_does_not_match: Some("*".into()),
-                ..Default::default()
-            })
-            .execute()
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(written.is_some())
-    }
 }
