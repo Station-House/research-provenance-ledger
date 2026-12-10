@@ -50,6 +50,14 @@ jobs:
       # Also builds rpl-publisher's library for wasm32.
       - name: Clippy (wasm32), the publisher Worker
         run: cargo clippy --target wasm32-unknown-unknown -p rpl-publisher-worker -- -D warnings
+      # The alert Tail Worker's wasm-only code (the Durable Object, the Slack post), with the
+      # TEST-ONLY hook feature too.
+      - name: Clippy (wasm32), the alert Worker
+        run: cargo clippy --target wasm32-unknown-unknown -p rpl-alert-worker --all-features -- -D warnings
+      # The freshness check's tests (tools/rpl-freshness: stdlib only, no network), with the
+      # runner's own python3.
+      - name: Freshness check tests
+        run: python3 -m unittest discover -s tools/rpl-freshness -p 'test_*.py'
       - name: Install worker-build
         run: worker-build --version 2>/dev/null | grep -qx '0.8.5' || cargo install worker-build@0.8.5 --locked
       # The Worker's own build, against the committed build-only dev genesis. Stable Rust, so
