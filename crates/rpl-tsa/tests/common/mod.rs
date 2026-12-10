@@ -15,7 +15,7 @@ use p384::ecdsa::signature::hazmat::PrehashSigner;
 use p384::pkcs8::DecodePrivateKey as _;
 use rand::SeedableRng;
 use sha1::Sha1;
-use sha2::{Digest, Sha256, Sha384};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 
 /// The public test checkpoint every fixture attests: `example.org/rpl-test`, size 1, zero root.
 pub const ORIGIN: &str = "example.org/rpl-test";
@@ -108,6 +108,13 @@ pub fn ctx(n: u8, content: &[u8]) -> Vec<u8> {
 
 pub const SHA256: &str = "2.16.840.1.101.3.4.2.1";
 pub const SHA384: &str = "2.16.840.1.101.3.4.2.2";
+pub const SHA512: &str = "2.16.840.1.101.3.4.2.3";
+pub const SHA1: &str = "1.3.14.3.2.26";
+pub const CONTENT_TYPE: &str = "1.2.840.113549.1.9.3";
+pub const MESSAGE_DIGEST: &str = "1.2.840.113549.1.9.4";
+pub const TST_INFO: &str = "1.2.840.113549.1.9.16.1.4";
+pub const SIGNING_CERT_V2: &str = "1.2.840.113549.1.9.16.2.47";
+pub const ALG_PROTECTION: &str = "1.2.840.113549.1.9.52";
 
 // --- TSTInfo ------------------------------------------------------------------------------
 
@@ -126,10 +133,31 @@ pub fn tst_info(imprint: &[u8; 32], gen_time: &str, nonce: Option<&[u8]>) -> Vec
     seq(&parts)
 }
 
+/// A `TSTInfo` with the given version and imprint algorithm, `genTime` 20261210120000Z, and
+/// `extra` fields (accuracy, ordering, nonce, tsa, extensions, in that order) after it.
+pub fn tst_custom(version: u8, imprint_alg: &str, extra: &[Vec<u8>]) -> Vec<u8> {
+    let mut parts = vec![
+        uint(&[version]),
+        oid("1.2.3.4.1"),
+        seq(&[seq(&[oid(imprint_alg), null()]), octets(&imprint())]),
+        uint(&[42]),
+        tlv(0x18, b"20261210120000Z"),
+    ];
+    parts.extend_from_slice(extra);
+    seq(&parts)
+}
+
+/// An `Attribute` with the given values.
+pub fn attr(type_oid: &str, values: &[Vec<u8>]) -> Vec<u8> {
+    seq(&[oid(type_oid), set(values)])
+}
+
 // --- Token builder ------------------------------------------------------------------------
 
 pub enum Key {
     P384(p384::ecdsa::SigningKey),
+    /// P-384 signing with SHA-512 (`ecdsa-with-SHA512`, SHA-512 digest).
+    P384Sha512(p384::ecdsa::SigningKey),
     RsaPkcs1(rsa::PrivateKey),
     RsaPss(rsa::PrivateKey),
 }
@@ -155,6 +183,7 @@ impl Key {
     fn algorithms(&self) -> (Vec<u8>, Vec<u8>) {
         match self {
             Self::P384(_) => (seq(&[oid(SHA384)]), seq(&[oid("1.2.840.10045.4.3.3")])),
+            Self::P384Sha512(_) => (seq(&[oid(SHA512)]), seq(&[oid("1.2.840.10045.4.3.4")])),
             Self::RsaPkcs1(_) => (
                 seq(&[oid(SHA256)]),
                 seq(&[oid("1.2.840.113549.1.1.11"), null()]),
@@ -174,6 +203,7 @@ impl Key {
     fn digest(&self, data: &[u8]) -> Vec<u8> {
         match self {
             Self::P384(_) => Sha384::digest(data).to_vec(),
+            Self::P384Sha512(_) => Sha512::digest(data).to_vec(),
             _ => Sha256::digest(data).to_vec(),
         }
     }
@@ -183,6 +213,11 @@ impl Key {
         match self {
             Self::P384(k) => {
                 let sig: p384::ecdsa::Signature = k.sign_prehash(&Sha384::digest(message)).unwrap();
+                let (r, s) = sig.split_bytes();
+                seq(&[uint(&r), uint(&s)])
+            }
+            Self::P384Sha512(k) => {
+                let sig: p384::ecdsa::Signature = k.sign_prehash(&Sha512::digest(message)).unwrap();
                 let (r, s) = sig.split_bytes();
                 seq(&[uint(&r), uint(&s)])
             }
@@ -204,7 +239,7 @@ impl Key {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SigningCert {
     /// `signingCertificateV2` over the signer's certificate.
     V2,
@@ -216,6 +251,13 @@ pub enum SigningCert {
     V2ExplicitSha256,
     /// Neither attribute.
     Absent,
+    /// `signingCertificateV2` with one `ESSCertIDv2` built from these parts: an optional
+    /// `hashAlgorithm` encoding, the hash, and an optional `issuerSerial` encoding.
+    V2With {
+        hash_alg: Option<Vec<u8>>,
+        hash: Vec<u8>,
+        issuer_serial: Option<Vec<u8>>,
+    },
 }
 
 pub struct Signer {
@@ -226,6 +268,16 @@ pub struct Signer {
     pub signing_cert: SigningCert,
     /// Identify the signer by subject key identifier instead of issuer and serial.
     pub by_ski: bool,
+    /// Replaces the key's `digestAlgorithm` encoding.
+    pub digest_alg: Option<Vec<u8>>,
+    /// Replaces the key's `signatureAlgorithm` encoding.
+    pub sig_alg: Option<Vec<u8>>,
+    /// Attributes added to the standard ones.
+    pub extra_attrs: Vec<Vec<u8>>,
+    /// Replaces the whole attribute list (the standard ones come from [`standard_attrs`]).
+    pub attrs: Option<Vec<Vec<u8>>>,
+    /// Keep the attributes in the given order instead of sorting the SET OF.
+    pub unsorted_attrs: bool,
 }
 
 impl Signer {
@@ -236,12 +288,17 @@ impl Signer {
             signed_attrs: true,
             signing_cert: SigningCert::V2,
             by_ski: false,
+            digest_alg: None,
+            sig_alg: None,
+            extra_attrs: Vec::new(),
+            attrs: None,
+            unsorted_attrs: false,
         }
     }
 }
 
 /// The `TBSCertificate` fields we need: issuer (DER), serial (DER INTEGER), SKI value.
-fn cert_ids(cert: &[u8]) -> (Vec<u8>, Vec<u8>, Option<Vec<u8>>) {
+pub fn cert_ids(cert: &[u8]) -> (Vec<u8>, Vec<u8>, Option<Vec<u8>>) {
     use der::Decode;
     let c = x509_cert::Certificate::from_der(cert).unwrap();
     let tbs = c.tbs_certificate();
@@ -256,6 +313,46 @@ fn cert_ids(cert: &[u8]) -> (Vec<u8>, Vec<u8>, Option<Vec<u8>>) {
     )
 }
 
+/// The standard signed attributes: content-type, message-digest, and the signing-certificate
+/// attribute `signer.signing_cert` asks for.
+pub fn standard_attrs(signer: &Signer, tst: &[u8]) -> Vec<Vec<u8>> {
+    let (issuer, serial, _) = cert_ids(&signer.cert);
+    let mut attrs = vec![
+        attr(CONTENT_TYPE, &[oid(TST_INFO)]),
+        attr(MESSAGE_DIGEST, &[octets(&signer.key.digest(tst))]),
+    ];
+    let issuer_serial = seq(&[seq(&[ctx(4, &issuer)]), serial]);
+    let v2 = |cert_id: Vec<u8>| attr(SIGNING_CERT_V2, &[seq(&[seq(&[cert_id])])]);
+    match &signer.signing_cert {
+        SigningCert::V2 => attrs.push(v2(seq(&[octets(&sha256(&signer.cert)), issuer_serial]))),
+        SigningCert::V1 => attrs.push(attr(
+            "1.2.840.113549.1.9.16.2.12",
+            &[seq(&[seq(&[seq(&[
+                octets(&Sha1::digest(&signer.cert)),
+                issuer_serial,
+            ])])])],
+        )),
+        SigningCert::Wrong => attrs.push(v2(seq(&[octets(&sha256(&local("ca.cer")))]))),
+        SigningCert::V2ExplicitSha256 => attrs.push(v2(seq(&[
+            seq(&[oid(SHA256)]),
+            octets(&sha256(&signer.cert)),
+        ]))),
+        SigningCert::Absent => {}
+        SigningCert::V2With {
+            hash_alg,
+            hash,
+            issuer_serial,
+        } => {
+            let mut parts = Vec::new();
+            parts.extend(hash_alg.clone());
+            parts.push(octets(hash));
+            parts.extend(issuer_serial.clone());
+            attrs.push(v2(seq(&parts)));
+        }
+    }
+    attrs
+}
+
 fn signer_info(signer: &Signer, tst: &[u8]) -> Vec<u8> {
     let (issuer, serial, ski) = cert_ids(&signer.cert);
     let (sid, version) = if signer.by_ski {
@@ -264,48 +361,20 @@ fn signer_info(signer: &Signer, tst: &[u8]) -> Vec<u8> {
         (seq(&[issuer.clone(), serial.clone()]), 1)
     };
     let (digest_alg, sig_alg) = signer.key.algorithms();
+    let digest_alg = signer.digest_alg.clone().unwrap_or(digest_alg);
+    let sig_alg = signer.sig_alg.clone().unwrap_or(sig_alg);
     let mut parts = vec![uint(&[version]), sid, digest_alg];
     let to_sign = if signer.signed_attrs {
-        let mut attrs = vec![
-            seq(&[
-                oid("1.2.840.113549.1.9.3"),
-                set(&[oid("1.2.840.113549.1.9.16.1.4")]),
-            ]),
-            seq(&[
-                oid("1.2.840.113549.1.9.4"),
-                set(&[octets(&signer.key.digest(tst))]),
-            ]),
-        ];
-        let issuer_serial = seq(&[seq(&[ctx(4, &issuer)]), serial]);
-        match signer.signing_cert {
-            SigningCert::V2 => attrs.push(seq(&[
-                oid("1.2.840.113549.1.9.16.2.47"),
-                set(&[seq(&[seq(&[seq(&[
-                    octets(&sha256(&signer.cert)),
-                    issuer_serial,
-                ])])])]),
-            ])),
-            SigningCert::V1 => attrs.push(seq(&[
-                oid("1.2.840.113549.1.9.16.2.12"),
-                set(&[seq(&[seq(&[seq(&[
-                    octets(&Sha1::digest(&signer.cert)),
-                    issuer_serial,
-                ])])])]),
-            ])),
-            SigningCert::Wrong => attrs.push(seq(&[
-                oid("1.2.840.113549.1.9.16.2.47"),
-                set(&[seq(&[seq(&[seq(&[octets(&sha256(&local("ca.cer")))])])])]),
-            ])),
-            SigningCert::V2ExplicitSha256 => attrs.push(seq(&[
-                oid("1.2.840.113549.1.9.16.2.47"),
-                set(&[seq(&[seq(&[seq(&[
-                    seq(&[oid(SHA256)]),
-                    octets(&sha256(&signer.cert)),
-                ])])])]),
-            ])),
-            SigningCert::Absent => {}
-        }
-        let attrs = set(&attrs);
+        let mut attrs = signer
+            .attrs
+            .clone()
+            .unwrap_or_else(|| standard_attrs(signer, tst));
+        attrs.extend(signer.extra_attrs.iter().cloned());
+        let attrs = if signer.unsorted_attrs {
+            tlv(0x31, &attrs.concat())
+        } else {
+            set(&attrs)
+        };
         // [0] IMPLICIT in the SignerInfo; the signature covers the SET OF encoding.
         let mut implicit = attrs.clone();
         implicit[0] = 0xa0;
@@ -322,7 +391,11 @@ fn signer_info(signer: &Signer, tst: &[u8]) -> Vec<u8> {
 /// A token (`ContentInfo`) over `tst` signed by every signer, carrying `certs`.
 pub fn token(tst: &[u8], signers: &[&Signer], certs: &[Vec<u8>]) -> Vec<u8> {
     let infos: Vec<Vec<u8>> = signers.iter().map(|s| signer_info(s, tst)).collect();
-    let mut digest_algs: Vec<Vec<u8>> = signers.iter().map(|s| s.key.algorithms().0).collect();
+    let mut digest_algs: Vec<Vec<u8>> = signers
+        .iter()
+        .map(|s| s.digest_alg.clone().unwrap_or_else(|| s.key.algorithms().0))
+        .collect();
+    digest_algs.sort();
     digest_algs.dedup();
     let mut sd = vec![
         uint(&[3]),
@@ -334,6 +407,11 @@ pub fn token(tst: &[u8], signers: &[&Signer], certs: &[Vec<u8>]) -> Vec<u8> {
     }
     sd.push(set(&infos));
     seq(&[oid("1.2.840.113549.1.7.2"), ctx(0, &seq(&sd))])
+}
+
+/// A token signed by `signer` over `tst`, carrying the signer's certificate.
+pub fn signed(signer: &Signer, tst: &[u8]) -> Vec<u8> {
+    token(tst, &[signer], std::slice::from_ref(&signer.cert))
 }
 
 /// A P-384 token from the `p384` fixture key over a `TSTInfo` with the given `genTime`.
