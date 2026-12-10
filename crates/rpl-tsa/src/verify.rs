@@ -8,7 +8,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use x509_cert::Certificate;
 use x509_cert::ext::pkix::name::GeneralName;
-use x509_cert::ext::pkix::{ExtendedKeyUsage, KeyUsage, SubjectKeyIdentifier};
+use x509_cert::ext::pkix::{BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectKeyIdentifier};
 
 use crate::algorithm::{
     self, HashAlgorithm, SignatureAlgorithm, digest_algorithm, oid, same_algorithm,
@@ -18,23 +18,45 @@ use crate::asn1::{
     TimeStampResp, TstInfo,
 };
 use crate::cms::{Attribute, ContentInfo, SignedData, SignerIdentifier, SignerInfo};
-use crate::error::{TsaError, decode_strict, malformed};
+use crate::error::{IssuerError, TsaError, decode_strict, malformed};
 use crate::limits::{
     MAX_AUTHORITIES, MAX_CERTIFICATE_LEN, MAX_EXTRA_CERTIFICATES, MAX_PINS_PER_AUTHORITY,
     MAX_RESPONSE_LEN, MAX_TOKEN_LEN, MAX_TOKENS,
 };
-use crate::time::{parse_generalized_time, secs_to_ms};
+use crate::time::{GenTime, parse_generalized_time, secs_to_ms};
 
-/// A timestamp authority pinned by the SHA-256 of its signing certificates (DER).
+/// What an authority's pins are hashes of.
+///
+/// Either way a pin is the SHA-256 of a DER certificate and the pins are the whole trust anchor:
+/// no path is built to a root store and nothing is checked for revocation.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PinKind {
+    /// The authority's **signing (leaf) certificates** (D56, `rpl-tlog` genesis format 2): a
+    /// token counts if the SHA-256 of the certificate its `SignerInfo` identifies is a pin.
+    /// [`verify_token`], [`verify_token_with_certificates`], [`verify_response`] and
+    /// [`attestations`] use this kind.
+    SigningCertificate,
+    /// The authority's **issuing CA certificates** (`rpl-tlog` genesis format 3): a token counts
+    /// if a certificate in the token whose SHA-256 is a pin **directly** issued the certificate
+    /// its `SignerInfo` identifies, as the crate documentation's "Issuing-CA pins" lists. An
+    /// authority's leaf can then rotate (some authorities serve several at once) without a
+    /// change to its pins.
+    IssuingCa,
+}
+
+/// A timestamp authority pinned by the SHA-256 of certificates (DER): its signing certificates
+/// or its issuing CAs' certificates, by [`PinKind`], which the caller passes alongside the list.
 ///
 /// The pins are the whole trust anchor: there is no path validation to a root store and no
 /// revocation checking. An authority may have up to [`MAX_PINS_PER_AUTHORITY`] pins, so a
 /// rotation can be staged before the authority switches certificates; a token counts for the
-/// authority if its signing certificate matches **any** of them, and the authority counts **once
-/// by name** however many of its pins appear ([`attestations`]). Adding a pin is, in the ledger, a
-/// `ParamChange` to `P_tsa_list` (SPEC §7.2 and §7.5).
+/// authority if it matches **any** of them, and the authority counts **once by name** however
+/// many of its pins appear ([`attestations`]). Adding a pin is, in the ledger, a `ParamChange` to
+/// `P_tsa_list` (SPEC §7.2 and §7.5).
 ///
-/// `rpl-tlog`'s genesis (format 2, D56) lists one to four pins per authority.
+/// `rpl-tlog`'s genesis lists one to four pins per authority: signing certificates in format 2
+/// (D56), issuing CAs in format 3.
 ///
 /// Implemented for `(name, cert_sha256)` and `(name, Vec<cert_sha256>)` pairs; a caller with its
 /// own authority type (such as `rpl-tlog`'s genesis `TimestampAuthority`) can implement it
@@ -42,7 +64,8 @@ use crate::time::{parse_generalized_time, secs_to_ms};
 pub trait PinnedAuthority {
     /// The authority's name, as listed. Entries with the same name are one authority.
     fn name(&self) -> &str;
-    /// SHA-256 of each of the authority's signing certificates (DER).
+    /// SHA-256 of each of the authority's pinned certificates (DER): signing certificates or
+    /// issuing CAs, by the [`PinKind`] the caller verifies under.
     fn cert_sha256s(&self) -> &[[u8; 32]];
 }
 
@@ -79,7 +102,7 @@ impl<T: PinnedAuthority + ?Sized> PinnedAuthority for &T {
 /// Checks an authority list: at most [`MAX_AUTHORITIES`] entries, each with at least one pin; at
 /// most [`MAX_PINS_PER_AUTHORITY`] distinct pins per name (counting every entry with that name);
 /// and no pin under two different names, which would let one certificate count for two
-/// authorities. Every verification function calls it.
+/// authorities. Every verification function calls it, whatever the [`PinKind`].
 ///
 /// # Errors
 ///
@@ -145,7 +168,8 @@ pub struct Accuracy {
 /// A verified time attestation: what one valid token says, and who said it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimeAttestation {
-    /// Index of the first entry in the authority list that pins the signing certificate.
+    /// Index of the first entry in the authority list that pins the signing certificate
+    /// ([`PinKind::SigningCertificate`]) or a valid issuer of it ([`PinKind::IssuingCa`]).
     pub authority_index: usize,
     /// That authority's name: the identity [`attestations`] counts by.
     pub authority_name: String,
@@ -159,7 +183,9 @@ pub struct TimeAttestation {
     pub policy: String,
     /// The signature algorithm and key size.
     pub signature_algorithm: SignatureAlgorithm,
-    /// SHA-256 of the signing certificate (DER), equal to one of the authority's pins.
+    /// SHA-256 of the signing certificate (DER): one of the authority's pins under
+    /// [`PinKind::SigningCertificate`]; under [`PinKind::IssuingCa`], the leaf a pinned CA
+    /// issued.
     pub cert_sha256: [u8; 32],
     /// `accuracy`, if the token states one. Recorded, not checked.
     pub accuracy: Option<Accuracy>,
@@ -171,8 +197,9 @@ pub struct TimeAttestation {
     pub ordering: bool,
 }
 
-/// Verifies an RFC 3161 timestamp token (a DER CMS `ContentInfo`) against a pinned authority
-/// list.
+/// Verifies an RFC 3161 timestamp token (a DER CMS `ContentInfo`) against an authority list
+/// pinned by signing certificate ([`PinKind::SigningCertificate`]); see
+/// [`verify_token_with_pin_kind`] for issuing-CA pins.
 ///
 /// `expected_imprint` is the SHA-256 the token must attest, for a checkpoint
 /// [`crate::checkpoint_imprint`]. If `nonce` is given (big-endian unsigned, as sent in the
@@ -202,6 +229,36 @@ pub fn verify_token_with_certificates<A: PinnedAuthority>(
     token_der: &[u8],
     expected_imprint: &[u8; 32],
     authorities: &[A],
+    nonce: Option<&[u8]>,
+    extra_certificates: &[&[u8]],
+) -> Result<TimeAttestation, TsaError> {
+    verify_token_with_pin_kind(
+        token_der,
+        expected_imprint,
+        authorities,
+        PinKind::SigningCertificate,
+        nonce,
+        extra_certificates,
+    )
+}
+
+/// [`verify_token_with_certificates`], with the authorities' pins of the given [`PinKind`].
+///
+/// Under [`PinKind::IssuingCa`] the pinned issuer must be among the token's own
+/// `certificates`: `extra_certificates` are searched for the signer's certificate only. Every
+/// leaf check applies to the certificate the `SignerIdentifier` identifies, never to another
+/// certificate in the token.
+///
+/// # Errors
+///
+/// As [`verify_token_with_certificates`]; under [`PinKind::IssuingCa`] also
+/// [`TsaError::NoPinnedIssuer`], [`TsaError::Issuer`] and [`TsaError::AmbiguousAuthority`]
+/// (instead of [`TsaError::UnpinnedCertificate`]).
+pub fn verify_token_with_pin_kind<A: PinnedAuthority>(
+    token_der: &[u8],
+    expected_imprint: &[u8; 32],
+    authorities: &[A],
+    pin_kind: PinKind,
     nonce: Option<&[u8]>,
     extra_certificates: &[&[u8]],
 ) -> Result<TimeAttestation, TsaError> {
@@ -247,14 +304,22 @@ pub fn verify_token_with_certificates<A: PinnedAuthority>(
         return Err(cms_malformed("SignerInfo", "CMSVersion above v5"));
     }
 
-    // The signer's certificate, and its pin.
-    let cert = find_signer_certificate(&signed_data, signer, extra_certificates)?;
+    // The signer's certificate (the one the SignerIdentifier names; every leaf check below
+    // applies to it and to nothing else), and the pin it counts under.
+    let bag = token_certificates(&signed_data)?;
+    let cert = find_signer_certificate(&bag, signer, extra_certificates)?;
     let cert_der = cert.to_der().map_err(malformed("Certificate"))?;
     let cert_sha256: [u8; 32] = Sha256::digest(&cert_der).into();
-    let authority_index = authorities
-        .iter()
-        .position(|a| a.cert_sha256s().contains(&cert_sha256))
-        .ok_or(TsaError::UnpinnedCertificate { cert_sha256 })?;
+    let (authority_index, issuers) = match pin_kind {
+        PinKind::SigningCertificate => {
+            let index = authorities
+                .iter()
+                .position(|a| a.cert_sha256s().contains(&cert_sha256))
+                .ok_or(TsaError::UnpinnedCertificate { cert_sha256 })?;
+            (index, Vec::new())
+        }
+        PinKind::IssuingCa => pinned_issuers(&bag, &cert, authorities)?,
+    };
 
     // Algorithms (D51) before anything is hashed or verified.
     let key = algorithm::signer_key(cert.tbs_certificate().subject_public_key_info())?;
@@ -284,8 +349,10 @@ pub fn verify_token_with_certificates<A: PinnedAuthority>(
     // The certificate's profile (RFC 3161 §2.3).
     check_certificate_profile(&cert)?;
 
-    // TSTInfo, and genTime within the certificate's validity.
-    let (tst, gen_time_ms) = check_tst_info(tst_der, expected_imprint, nonce, &cert)?;
+    // TSTInfo, and genTime within the certificate's validity, and within a pinned issuer's.
+    let (tst, gen_time) = check_tst_info(tst_der, expected_imprint, nonce, &cert)?;
+    let gen_time_ms = secs_to_ms(gen_time.secs)?;
+    check_issuer_validity(&issuers, gen_time)?;
     let accuracy = tst.accuracy.as_ref().map(|a| Accuracy {
         seconds: a.seconds.unwrap_or(0),
         millis: a.millis.unwrap_or(0),
@@ -315,14 +382,13 @@ pub fn verify_token_with_certificates<A: PinnedAuthority>(
 
 /// Decodes and checks the `TSTInfo` (RFC 3161 §2.4.2): version 1, a SHA-256 `messageImprint`
 /// equal to `expected_imprint`, the nonce if one is expected, no critical extensions, a valid
-/// `accuracy`, and a `genTime` within the certificate's validity. Returns it with `genTime`
-/// floored, in Unix milliseconds.
+/// `accuracy`, and a `genTime` within the certificate's validity. Returns it with `genTime`.
 fn check_tst_info(
     tst_der: &[u8],
     expected_imprint: &[u8; 32],
     nonce: Option<&[u8]>,
     cert: &Certificate,
-) -> Result<(TstInfo, u64), TsaError> {
+) -> Result<(TstInfo, GenTime), TsaError> {
     let tst: TstInfo = decode_strict(tst_der, "TSTInfo")?;
     if tst.version.as_bytes() != [1] {
         return Err(TsaError::TstInfoVersion);
@@ -364,16 +430,11 @@ fn check_tst_info(
     // genTime: floored, and within the certificate's validity.
     let gen_time = parse_generalized_time(&tst.gen_time.0)?;
     let gen_time_ms = secs_to_ms(gen_time.secs)?;
-    let validity = cert.tbs_certificate().validity();
-    let not_before = validity.not_before.to_unix_duration().as_secs();
-    let not_after = validity.not_after.to_unix_duration().as_secs();
-    let within = gen_time.secs >= not_before
-        && (gen_time.secs < not_after || (gen_time.secs == not_after && !gen_time.has_fraction));
-    if !within {
+    if let Err((not_before_ms, not_after_ms)) = within_validity(cert, gen_time) {
         return Err(TsaError::OutsideValidity {
             gen_time_ms,
-            not_before_ms: not_before.saturating_mul(1000),
-            not_after_ms: not_after.saturating_mul(1000),
+            not_before_ms,
+            not_after_ms,
         });
     }
 
@@ -388,7 +449,26 @@ fn check_tst_info(
             detail: "millis and micros must be 1..=999".into(),
         });
     }
-    Ok((tst, gen_time_ms))
+    Ok((tst, gen_time))
+}
+
+/// Whether `gen_time` lies within the certificate's validity, `notBefore` and `notAfter`
+/// inclusive (a fractional `genTime` in `notAfter`'s second is after it). Otherwise the bounds,
+/// in Unix milliseconds.
+fn within_validity(cert: &Certificate, gen_time: GenTime) -> Result<(), (u64, u64)> {
+    let validity = cert.tbs_certificate().validity();
+    let not_before = validity.not_before.to_unix_duration().as_secs();
+    let not_after = validity.not_after.to_unix_duration().as_secs();
+    let within = gen_time.secs >= not_before
+        && (gen_time.secs < not_after || (gen_time.secs == not_after && !gen_time.has_fraction));
+    if within {
+        Ok(())
+    } else {
+        Err((
+            not_before.saturating_mul(1000),
+            not_after.saturating_mul(1000),
+        ))
+    }
 }
 
 /// Extracts the token from a DER `TimeStampResp`, whose status must be granted (0) or
@@ -455,11 +535,31 @@ pub fn verify_response<A: PinnedAuthority>(
 ///
 /// Input order decides which token wins for an authority, so callers must pass a canonical
 /// order; for a logged checkpoint, the tokens logged for it, in log order.
+///
+/// The pins are signing certificates ([`PinKind::SigningCertificate`]); see
+/// [`attestations_with_pin_kind`] for issuing-CA pins.
 #[must_use]
 pub fn attestations<T: AsRef<[u8]>, A: PinnedAuthority>(
     tokens: &[T],
     expected_imprint: &[u8; 32],
     authorities: &[A],
+) -> (Vec<TimeAttestation>, Vec<(usize, TsaError)>) {
+    attestations_with_pin_kind(
+        tokens,
+        expected_imprint,
+        authorities,
+        PinKind::SigningCertificate,
+    )
+}
+
+/// [`attestations`], with the authorities' pins of the given [`PinKind`]
+/// ([`verify_token_with_pin_kind`] for each token, without a nonce or extra certificates).
+#[must_use]
+pub fn attestations_with_pin_kind<T: AsRef<[u8]>, A: PinnedAuthority>(
+    tokens: &[T],
+    expected_imprint: &[u8; 32],
+    authorities: &[A],
+    pin_kind: PinKind,
 ) -> (Vec<TimeAttestation>, Vec<(usize, TsaError)>) {
     let mut out: Vec<TimeAttestation> = Vec::new();
     let mut errors = Vec::new();
@@ -471,7 +571,14 @@ pub fn attestations<T: AsRef<[u8]>, A: PinnedAuthority>(
             errors.push((i, TsaError::TooMany("tokens")));
             continue;
         }
-        match verify_token(token.as_ref(), expected_imprint, authorities, None) {
+        match verify_token_with_pin_kind(
+            token.as_ref(),
+            expected_imprint,
+            authorities,
+            pin_kind,
+            None,
+            &[],
+        ) {
             Ok(att) => {
                 if !out.iter().any(|a| a.authority_name == att.authority_name) {
                     out.push(att);
@@ -578,35 +685,41 @@ fn strip_zeros(b: &[u8]) -> &[u8] {
     &b[start..]
 }
 
-/// The one certificate matching the `SignerIdentifier`, among the token's certificates (its
-/// `Certificate` choices; other `CertificateChoices` are skipped) and the extra ones. Every
-/// certificate must be canonical DER.
-fn find_signer_certificate(
-    signed_data: &SignedData,
-    signer: &SignerInfo,
-    extra: &[&[u8]],
-) -> Result<Certificate, TsaError> {
-    let mut candidates: Vec<Certificate> = Vec::new();
+/// The token's certificates: its `Certificate` choices, in the order sent (other
+/// `CertificateChoices` are skipped). Every one must be canonical DER.
+fn token_certificates(signed_data: &SignedData) -> Result<Vec<Certificate>, TsaError> {
+    let mut out = Vec::new();
     // check_cms_shape has already limited the choices to a Certificate (SEQUENCE) or a
     // constructed [0]..[3]; only the first is used.
     for choice in signed_data.certificates.iter().flat_map(|c| c.iter()) {
         if choice.tag() == Tag::Sequence {
             let der = choice.to_der().map_err(malformed("certificate"))?;
-            candidates.push(decode_strict(&der, "certificate")?);
+            out.push(decode_strict(&der, "certificate")?);
         }
     }
+    Ok(out)
+}
+
+/// The one certificate matching the `SignerIdentifier`, among the token's certificates and the
+/// extra ones, which must be canonical DER.
+fn find_signer_certificate(
+    bag: &[Certificate],
+    signer: &SignerInfo,
+    extra: &[&[u8]],
+) -> Result<Certificate, TsaError> {
+    let mut extras: Vec<Certificate> = Vec::with_capacity(extra.len());
     for der in extra {
-        candidates.push(decode_strict(der, "out-of-band certificate")?);
+        extras.push(decode_strict(der, "out-of-band certificate")?);
     }
     let mut found: Option<Certificate> = None;
-    for cert in candidates {
-        if !matches_sid(&cert, &signer.sid) {
+    for cert in bag.iter().chain(&extras) {
+        if !matches_sid(cert, &signer.sid) {
             continue;
         }
         match &found {
-            Some(prev) if *prev != cert => return Err(TsaError::AmbiguousSigner),
+            Some(prev) if prev != cert => return Err(TsaError::AmbiguousSigner),
             Some(_) => {}
-            None => found = Some(cert),
+            None => found = Some(cert.clone()),
         }
     }
     found.ok_or(TsaError::SignerCertificateNotFound)
@@ -788,7 +901,8 @@ where
 }
 
 /// RFC 3161 §2.3: the extended key usage is exactly `id-kp-timeStamping`, critical; the key
-/// usage, if present, allows `digitalSignature` or `nonRepudiation`.
+/// usage, if present, allows `digitalSignature` or `nonRepudiation`; and the certificate isn't a
+/// CA (`basicConstraints` absent or `cA` false).
 fn check_certificate_profile(cert: &Certificate) -> Result<(), TsaError> {
     let tbs = cert.tbs_certificate();
     let (critical, eku) = tbs
@@ -810,5 +924,144 @@ fn check_certificate_profile(cert: &Certificate) -> Result<(), TsaError> {
     {
         return Err(TsaError::KeyUsage);
     }
-    Ok(())
+    match tbs.get_extension::<BasicConstraints>() {
+        Err(_) => Err(TsaError::SignerBasicConstraints("malformed or repeated")),
+        Ok(Some((_, bc))) if bc.ca => Err(TsaError::SignerBasicConstraints("has cA true")),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// Under [`PinKind::IssuingCa`]: the certificates in the token (`bag`) whose SHA-256 is a pin and
+/// that validly issued `leaf`, and the index of the first authority entry pinning one of them.
+///
+/// Each pinned certificate must, without reference to any other certificate in the token: have
+/// `leaf`'s issuer as its subject (DER); be a CA (`basicConstraints` present with `cA` true,
+/// and `keyCertSign` in its key usage if it has one); have a key D51 allows; and verify `leaf`'s
+/// signature (`tbsCertificate`) with an allowed algorithm. `genTime` is checked against its
+/// validity later ([`check_issuer_validity`]). Nothing beyond one level is built: `leaf` must be
+/// issued directly by a pinned certificate.
+///
+/// # Errors
+///
+/// [`TsaError::NoPinnedIssuer`] if the token carries no pinned certificate,
+/// [`TsaError::Issuer`] for the first pinned certificate that fails if none passes, and
+/// [`TsaError::AmbiguousAuthority`] if the ones that pass are pinned under two different names.
+fn pinned_issuers<A: PinnedAuthority>(
+    bag: &[Certificate],
+    leaf: &Certificate,
+    authorities: &[A],
+) -> Result<(usize, Vec<Certificate>), TsaError> {
+    let is_pin = |h: &[u8; 32]| authorities.iter().any(|a| a.cert_sha256s().contains(h));
+    let mut first_error: Option<TsaError> = None;
+    let mut valid: Vec<(Certificate, [u8; 32])> = Vec::new();
+    for candidate in bag {
+        let der = candidate.to_der().map_err(malformed("certificate"))?;
+        let cert_sha256: [u8; 32] = Sha256::digest(&der).into();
+        if !is_pin(&cert_sha256) {
+            continue;
+        }
+        match check_issuer(candidate, leaf) {
+            Ok(()) => {
+                if !valid.iter().any(|(_, h)| *h == cert_sha256) {
+                    valid.push((candidate.clone(), cert_sha256));
+                }
+            }
+            Err(error) => {
+                first_error.get_or_insert(TsaError::Issuer { cert_sha256, error });
+            }
+        }
+    }
+    if valid.is_empty() {
+        return Err(first_error.unwrap_or(TsaError::NoPinnedIssuer));
+    }
+    // The first entry pinning any valid issuer; every valid issuer must be pinned under its name.
+    let index = authorities
+        .iter()
+        .position(|a| valid.iter().any(|(_, h)| a.cert_sha256s().contains(h)))
+        .ok_or(TsaError::NoPinnedIssuer)?;
+    let name = authorities[index].name();
+    let one_authority = valid.iter().all(|(_, h)| {
+        authorities
+            .iter()
+            .filter(|a| a.cert_sha256s().contains(h))
+            .all(|a| a.name() == name)
+    });
+    if !one_authority {
+        return Err(TsaError::AmbiguousAuthority);
+    }
+    Ok((index, valid.into_iter().map(|(c, _)| c).collect()))
+}
+
+/// Whether `issuer` validly issued `leaf`, but for validity at `genTime` (see
+/// [`pinned_issuers`]).
+fn check_issuer(issuer: &Certificate, leaf: &Certificate) -> Result<(), IssuerError> {
+    let tbs = issuer.tbs_certificate();
+    let same_name = match (
+        tbs.subject().to_der(),
+        leaf.tbs_certificate().issuer().to_der(),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if !same_name {
+        return Err(IssuerError::SubjectMismatch);
+    }
+    match tbs.get_extension::<BasicConstraints>() {
+        Err(_) => return Err(IssuerError::NotCa("malformed or repeated")),
+        Ok(None) => return Err(IssuerError::NotCa("absent")),
+        Ok(Some((_, bc))) if !bc.ca => return Err(IssuerError::NotCa("has cA false")),
+        Ok(Some(_)) => {}
+    }
+    match tbs.get_extension::<KeyUsage>() {
+        Err(_) => return Err(IssuerError::KeyUsage),
+        Ok(Some((_, ku))) if !ku.key_cert_sign() => return Err(IssuerError::KeyUsage),
+        Ok(_) => {}
+    }
+    let key = algorithm::signer_key(tbs.subject_public_key_info()).map_err(|e| match e {
+        TsaError::Disallowed(d) => IssuerError::Key(d),
+        other => IssuerError::MalformedKey(other.to_string()),
+    })?;
+    // X.509: the outer signatureAlgorithm must equal tbsCertificate.signature.
+    let sig_alg = leaf.signature_algorithm();
+    if sig_alg != leaf.tbs_certificate().signature() {
+        return Err(IssuerError::SignatureAlgorithm(sig_alg.oid.to_string()));
+    }
+    let alg = algorithm::certificate_signature_algorithm(&key, sig_alg)
+        .ok_or_else(|| IssuerError::SignatureAlgorithm(sig_alg.oid.to_string()))?;
+    let signature = leaf
+        .signature()
+        .as_bytes()
+        .ok_or(IssuerError::BadSignature)?;
+    // Strict decoding made the whole certificate re-encode to the bytes sent, so this is the
+    // tbsCertificate as signed.
+    let tbs_der = leaf
+        .tbs_certificate()
+        .to_der()
+        .map_err(|_| IssuerError::BadSignature)?;
+    algorithm::verify_signature(&key, alg, &tbs_der, signature)
+        .map_err(|_| IssuerError::BadSignature)
+}
+
+/// `genTime` within a pinned issuer's validity: at least one of `issuers` (all pinned under one
+/// authority, [`pinned_issuers`]) must be valid then. Nothing to check if `issuers` is empty
+/// ([`PinKind::SigningCertificate`]).
+fn check_issuer_validity(issuers: &[Certificate], gen_time: GenTime) -> Result<(), TsaError> {
+    let mut first_error = None;
+    for issuer in issuers {
+        match within_validity(issuer, gen_time) {
+            Ok(()) => return Ok(()),
+            Err((not_before_ms, not_after_ms)) => {
+                let der = issuer.to_der().map_err(malformed("certificate"))?;
+                first_error.get_or_insert(TsaError::Issuer {
+                    cert_sha256: Sha256::digest(&der).into(),
+                    error: IssuerError::OutsideValidity {
+                        gen_time_ms: secs_to_ms(gen_time.secs)?,
+                        not_before_ms,
+                        not_after_ms,
+                    },
+                });
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }

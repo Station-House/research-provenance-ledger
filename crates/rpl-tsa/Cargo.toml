@@ -1,7 +1,7 @@
 [package]
 name = "rpl-tsa"
-description = "Sans-I/O verifier for RFC 3161 timestamp tokens over transparency-log checkpoints, with pinned authority certificates and a post-quantum-era algorithm floor (RSA-3072+ or P-384)"
-version = "0.1.1"
+description = "Sans-I/O verifier for RFC 3161 timestamp tokens over transparency-log checkpoints, with authorities pinned by issuing CA or signing certificate and a post-quantum-era algorithm floor (RSA-3072+ or P-384)"
+version = "0.1.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

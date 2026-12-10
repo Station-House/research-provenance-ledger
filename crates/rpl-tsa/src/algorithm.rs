@@ -364,6 +364,41 @@ pub(crate) fn signature_algorithm(
     }
 }
 
+/// The algorithm a pinned issuing CA's `key` signed a certificate with, if allowed: for an RSA
+/// key, `sha256WithRSAEncryption`, `sha384WithRSAEncryption` or `sha512WithRSAEncryption` with
+/// absent or NULL parameters; for a P-384 key, `ecdsa-with-SHA384` with absent parameters.
+/// RSASSA-PSS isn't allowed here: no listed authority's CA signs with it (checked against the
+/// six D61 authorities' tokens, 2026-12-10), so it stays closed until one does.
+pub(crate) fn certificate_signature_algorithm(
+    key: &SignerKey,
+    sig_alg: &AlgorithmIdentifierOwned,
+) -> Option<SignatureAlgorithm> {
+    match (key, sig_alg.oid) {
+        (SignerKey::Rsa(_, bits), o)
+            if matches!(
+                o,
+                oid::SHA256_WITH_RSA | oid::SHA384_WITH_RSA | oid::SHA512_WITH_RSA
+            ) && params_absent_or_null(sig_alg) =>
+        {
+            let hash = match o {
+                oid::SHA256_WITH_RSA => HashAlgorithm::Sha256,
+                oid::SHA384_WITH_RSA => HashAlgorithm::Sha384,
+                _ => HashAlgorithm::Sha512,
+            };
+            Some(SignatureAlgorithm::RsaPkcs1v15 {
+                modulus_bits: *bits,
+                hash,
+            })
+        }
+        (SignerKey::P384(_), oid::ECDSA_WITH_SHA384) if sig_alg.parameters.is_none() => {
+            Some(SignatureAlgorithm::EcdsaP384 {
+                hash: HashAlgorithm::Sha384,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// The digest and salt length of `RSASSA-PSS-params`, which must use MGF1 over the same digest
 /// and trailer field 1. The SHA-1 defaults are disallowed.
 fn pss_params(sig_alg: &AlgorithmIdentifierOwned) -> Result<(HashAlgorithm, u32), TsaError> {
