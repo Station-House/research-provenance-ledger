@@ -1,5 +1,89 @@
 # Changelog
 
+## 0.4.0 (2026-12-10)
+
+Timestamp-authority attestations, the median `T_ckpt`, and genesis format 2 (SPEC v0.3.4: D54,
+D55, D56, D57, D58). **Breaking:** every genesis encoding and pin changes, `TimestampAuthority`
+changes shape, and overdue receipts are judged on the median.
+
+### Breaking changes from 0.3.1, with migration
+
+- **Genesis format 2** ([`genesis`](src/genesis.rs), SPEC §7.8, D56). `GENESIS_FORMAT` is now 2.
+  An authority entry is `str8 name`, `u8 pin count (1..=4)`, then `pin count × u8[32]`; every
+  other field is as in format 1. **Format 1 is retired:** `Genesis::from_bytes` rejects its
+  format byte with `GenesisError::UnsupportedFormat(1)`. Every genesis encoding and pin changes,
+  so everything signed under a 0.3 genesis stops verifying (nothing was deployed). The vector
+  `tests/vectors/genesis-v1.txt` is replaced by `genesis-v2.txt`, and
+  `tests/vectors/entry-receipt-v1.txt` is regenerated (its genesis, pin and signature change; the
+  receipt format doesn't). *Migration:* rebuild every genesis (`rpl-ops genesis`; its JSON
+  changes, below) and re-sign.
+- **`TimestampAuthority { name, cert_hash: [u8; 32] }` becomes `TimestampAuthority { name, pins:
+  Vec<[u8; 32]> }`** (one to four SHA-256 certificate pins, counted once by name). *Migration:*
+  `TimestampAuthority { name, cert_hash: h }` → `TimestampAuthority::single(name, h)` (new), or
+  `pins: vec![h]`; reads of `t.cert_hash` → `t.pins[0]` (or all of `t.pins`).
+- **Authority-list rules** (in `Genesis::new`, `Genesis::from_bytes` and
+  `WitnessPolicy::from_parts`): each authority has one to four pins (`MAX_TSA_PINS`), no pin
+  appears twice anywhere in the list (within one authority or across two; 0.3 only compared the
+  single hashes across authorities), and at most 64 authorities (`MAX_TSAS`, `rpl-tsa`'s limit).
+- **`receipt_status` judges `Overdue` on the median `T_ckpt`** (the lower middle
+  `t_{⌊(m−1)/2⌋}`, D54), with `T_ckpt − 1 s > merge_deadline + skew`; 0.3 used the earliest
+  cosignature time, which one backdating witness could pull back to suppress every accusation.
+  The signature is generalised from `cp: &CosignedCheckpoint` to `cp: &impl AttestedTimes`: a call
+  with a `&CosignedCheckpoint` compiles unchanged (only a use as a function pointer would need a
+  type annotation). *Migration:* none in code; results change where witnesses' times disagree.
+  Without attestations (`k = 0`), `Overdue` is still the caller's clock past the deadline: the
+  local stall alarm, now documented as the caller's job.
+- **`time::committed_before`** is generalised the same way (`&impl AttestedTimes`), with the same
+  semantics for a `CosignedCheckpoint`.
+- **New dependency:** `rpl-tsa` 0.1.0 (path dependency, re-exported as `rpl_tlog::rpl_tsa`), which
+  brings RustCrypto's `rsa`, `p384`, `x509-cert` and `der` into the tree. The `wasm32` build is
+  unaffected.
+
+### Unchanged
+
+`WitnessPolicy::from_parts(binding, log_keys, witnesses, k, timestamp_authorities, k_tsa,
+bootstrap)` keeps its signature: a consensus engine calling it with `&[]` and `0` for the
+authorities compiles and behaves as before. `ClientState` (and its snapshot, alarm, gate and
+compare types), `Checkpoint` and `verify_extends`, `ConsistencyProofs` and `ProofCache`, the
+`tiles` planners and `TileSet`, `memlog`, `mirror`, `api`, `composite` (`LogBinding`,
+`LogSigner`, `CompositeNoteVerifier`), `WitnessPolicy::{from_genesis, open}`, `CosignedCheckpoint`
+(including `earliest_cosign_time` and `latest_cosign_time`), and the receipt types and wire format
+keep their signatures.
+
+### Added
+
+- **Logged TSA attestations** ([`tsa`](src/tsa.rs), D57). The token record `rpl-tsa-token/v1`
+  (`TokenRecord`, `TOKEN_RECORD_VERSION`, `TokenRecordError`; a strict text header naming the seal
+  and the authority, an empty line, then the DER token; at most 65 535 bytes; vector
+  `tests/vectors/tsa-token-record-v1.txt`). `WitnessPolicy::attest_tsa(seal, next_size, entries)`
+  verifies a seal's token records at log indices `[size(seal), next_size)`, given in full and in
+  order, with `rpl_tsa::verify_token` against the genesis pins, keeps the first valid one per
+  authority name in log order, and requires `k_tsa` of them; it returns a
+  `TsaAttestedCheckpoint` (private fields, getters: checkpoint, binding, genesis pin, log
+  algorithms, note, window end, attestations, failures). `LoggedAttestation`, `TokenFailure`,
+  `TsaAttestError`. `tsa::window_entries` reads the window from a `TileSet`, proven against an
+  accepted checkpoint. Out-of-band tokens can't be supplied at all.
+- **Time over either kind of attested seal** ([`time`](src/time.rs)): the sealed trait
+  `AttestedTimes` (implemented by `CosignedCheckpoint` and `TsaAttestedCheckpoint` only),
+  `checkpoint_time` (`T_ckpt`, the lower-middle median), `latest_time` (`T_late`) and
+  `lower_median`; each returns `None` with no attestations. The O23 property (the lower middle lies
+  between honest times when `2f < k ≤ m`) is checked exhaustively for `m ≤ 7`; the Lean proof of
+  O23 follows.
+- **`receipt_status_with_leaf`**: also returns `Overdue` immediately when the seal holds another
+  entry at the receipt's leaf index (given that leaf hash and its inclusion proof), even before
+  the deadline (SPEC §7.1).
+- `impl rpl_tsa::PinnedAuthority for TimestampAuthority`; `genesis::MAX_TSA_PINS` (4) and
+  `genesis::MAX_TSAS` (64).
+- Documentation: one organisation per authority (D55) can't be checked in code; the genesis
+  documentation records each entry's operator. The cutover `ParamChange` out of the
+  timestamp-authority phase is still out of scope.
+
+### `rpl-ops` and `rpl-log-worker`
+
+`rpl-ops genesis` JSON: each authority's `"cert_hash": "<hex>"` becomes `"pins": ["<hex>", …]`
+(one to four). The dev genesis's placeholder authorities have one pin each, and the committed
+`crates/rpl-log-worker/genesis.dev.bin` is regenerated in format 2.
+
 ## 0.3.1 (2026-12-09)
 
 Additive only: every v0.3.0 signature is unchanged, so code written against `tlog-api-v0.3.0`
