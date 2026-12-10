@@ -374,6 +374,55 @@ mod tests {
         serde_json::from_str(include_str!("../config.dev.json")).unwrap()
     }
 
+    /// The deployed environments' committed configurations: valid for their `DEPLOY_ENV`,
+    /// accepted by the publisher's own checks against their geneses, with the six D61
+    /// authorities in genesis order, and their mirror on GitHub (`build.rs` checks the same for
+    /// the environment it builds; this checks both, every run).
+    #[test]
+    fn the_deployed_configs_validate_against_their_geneses() {
+        for (env, text, genesis, log_url, repo) in [
+            (
+                "staging",
+                include_str!("../config.staging.json"),
+                &include_bytes!("../../rpl-log-worker/genesis.staging.bin")[..],
+                "https://rpl-staging.stationhouse.ai",
+                "rpl-checkpoints-staging",
+            ),
+            (
+                "production",
+                include_str!("../config.production.json"),
+                &include_bytes!("../../rpl-log-worker/genesis.production.bin")[..],
+                "https://rpl.stationhouse.ai",
+                "rpl-checkpoints",
+            ),
+        ] {
+            let c: Config = serde_json::from_str(text).unwrap();
+            c.check_test_only(false).unwrap();
+            c.check_deploy_env(env).unwrap();
+            c.validate().unwrap();
+            assert!(!c.test_only_fake_github, "{env}");
+            assert_eq!(c.log_url, log_url);
+            assert_eq!(c.mirror.repo, repo);
+            assert_eq!(c.mirror.api_base, GITHUB_API);
+            let token = SecretToken::new("test".into()).unwrap();
+            let p = c.publisher(genesis, token).unwrap();
+            let g = rpl_tlog::Genesis::from_bytes(genesis).unwrap();
+            assert_eq!(p.log().policy().origin(), g.origin());
+            let names: Vec<&str> = c.authorities.iter().map(|a| a.name.as_str()).collect();
+            let pinned: Vec<&str> = g
+                .timestamp_authorities()
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect();
+            assert_eq!(names, pinned, "{env}: every authority, in genesis order");
+            assert_eq!(
+                c.options.resolve().max_entry_size,
+                65_535,
+                "{env}: the sequencer's max_entry_size"
+            );
+        }
+    }
+
     #[test]
     fn the_dev_config_validates_and_stays_off_test_only() {
         let c = dev();

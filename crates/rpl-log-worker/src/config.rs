@@ -147,3 +147,42 @@ impl Config {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The deployed environments' committed configurations: valid, with D61's `P_batch` and
+    /// `P_mmd`, never asking for the TEST-ONLY hooks, and each for its own genesis's origin
+    /// (`build.rs` checks the same for the environment it builds; this checks both, every run).
+    #[test]
+    fn the_deployed_configs_validate_against_their_geneses() {
+        for (env, text, genesis) in [
+            (
+                "staging",
+                include_str!("../config.staging.json"),
+                &include_bytes!("../genesis.staging.bin")[..],
+            ),
+            (
+                "production",
+                include_str!("../config.production.json"),
+                &include_bytes!("../genesis.production.bin")[..],
+            ),
+        ] {
+            let c: Config = serde_json::from_str(text).unwrap();
+            c.validate().unwrap();
+            c.check_hooks(false).unwrap();
+            assert!(!c.test_only_hooks, "{env}");
+            assert_eq!(c.name, env);
+            assert_eq!(c.p_batch_millis, 5_000, "{env}: P_batch (D61)");
+            assert_eq!(c.p_mmd_millis, 3_600_000, "{env}: P_mmd (D61)");
+            assert_eq!(c.max_sequence_skips, 0, "{env}: every round closes");
+            assert_eq!(
+                c.max_entry_size, MAX_ENTRY_LEN,
+                "{env}: room for seal records"
+            );
+            let g = rpl_tlog::Genesis::from_bytes(genesis).unwrap();
+            assert_eq!(g.origin(), c.origin, "{env}");
+        }
+    }
+}

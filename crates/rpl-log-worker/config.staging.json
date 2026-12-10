@@ -1,0 +1,16 @@
+{
+    "name": "staging",
+    "origin": "rpl-staging.stationhouse.ai/log",
+    "logging_level": "info",
+    "p_mmd_millis": 3600000,
+    "p_batch_millis": 5000,
+    "max_sequence_skips": 0,
+    "sequence_skip_threshold_millis": null,
+    "max_entry_size": 65535,
+    "num_batchers": 0,
+    "max_batch_entries": 256,
+    "batch_timeout_millis": 100,
+    "clean_interval_secs": 600,
+    "location_hint": "enam",
+    "test_only_hooks": false
+}
