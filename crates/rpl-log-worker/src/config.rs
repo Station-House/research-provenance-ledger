@@ -2,8 +2,8 @@
 //!
 //! `build.rs` reads, validates and embeds it (this file is compiled into both). Every number is a
 //! named field; the values in `config.dev.json` are **development values only**, chosen for a
-//! quick local loop, not proposals for the SPEC's parameters (SPEC Appendix A leaves `P_batch`,
-//! `P_seal` and `P_mmd` TBD).
+//! quick local loop; `config.staging.json` and `config.production.json` carry D61's (`P_batch`
+//! = 5 s, `P_mmd` = 60 min; `docs/DEPLOY.md` justifies every value).
 //!
 //! The log runs in two tiers (SPEC §7.1, D53): the Worker closes a **batch** every `P_batch`
 //! (`p_batch_millis`), signing a checkpoint and, for a non-empty batch, a receipt batch; a
@@ -30,11 +30,12 @@ pub struct Config {
     #[serde(default)]
     pub logging_level: Option<String>,
     /// `P_mmd`, the maximum merge delay, in milliseconds: every receipt batch states
-    /// `merge_deadline = sequenced_at + p_mmd_millis` (SPEC §7.1). SPEC Appendix A: TBD.
+    /// `merge_deadline = sequenced_at + p_mmd_millis` (SPEC §7.1). SPEC Appendix A: 60 min (D61).
     pub p_mmd_millis: u64,
     /// `P_batch`, in milliseconds: how often the sequencer runs a sequencing round (Azul's
     /// `sequence_interval`), and so how long a submission waits for its receipt. SPEC hard
     /// bound: `0 < P_batch ≤ P_seal_min` (D53; `P_seal_min` is TBD, so only `> 0` is checked).
+    /// D61: 5 s.
     ///
     /// With `max_sequence_skips = 0`, Azul closes a round on **every** alarm, empty or not: each
     /// round writes Durable Object storage and uploads the checkpoint to R2, and a non-empty

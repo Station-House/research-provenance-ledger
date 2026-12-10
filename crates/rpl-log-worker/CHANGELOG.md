@@ -2,6 +2,30 @@
 
 Earlier versions are recorded in the repository's history and SPEC §7.1's import bullet.
 
+## 0.4.2 (2026-12-10)
+
+The staging and production environments (D61). No change to the Worker's code.
+
+### Added
+
+- `wrangler.jsonc`: `env.staging` (`rpl-log-staging` at `rpl-staging.stationhouse.ai`) and
+  `env.production` (`rpl-log` at `rpl.stationhouse.ai`): a Custom Domain each, `workers_dev` and
+  `preview_urls` off, Workers Logs on, `limits.cpu_ms` 30 s, the KV dedup cache, the tile bucket
+  (`rpl-log-tiles-staging`, `rpl-log-tiles`), the Durable Objects and migration as `dev` has
+  them, and a build with that `DEPLOY_ENV` and no feature. No account ID. `dev` is unchanged; the
+  top-level build still refuses.
+- `config.staging.json` and `config.production.json` (D61: `P_batch` 5 s, `P_mmd` 60 min; the
+  other values are justified in `docs/DEPLOY.md`), `genesis.production.bin` and `.json` (the
+  approved production genesis, byte for byte) and `genesis.staging.bin` and `.json` (the
+  disposable staging log's, with its own keys). A unit test checks both configurations against
+  their geneses.
+
+### Changed
+
+- `build.rs` refuses a build for any `DEPLOY_ENV` but `dev` while `wrangler.jsonc` still holds a
+  placeholder `REPLACE_WITH_<ENV>_...` for that environment (the KV namespace IDs, known once the
+  operator creates them), so `wrangler deploy` can't send a placeholder to Cloudflare.
+
 ## 0.4.1 (2026-12-10)
 
 ### Changed

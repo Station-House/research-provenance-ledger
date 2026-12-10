@@ -23,6 +23,7 @@ The ledger guarantees **process integrity**: nobody, the operator included, can 
 |---|---|
 | [`SPEC.md`](SPEC.md) | The design specification: goals, threat model, guarantees and assumptions, log substrate, research ontology, disclosure rules, attested evaluation, the first tenant (FormalVerificationBench), formal obligations, parameters |
 | [`docs/brainstorm.html`](docs/brainstorm.html) | The living design brainstorm, with decision history and an interactive lineage and taint demo. Open it in a browser |
+| [`docs/DEPLOY.md`](docs/DEPLOY.md) | The operator's runbook for the first deployment (D61): the sequencer and seal publisher Workers on staging, then production, with every configuration value justified |
 
 ## Plan
 
