@@ -177,33 +177,38 @@ wlog secret put SUBMIT_TOKEN -e staging < "$SECRETS/staging-submit-token"
 wlog secret list -e staging          # LOG_SIGNING_KEY, SEAL_TOKEN, SUBMIT_TOKEN
 ```
 
-### S6. Start the log and check entry 0
+### S6. Start the log (genesis only) and check entry 0
 
-The first `POST /add-entry` wakes the Sequencer, which creates the log, queues the genesis as
-the pool's first entry and starts the `P_batch` alarm; the first round sequences the genesis
-(leaf 0) and this entry (leaf 1) **[CF: changes]** (appends to the staging log):
+> **Needs `rpl-log-worker`'s `POST /init` (a separate pull request) merged first**, and the
+> staging sequencer deployed (S4) from a commit that has it. Without it nothing but a first
+> `POST /add-entry` starts the log; production has no `SUBMIT_TOKEN`, and staging starts the
+> same way as production so that its first seal rehearses production's.
+
+The Sequencer creates the log, queues the genesis as the pool's first entry and starts its
+`P_batch` alarm only once it is initialized. **[CF: changes]** initialize it with the operator's
+token (idempotent: a repeat call changes nothing):
 
 ```sh
-curl -fsS -X POST -H @"$SECRETS/staging-submit.header" \
-  --data-binary "rpl staging smoke 1 $(date -u +%FT%TZ)" "$LOG/add-entry" \
-  -D - -o "$SECRETS/staging-receipt-1" | grep -i '^rpl-leaf-index'      # rpl-leaf-index: 1
+curl -fsS -X POST -H @"$SECRETS/staging-seal.header" "$LOG/init" -w '\n%{http_code}\n'
+#   200, with the checkpoint's current size (0 until the first round has sequenced the genesis)
+sleep 10                                          # at least one P_batch round (5 s)
 curl -fsS "$LOG/checkpoint"
 ```
 
-The checkpoint's first line is `rpl-staging.stationhouse.ai/log`, the second its size `N` (2 or
-more). Then entry 0 must be the committed genesis, and its leaf hash the staging pin:
+The checkpoint's first line is `rpl-staging.stationhouse.ai/log`, its second the size `1`, and
+its third the root, which for a tree of one leaf is that leaf's hash: the staging pin in base64,
+`IwOkQ333Hrm4RQSd5on36poR9V0yaBbPKjEov+8DYI8=`. Then check that leaf 0 is the committed genesis
+and its leaf hash the pin:
 
 ```sh
-N=$(curl -fsS "$LOG/checkpoint" | sed -n 2p)      # below 256 while the log is this small
-curl -fsS "$LOG/tile/0/000.p/$N" | head -c 32 | xxd -p -c 32
+curl -fsS "$LOG/tile/0/000.p/1" | xxd -p -c 32
 #   2303a4437df71eb9b845049de689f7ea9a11f55d326816cf2a3128bfef03608f
 G="$REPO/crates/rpl-log-worker/genesis.staging.bin"
-curl -fsS "$LOG/tile/entries/000.p/$N" | tail -c +3 | head -c "$(wc -c < "$G")" | cmp - "$G" \
-  && echo 'leaf 0 is the staging genesis'
-curl -fsS "$LOG/receipt/1" | cmp - "$SECRETS/staging-receipt-1" && echo 'receipt served again'
+curl -fsS "$LOG/tile/entries/000.p/1" | tail -c +3 | cmp - "$G" && echo 'leaf 0 is the staging genesis'
 ```
 
-(An entry bundle is each entry's two-byte big-endian length, then its bytes.)
+(An entry bundle is each entry's two-byte big-endian length, then its bytes.) Nothing else is
+appended until the publisher's first seal (S8) and the smoke test (S9).
 
 ### S7. Deploy the publisher, then its secrets
 
@@ -233,9 +238,10 @@ The cron runs at every tenth minute (UTC). Watch one run:
 wpub tail -e staging --format pretty
 ```
 
-**[GH: changes]** (by the Worker): the run seals the log's checkpoint (all entries so far,
-genesis included), the sequencer appends the seal record, and the Worker commits one mirror
-entry, `checkpoints/<size, 20 digits>`, plus the head copy `checkpoint`. Check the mirror and
+**[GH: changes]** (by the Worker): as production's will, the first run seals the tree of size 1
+(the genesis alone), the sequencer appends the seal record as leaf 1, and the Worker commits one
+mirror entry, `checkpoints/00000000000000000002` (the checkpoint of size 2 that covers the
+record), plus the head copy `checkpoint`. Check the mirror and
 the Worker's state, read-only:
 
 ```sh
@@ -290,14 +296,16 @@ echo "exit $?"     # 0: every mirrored checkpoint verifies, each covers a counte
 **[CF: changes]** append a few entries:
 
 ```sh
-for i in 2 3 4; do
+for i in 1 2 3; do
   curl -fsS -X POST -H @"$SECRETS/staging-submit.header" \
     --data-binary "rpl staging smoke $i $(date -u +%FT%TZ)" "$LOG/add-entry" \
     -D - -o "$SECRETS/staging-receipt-$i" | grep -i '^rpl-leaf-index'
 done
+curl -fsS "$LOG/receipt/2" | cmp - "$SECRETS/staging-receipt-1" && echo 'receipt served again'
 ```
 
-Each answers within `P_batch` (5 s) with a receipt. After the next cron run (at most 10 minutes),
+Each answers within `P_batch` (5 s) with a receipt; the first is leaf 2 (leaf 1 is the first
+seal record), and `GET /receipt/2` serves the same bytes again. After the next cron run (at most 10 minutes),
 **[GH: changes]** (by the Worker) the mirror has a second entry above the first:
 
 ```sh
@@ -377,28 +385,24 @@ curl -sS -o /dev/null -w '%{http_code}\n' -X POST --data-binary x "$LOG/add-entr
 
 ### P5. Start the log (genesis only) and check entry 0
 
-> **Blocked with `rpl-log-worker` 0.4.2.** The Sequencer creates the log, queues the genesis and
-> starts its alarm only when a request reaches Azul's sequencer (`initialize`), and today only
-> `POST /add-entry` does: `/seal` and `/seal/nudge` answer `409` ("the log has no checkpoint
-> yet") without initializing it, and the publisher never posts before the log has a checkpoint.
-> With `SUBMIT_TOKEN` unset, the production log would never start. It needs a sequencer change
-> that initializes the log on an operator call (proposed: `/seal` and `/seal/nudge` initialize
-> Azul's sequencer before anything else); with it, this step is one call, below. Don't work
-> around it by setting `SUBMIT_TOKEN` and appending an entry: production appends no record
-> entries yet.
+> **Needs `rpl-log-worker`'s `POST /init` (a separate pull request) merged first**, and the
+> production sequencer deployed from a commit that has it. Without it nothing but a first
+> `POST /add-entry` starts the log, and production has no `SUBMIT_TOKEN`: don't work around it by
+> setting one and appending an entry (production appends no record entries yet).
 
-**[CF: changes]** (once the change is deployed) wake the Sequencer with the operator's token:
+**[CF: changes]** initialize the Sequencer with the operator's token (idempotent):
 
 ```sh
-curl -sS -X POST -H @"$SECRETS/production-seal.header" "$LOG/seal/nudge" -w '%{http_code}\n'
-#   409: no seal floor is set: no nudge needed   (the log now exists; nothing was appended)
-sleep 10
+curl -fsS -X POST -H @"$SECRETS/production-seal.header" "$LOG/init" -w '\n%{http_code}\n'
+#   200, with the checkpoint's current size (0 until the first round has sequenced the genesis)
+sleep 10                                          # at least one P_batch round (5 s)
 curl -fsS "$LOG/checkpoint"
 ```
 
 The checkpoint is `rpl.stationhouse.ai/log`, size `1`, and its root is the genesis's leaf hash,
 the production pin in base64, `9+OzLXEK9Jq8ov3RXK6yL4eJNG4Qg5xHOgd8kOIC2JM=` (for a tree of one
-leaf the root is that leaf's hash). Then, as for staging:
+leaf the root is that leaf's hash). Then leaf 0 must be the approved genesis, and its leaf hash
+the pin:
 
 ```sh
 curl -fsS "$LOG/tile/0/000.p/1" | xxd -p -c 32
@@ -503,8 +507,9 @@ deleting `main`).
   The Worker reads them from the tile bucket, so **the bucket itself stays private**: public
   bucket access would add a second read path that bypasses the Worker's path checks and headers,
   and serves nothing the Worker doesn't.
-- **Writes are gated:** `POST /add-entry` by `SUBMIT_TOKEN` (unset in production), `POST /seal`
-  and `/seal/nudge` by `SEAL_TOKEN`; each fails closed when its secret is unset.
+- **Writes are gated:** `POST /add-entry` by `SUBMIT_TOKEN` (unset in production), `POST /seal`,
+  `/seal/nudge` and `/init` (once merged) by `SEAL_TOKEN`; each fails closed when its secret is
+  unset.
 - **Seals are public on GitHub:** the mirror repositories are public; relying parties verify
   each mirrored checkpoint against the genesis (SPEC §7.3).
 - **The publisher's state bucket is private** and only the publisher Worker is bound to it; its
