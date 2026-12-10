@@ -79,8 +79,7 @@ keep their signatures.
 ### Not in this release
 
 Counting a seal's RFC 3161 tokens (D57): the token record and the window rule of spec v0.3.4 are
-being redesigned (the earlier window design is kept for reference on the branch
-`rust/tlog-d57-window`), so no TSA-attested seal type exists yet; a seal in the timestamp-authority
+being redesigned, so no TSA-attested seal type exists yet; a seal in the timestamp-authority
 phase opens with `WitnessPolicy::open` (`k = 0`) and carries no attestation times.
 
 ### `rpl-ops` and `rpl-log-worker`

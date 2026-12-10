@@ -9,7 +9,7 @@
 //! tenants that use different prefixes.
 //!
 //! This page is the normative description, precise enough for an independent implementation;
-//! `crates/rpl-tlog/tests/vectors/composite-v1.txt` holds full test vectors (and `genesis-v1.txt`
+//! `crates/rpl-tlog/tests/vectors/composite-v1.txt` holds full test vectors (and `genesis-v2.txt`
 //! a genesis encoding with its pin).
 //!
 //! # The binding
