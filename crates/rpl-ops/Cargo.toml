@@ -1,0 +1,22 @@
+[package]
+name = "rpl-ops"
+description = "Operator CLI for the Research Provenance Ledger's log: composite key generation, genesis construction, and local dev setup for the sequencer Worker"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+base64.workspace = true
+# The OS's random source, as a `rand_core` 0.10 RNG (`getrandom::SysRng`), for keys and tokens.
+getrandom = { version = "0.4", features = ["sys_rng"] }
+rpl-tlog = { path = "../rpl-tlog", version = "0.3.1" }
+serde.workspace = true
+serde_json = "1.0"
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
+
+[lints]
+workspace = true
