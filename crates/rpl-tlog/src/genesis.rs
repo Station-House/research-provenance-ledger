@@ -174,7 +174,7 @@ pub struct TimestampAuthority {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BootstrapPhase {
     /// Phase 1: checkpoint time comes from RFC 3161 timestamp authorities (wire value 1). Needs a
-    /// non-empty authority list with `3 ≤ k_tsa ≤` its length.
+    /// non-empty authority list with `3 ≤ k_tsa ≤` its length, and no witnesses (`k = 0`).
     TimestampAuthority,
     /// Phases 2 and 3: checkpoint time comes from witness cosignatures (wire value 2). Needs
     /// `k ≥ 1` (with `2k > n`).

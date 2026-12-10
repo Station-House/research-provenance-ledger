@@ -511,8 +511,9 @@ pub enum ReceiptStatus {
 ///
 /// This replaces v0.2's `latest_cosign_time() > merge_deadline`, which a single compromised
 /// witness could trip with a far-future timestamp. A checkpoint of another log (any other
-/// [`LogBinding`]: prefix, key-ID domain, origin or pin) always yields [`ReceiptStatus::Pending`],
-/// as does an inclusion proof longer than 64 hashes.
+/// [`LogBinding`]: prefix, key-ID domain, origin or pin) always yields [`ReceiptStatus::Pending`].
+/// An inclusion proof longer than 64 hashes is rejected as invalid, so it never shows inclusion
+/// and can't suppress [`ReceiptStatus::Overdue`].
 #[must_use]
 pub fn receipt_status(
     receipt: &Receipt,
