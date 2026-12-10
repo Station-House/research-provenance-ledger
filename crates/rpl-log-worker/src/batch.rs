@@ -64,8 +64,89 @@ pub fn lookup_window_start(index: LeafIndex) -> LeafIndex {
     index.saturating_sub(MAX_BATCH_LEN - 1)
 }
 
-/// A batch object: the signed note, its parsed batch and the leaf hashes.
-#[derive(Clone, Debug, PartialEq)]
+/// One page of an object listing (R2's `list`), reduced to what the lookup needs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListPage {
+    /// The keys on this page, in ascending order.
+    pub keys: Vec<String>,
+    /// Whether more keys follow.
+    pub truncated: bool,
+    /// The cursor for the next page, when `truncated`.
+    pub cursor: Option<String>,
+}
+
+/// Where a listing continues: after a key (the first page) or from a cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListFrom {
+    /// The first page: keys after this one, or from the start of the prefix if `None`.
+    StartAfter(Option<String>),
+    /// A later page.
+    Cursor(String),
+}
+
+/// The result of looking up the batch for an index.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lookup {
+    /// The `first_index` of the last batch at or before the index, within the window of batches
+    /// that could hold it.
+    pub candidate: Option<LeafIndex>,
+    /// Whether a batch starting after the index exists. Rounds are serialized and a failed
+    /// callback blocks later rounds, so if one does and the candidate doesn't hold the index,
+    /// the index's batch is missing for good, not pending.
+    pub later_exists: bool,
+}
+
+/// Finds the batch for `index` with a listing over the keys of the batches that could hold it
+/// (`first_index` from [`lookup_window_start`] to `index`; at most [`MAX_BATCH_LEN`] keys),
+/// stopping at the first key after `index`. `list` fetches one page of the `receipt-batch/`
+/// prefix.
+///
+/// # Errors
+///
+/// A listing error, or a truncated page without a cursor.
+pub async fn find_batch_start<F, Fut>(index: LeafIndex, mut list: F) -> Result<Lookup, String>
+where
+    F: FnMut(ListFrom) -> Fut,
+    Fut: std::future::Future<Output = Result<ListPage, String>>,
+{
+    let start = lookup_window_start(index);
+    let mut from = ListFrom::StartAfter((start > 0).then(|| batch_key(start - 1)));
+    let mut found = Lookup::default();
+    loop {
+        let page = list(from).await?;
+        for key in &page.keys {
+            match parse_batch_key(key) {
+                Some(first) if first <= index => found.candidate = Some(first),
+                Some(_) => {
+                    found.later_exists = true;
+                    return Ok(found);
+                }
+                None => {}
+            }
+        }
+        if !page.truncated {
+            return Ok(found);
+        }
+        from = ListFrom::Cursor(page.cursor.ok_or("a truncated listing without a cursor")?);
+    }
+}
+
+/// [`MAX_BATCH_LEN`] as a `usize`.
+const MAX_BATCH_HASHES: usize = 2500;
+const _: () = assert!(MAX_BATCH_HASHES as u64 == MAX_BATCH_LEN);
+
+/// The longest batch object: the header for [`MAX_BATCH_LEN`] hashes (version, a 4-digit
+/// count, 45 bytes per hash, the empty line) plus the longest note a wire receipt carries.
+pub const MAX_BATCH_OBJECT_LEN: usize = BATCH_OBJECT_VERSION.len()
+    + 1
+    + 5
+    + 45 * MAX_BATCH_HASHES
+    + 1
+    + rpl_tlog::receipt::MAX_WIRE_NOTE_LEN;
+
+/// A batch object: the signed note, its parsed batch and the leaf hashes, with the batch's
+/// Merkle tree (built once, when the object is checked).
+#[derive(Clone, Debug)]
 pub struct BatchObject {
     /// The signed `rpl-receipt-batch/v1` note.
     pub note: Vec<u8>,
@@ -73,6 +154,16 @@ pub struct BatchObject {
     pub batch: ReceiptBatch,
     /// The batch's leaf hashes, in order.
     pub leaf_hashes: Vec<Hash>,
+    tree: BatchTree,
+}
+
+impl PartialEq for BatchObject {
+    fn eq(&self, other: &Self) -> bool {
+        // The tree is a function of the leaf hashes.
+        self.note == other.note
+            && self.batch == other.batch
+            && self.leaf_hashes == other.leaf_hashes
+    }
 }
 
 fn decimal(s: &[u8]) -> Option<u64> {
@@ -105,20 +196,21 @@ impl BatchObject {
             return Err("batch note isn't canonical".into());
         }
         let batch = ReceiptBatch::from_text(parsed.text()).map_err(|e| e.to_string())?;
+        if batch.count > MAX_BATCH_LEN {
+            return Err(format!("the batch has more than {MAX_BATCH_LEN} entries"));
+        }
         if u64::try_from(leaf_hashes.len()).ok() != Some(batch.count) {
             return Err("leaf hash count doesn't match the batch".into());
         }
-        if BatchTree::new(&leaf_hashes)
-            .map_err(|e| e.to_string())?
-            .root()
-            != batch.batch_root
-        {
+        let tree = BatchTree::new(&leaf_hashes).map_err(|e| e.to_string())?;
+        if tree.root() != batch.batch_root {
             return Err("leaf hashes don't match the batch root".into());
         }
         Ok(Self {
             note,
             batch,
             leaf_hashes,
+            tree,
         })
     }
 
@@ -146,6 +238,9 @@ impl BatchObject {
     /// A message describing the first problem.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let bad = |what: &str| format!("malformed batch object: {what}");
+        if bytes.len() > MAX_BATCH_OBJECT_LEN {
+            return Err(bad("too long"));
+        }
         let mut rest = bytes;
         let mut line = || -> Result<&[u8], String> {
             let end = rest
@@ -197,7 +292,7 @@ impl BatchObject {
         if entry.is_some_and(|e| record_hash(e) != entry_hash) {
             return None;
         }
-        let proof = BatchTree::new(&self.leaf_hashes).ok()?.proof(offset).ok()?;
+        let proof = self.tree.proof(offset).ok()?;
         Some(ReceiptWire {
             leaf_index: index,
             entry_hash,
@@ -283,6 +378,187 @@ mod tests {
         }
     }
 
+    /// An R2-like listing over `keys` (sorted), `limit` keys per page; cursors are positions.
+    fn lister(
+        keys: &[String],
+        limit: usize,
+        calls: &std::cell::RefCell<Vec<ListFrom>>,
+    ) -> impl FnMut(ListFrom) -> std::future::Ready<Result<ListPage, String>> {
+        let mut keys = keys.to_vec();
+        keys.sort();
+        move |from| {
+            calls.borrow_mut().push(from.clone());
+            let pos = match from {
+                ListFrom::StartAfter(None) => 0,
+                ListFrom::StartAfter(Some(k)) => keys.partition_point(|x| *x <= k),
+                ListFrom::Cursor(c) => c.parse().unwrap(),
+            };
+            let end = (pos + limit).min(keys.len());
+            let truncated = end < keys.len();
+            std::future::ready(Ok(ListPage {
+                keys: keys[pos..end].to_vec(),
+                truncated,
+                cursor: truncated.then(|| end.to_string()),
+            }))
+        }
+    }
+
+    fn lookup(firsts: &[u64], index: u64, limit: usize) -> (Lookup, Vec<ListFrom>) {
+        use futures_util::FutureExt as _;
+        let keys: Vec<String> = firsts.iter().map(|&f| batch_key(f)).collect();
+        let calls = std::cell::RefCell::new(Vec::new());
+        let found = find_batch_start(index, lister(&keys, limit, &calls))
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        (found, calls.into_inner())
+    }
+
+    #[test]
+    fn lookup_windows_and_boundaries() {
+        // index 0 and 2499: the window starts at 0, so no start_after.
+        let (l, calls) = lookup(&[0, 5], 0, 1000);
+        assert_eq!(
+            l,
+            Lookup {
+                candidate: Some(0),
+                later_exists: true
+            }
+        );
+        assert_eq!(calls, [ListFrom::StartAfter(None)]);
+        let (l, calls) = lookup(&[0, 2500], 2499, 1000);
+        assert_eq!(
+            l,
+            Lookup {
+                candidate: Some(0),
+                later_exists: true
+            }
+        );
+        assert_eq!(calls, [ListFrom::StartAfter(None)]);
+        // index 2500: the window starts at 1; a full-size batch at 0 (0..2500) can't hold 2500,
+        // and isn't listed; the batch at 2500 is.
+        let (l, calls) = lookup(&[0, 2500], 2500, 1000);
+        assert_eq!(
+            l,
+            Lookup {
+                candidate: Some(2500),
+                later_exists: false
+            }
+        );
+        assert_eq!(calls, [ListFrom::StartAfter(Some(batch_key(0)))]);
+        // index 2501: the window starts at 2; a batch at 2 is the earliest that can hold it.
+        let (l, _) = lookup(&[0, 1, 2, 2502], 2501, 1000);
+        assert_eq!(
+            l,
+            Lookup {
+                candidate: Some(2),
+                later_exists: true
+            }
+        );
+        // A full-size batch exactly at the window's edge: first = index − 2499.
+        let (l, _) = lookup(&[7_500, 10_000], 9_999, 1000);
+        assert_eq!(
+            l,
+            Lookup {
+                candidate: Some(7_500),
+                later_exists: true
+            }
+        );
+        // Near u64::MAX.
+        let top = u64::MAX - 10;
+        let (l, calls) = lookup(&[top - 3000, top - 2, top + 5], u64::MAX, 1000);
+        assert_eq!(
+            l,
+            Lookup {
+                candidate: Some(top + 5),
+                later_exists: false
+            }
+        );
+        assert_eq!(
+            calls,
+            [ListFrom::StartAfter(Some(batch_key(u64::MAX - 2500)))]
+        );
+    }
+
+    #[test]
+    fn lookup_follows_cursors_across_pages() {
+        // 3000 one-entry batches; index 2999's window holds 2500 keys: three pages of 1000.
+        let firsts: Vec<u64> = (0..3001).collect();
+        let (l, calls) = lookup(&firsts, 2999, 1000);
+        assert_eq!(
+            l,
+            Lookup {
+                candidate: Some(2999),
+                later_exists: true
+            }
+        );
+        assert_eq!(
+            calls,
+            [
+                ListFrom::StartAfter(Some(batch_key(499))),
+                ListFrom::Cursor("1500".into()),
+                ListFrom::Cursor("2500".into()),
+            ]
+        );
+        // Small pages too.
+        let (l, calls) = lookup(&[0, 3, 6, 9, 12], 10, 2);
+        assert_eq!(
+            l,
+            Lookup {
+                candidate: Some(9),
+                later_exists: true
+            }
+        );
+        assert_eq!(calls.len(), 3);
+    }
+
+    #[test]
+    fn lookup_reports_missing_batches() {
+        use futures_util::FutureExt as _;
+        // Nothing listed at all, or only earlier batches outside the window.
+        assert_eq!(lookup(&[], 7, 1000).0, Lookup::default());
+        assert_eq!(lookup(&[0], 5000, 1000).0, Lookup::default());
+        // The tail batch isn't written yet: no later batch (pending).
+        assert_eq!(
+            lookup(&[0, 10], 15, 1000).0,
+            Lookup {
+                candidate: Some(10),
+                later_exists: false
+            }
+        );
+        // A middle batch is missing: a later batch exists (missing for good).
+        assert_eq!(
+            lookup(&[0, 20], 15, 1000).0,
+            Lookup {
+                candidate: Some(0),
+                later_exists: true
+            }
+        );
+        // Non-batch keys are ignored.
+        let keys = vec![batch_key(4), "receipt-batch/junk".to_owned()];
+        let calls = std::cell::RefCell::new(Vec::new());
+        let l = find_batch_start(5, lister(&keys, 10, &calls))
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert_eq!(l.candidate, Some(4));
+    }
+
+    #[test]
+    fn a_truncated_listing_without_a_cursor_is_an_error() {
+        use futures_util::FutureExt as _;
+        let r = find_batch_start(5, |_| {
+            std::future::ready(Ok(ListPage {
+                keys: vec![batch_key(0)],
+                truncated: true,
+                cursor: None,
+            }))
+        })
+        .now_or_never()
+        .unwrap();
+        assert!(r.unwrap_err().contains("without a cursor"));
+    }
+
     #[test]
     fn objects_are_checked() {
         let (_, object, _) = fixture(3);
@@ -306,5 +582,13 @@ mod tests {
         swapped.swap(0, 1);
         assert!(BatchObject::new(object.note.clone(), swapped).is_err());
         assert!(BatchObject::new(object.note.clone(), object.leaf_hashes[..2].to_vec()).is_err());
+        // Over the length cap, before any parsing.
+        let mut long = bytes.clone();
+        long.resize(MAX_BATCH_OBJECT_LEN + 1, b'a');
+        assert!(
+            BatchObject::from_bytes(&long)
+                .unwrap_err()
+                .contains("too long")
+        );
     }
 }

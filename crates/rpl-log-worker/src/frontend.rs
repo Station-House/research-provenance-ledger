@@ -23,13 +23,18 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
 use tlog_checkpoint::CheckpointText;
 use tlog_entry::{PendingLogEntry, PendingLogEntryBlob, TlogTilesPendingLogEntry};
+use tlog_tiles::{PathElem, Tile};
 use tower_service::Service as _;
 #[allow(clippy::wildcard_imports)]
 use worker::*;
+use zeroize::Zeroizing;
 
 use crate::{
     CONFIG, RplSequenceMetadata,
-    batch::{BATCH_KEY_PREFIX, BatchObject, batch_key, lookup_window_start, parse_batch_key},
+    batch::{
+        BATCH_KEY_PREFIX, BatchObject, ListFrom, ListPage, batch_key, find_batch_start,
+        parse_batch_key,
+    },
 };
 
 /// The Worker secret holding the interim submission token.
@@ -79,10 +84,20 @@ async fn main(req: HttpRequest, env: Env, _ctx: Context) -> Result<axum::http::R
 fn plain(status: StatusCode, msg: &'static str) -> AxumResponse {
     (
         status,
-        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
         msg,
     )
         .into_response()
+}
+
+fn unauthorized() -> AxumResponse {
+    let mut resp = plain(StatusCode::UNAUTHORIZED, "unauthorized\n");
+    resp.headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    resp
 }
 
 fn internal(e: impl std::fmt::Display) -> AxumResponse {
@@ -90,15 +105,19 @@ fn internal(e: impl std::fmt::Display) -> AxumResponse {
     plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n")
 }
 
-/// Whether `headers` carry `Authorization: Bearer <SUBMIT_TOKEN>`, compared in constant time
+/// Whether `headers` carry exactly one `Authorization: Bearer <SUBMIT_TOKEN>`, compared in constant time
 /// (over SHA-256 digests, so the comparison doesn't leak the token's length either). Fails
 /// closed: with the secret unset or empty, nothing is authorized.
 fn authorized(headers: &HeaderMap, expected: Option<&str>) -> bool {
     let Some(expected) = expected.filter(|t| !t.is_empty()) else {
         return false;
     };
-    let Some(given) = headers
-        .get(header::AUTHORIZATION)
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let (Some(only), None) = (values.next(), values.next()) else {
+        // None, or more than one: ambiguous, refused.
+        return false;
+    };
+    let Some(given) = Some(only)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
     else {
@@ -132,17 +151,30 @@ async fn read_entry(body: Body, max: usize) -> Option<Bytes> {
     (seen > 0 && seen <= max).then(|| Bytes::from(data))
 }
 
-fn receipt_response(wire: Vec<u8>, index: LeafIndex) -> AxumResponse {
+/// A `200` receipt. `public` (for `GET /receipt/<index>`): a sequenced entry's receipt never
+/// changes, so it is immutable and readable cross-origin like the tiles; the `add-entry`
+/// response is `no-store`.
+fn receipt_response(wire: Vec<u8>, index: LeafIndex, public: bool) -> AxumResponse {
     let mut resp = (
         StatusCode::OK,
         [(header::CONTENT_TYPE, RECEIPT_CONTENT_TYPE)],
         wire,
     )
         .into_response();
-    resp.headers_mut()
-        .insert(LEAF_INDEX_HEADER, HeaderValue::from(index));
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let h = resp.headers_mut();
+    h.insert(LEAF_INDEX_HEADER, HeaderValue::from(index));
+    if public {
+        h.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=604800, immutable"),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+    } else {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     resp
 }
 
@@ -158,6 +190,8 @@ fn receipt_pending(index: LeafIndex) -> AxumResponse {
         .insert(LEAF_INDEX_HEADER, HeaderValue::from(index));
     resp.headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
 }
 
@@ -179,15 +213,18 @@ async fn read_batch(bucket: &Bucket, first_index: LeafIndex) -> Result<Option<Ba
 /// `POST /add-entry`.
 #[worker::send]
 async fn add_entry(State(env): State<Env>, headers: HeaderMap, body: Body) -> AxumResponse {
-    let token = env.secret(SUBMIT_TOKEN_SECRET).ok().map(|s| s.to_string());
-    if token.as_deref().is_none_or(str::is_empty) {
+    let token = env
+        .secret(SUBMIT_TOKEN_SECRET)
+        .ok()
+        .map(|s| Zeroizing::new(s.to_string()));
+    if token.as_deref().is_none_or(String::is_empty) {
         log::error!(
             "{}: {SUBMIT_TOKEN_SECRET} is unset: refusing every submission",
             CONFIG.name
         );
     }
-    if !authorized(&headers, token.as_deref()) {
-        return plain(StatusCode::UNAUTHORIZED, "unauthorized\n");
+    if !authorized(&headers, token.as_ref().map(|t| t.as_str())) {
+        return unauthorized();
     }
     let max = usize::try_from(CONFIG.max_entry_size).unwrap_or(usize::MAX);
     let Some(data) = read_entry(body, max).await else {
@@ -287,17 +324,17 @@ async fn sequence_and_receipt(env: &Env, data: Vec<u8>) -> Result<AxumResponse> 
         return Ok(receipt_pending(metadata.leaf_index));
     };
     let Some(wire) = batch.receipt(metadata.leaf_index, Some(&pending.data)) else {
-        log::error!(
-            "{}: batch {} doesn't hold entry {} with this entry's hash",
-            CONFIG.name,
-            metadata.old_tree_size,
-            metadata.leaf_index
-        );
-        return Ok(receipt_pending(metadata.leaf_index));
+        // The metadata (from the cache or the sequencer) disagrees with the batch already
+        // written: never point the client at another entry's receipt.
+        return Ok(internal(format!(
+            "batch {} doesn't hold entry {} with this entry's hash",
+            metadata.old_tree_size, metadata.leaf_index
+        )));
     };
     Ok(receipt_response(
         wire.to_bytes().map_err(|e| e.to_string())?,
         metadata.leaf_index,
+        false,
     ))
 }
 
@@ -310,32 +347,20 @@ fn parse_index(s: &str) -> Option<LeafIndex> {
     s.parse().ok()
 }
 
-/// The `first_index` of the last batch at or before `index`: an R2 list over the keys of the
-/// batches that could hold it (at most `MAX_BATCH_LEN`, so at most three pages).
-async fn find_batch_start(bucket: &Bucket, index: LeafIndex) -> Result<Option<LeafIndex>> {
-    let start = lookup_window_start(index);
-    let mut cursor: Option<String> = None;
-    let mut found = None;
-    loop {
-        let mut list = bucket.list().prefix(BATCH_KEY_PREFIX).limit(1000);
-        if let Some(c) = &cursor {
-            list = list.cursor(c.clone());
-        } else if start > 0 {
-            list = list.start_after(batch_key(start - 1));
-        }
-        let page = list.execute().await?;
-        for obj in page.objects() {
-            match parse_batch_key(&obj.key()) {
-                Some(first) if first <= index => found = Some(first),
-                Some(_) => return Ok(found),
-                None => {}
-            }
-        }
-        cursor = page.cursor().filter(|_| page.truncated());
-        if cursor.is_none() {
-            return Ok(found);
-        }
-    }
+/// One page of the `receipt-batch/` listing.
+async fn list_batches(bucket: &Bucket, from: ListFrom) -> std::result::Result<ListPage, String> {
+    let mut list = bucket.list().prefix(BATCH_KEY_PREFIX).limit(1000);
+    list = match from {
+        ListFrom::StartAfter(Some(k)) => list.start_after(k),
+        ListFrom::StartAfter(None) => list,
+        ListFrom::Cursor(c) => list.cursor(c),
+    };
+    let page = list.execute().await.map_err(|e| e.to_string())?;
+    Ok(ListPage {
+        keys: page.objects().iter().map(Object::key).collect(),
+        truncated: page.truncated(),
+        cursor: page.cursor(),
+    })
 }
 
 /// The current tree size, from the public checkpoint (0 if there is none yet).
@@ -355,21 +380,36 @@ async fn tree_size(bucket: &Bucket) -> Result<u64> {
 
 async fn receipt_for(env: &Env, index: LeafIndex) -> Result<AxumResponse> {
     let bucket = load_public_bucket(env, &CONFIG.name)?;
-    if let Some(first) = find_batch_start(&bucket, index).await?
+    // Unsequenced indexes stop here, before any listing or batch download.
+    if index >= tree_size(&bucket).await? {
+        return Ok(plain(StatusCode::NOT_FOUND, "not sequenced\n"));
+    }
+    let lookup = find_batch_start(index, |from| list_batches(&bucket, from))
+        .await
+        .map_err(Error::RustError)?;
+    if let Some(first) = lookup.candidate
         && let Some(batch) = read_batch(&bucket, first).await?
-        && let Some(wire) = batch.receipt(index, None)
+        && batch.contains(index)
     {
+        let wire = batch
+            .receipt(index, None)
+            .ok_or("a batch that contains the index has no receipt for it")?;
         return Ok(receipt_response(
             wire.to_bytes().map_err(|e| e.to_string())?,
             index,
+            true,
         ));
     }
-    if index < tree_size(&bucket).await? {
-        // Sequenced, but its batch isn't written yet (the callback is being retried).
-        Ok(receipt_pending(index))
-    } else {
-        Ok(plain(StatusCode::NOT_FOUND, "not sequenced\n"))
+    if lookup.later_exists {
+        // A later batch exists, so this index's batch will never be written (a failed callback
+        // blocks every later round): an operator problem, not a pending receipt.
+        return Ok(internal(format!(
+            "entry {index} is sequenced but its receipt batch is missing while a later batch \
+             exists ({lookup:?})"
+        )));
     }
+    // Sequenced, but its batch isn't written yet (the callback is being retried).
+    Ok(receipt_pending(index))
 }
 
 /// `GET /receipt/<index>`.
@@ -420,12 +460,20 @@ async fn get_checkpoint(State(env): State<Env>) -> AxumResponse {
         .unwrap_or_else(internal)
 }
 
+/// Whether `key` is a canonical C2SP `tlog-tiles` tile path: a hash tile `tile/<L>/<N>[.p/<W>]`
+/// or an entry bundle `tile/entries/<N>[.p/<W>]` (it parses and re-serializes to itself).
+fn valid_tile_path(key: &str) -> bool {
+    Tile::from_path(key, false, PathElem::Entries).is_ok_and(|t| t.path(false) == key)
+}
+
 /// `GET /tile/...`.
 #[worker::send]
 async fn get_tile(State(env): State<Env>, Path(path): Path<String>) -> AxumResponse {
-    serve_object(&env, &format!("tile/{path}"))
-        .await
-        .unwrap_or_else(internal)
+    let key = format!("tile/{path}");
+    if !valid_tile_path(&key) {
+        return plain(StatusCode::NOT_FOUND, "not found\n");
+    }
+    serve_object(&env, &key).await.unwrap_or_else(internal)
 }
 
 /// `GET /receipt-batch/<first_index, 20 digits>`.
@@ -463,6 +511,77 @@ mod tests {
         ));
         assert!(!authorized(&headers(Some("bearer s3cret")), Some("s3cret")));
         assert!(!authorized(&headers(Some("Basic s3cret")), Some("s3cret")));
+        // Two Authorization headers, even if one is right: refused.
+        let mut two = headers(Some("Bearer s3cret"));
+        two.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer other"),
+        );
+        assert!(!authorized(&two, Some("s3cret")));
+        let mut both_right = headers(Some("Bearer s3cret"));
+        both_right.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer s3cret"),
+        );
+        assert!(!authorized(&both_right, Some("s3cret")));
+        let resp = unauthorized();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(resp.headers()[header::WWW_AUTHENTICATE], "Bearer");
+    }
+
+    #[test]
+    fn receipt_responses_cache_only_when_public() {
+        let get = receipt_response(b"x".to_vec(), 7, true);
+        assert_eq!(
+            get.headers()[header::CACHE_CONTROL],
+            "public, max-age=604800, immutable"
+        );
+        assert_eq!(get.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        assert_eq!(get.headers()[LEAF_INDEX_HEADER], "7");
+        let post = receipt_response(b"x".to_vec(), 7, false);
+        assert_eq!(post.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(
+            post.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+        assert_eq!(
+            receipt_pending(7).headers()[header::CACHE_CONTROL],
+            "no-store"
+        );
+        assert_eq!(
+            plain(StatusCode::NOT_FOUND, "x").headers()[header::CACHE_CONTROL],
+            "no-store"
+        );
+    }
+
+    #[test]
+    fn tile_paths_are_validated() {
+        for ok in [
+            "tile/0/000",
+            "tile/0/x001/234",
+            "tile/0/000.p/7",
+            "tile/2/000.p/1",
+            "tile/entries/000",
+            "tile/entries/x001/234.p/255",
+        ] {
+            assert!(valid_tile_path(ok), "{ok}");
+        }
+        for bad in [
+            "tile/0/0",
+            "tile/0/000.p/0",
+            "tile/0/000.p/256",
+            "tile/64/000",
+            "tile/0/../checkpoint",
+            "tile/entries",
+            "tile/0/000/",
+            "tile/data/000",
+            "checkpoint",
+        ] {
+            assert!(!valid_tile_path(bad), "{bad}");
+        }
+        let long = format!("tile/0/{}", "x000/".repeat(40));
+        assert!(!valid_tile_path(&long));
     }
 
     #[test]
