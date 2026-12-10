@@ -23,4 +23,10 @@ First release: RFC 3161 timestamp-token verification for the timestamp-authority
 - Fixtures: TEST-ONLY OpenSSL authorities with their regeneration script, and tokens from eleven
   real public authorities with their D51 status.
 
+Review fix round 1 (before release): authorities may carry up to 4 pins and count once by name
+(`validate_authorities`); input limits (`limits`); explicit DEFAULTs in `RSASSA-PSS-params`
+rejected; local CMS structures instead of the `cms` release candidate; malformed key identifiers
+on other certificates no longer abort the signer search; a granted response's token must be a
+`SEQUENCE`; an empty expected nonce matches nothing.
+
 Not yet wired into `rpl-tlog`'s checkpoint verification.

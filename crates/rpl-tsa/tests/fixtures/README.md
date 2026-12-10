@@ -18,7 +18,7 @@ AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 committed on purpose, so the tests can build tokens OpenSSL won't produce. None of these is, or
 may ever become, a real timestamp authority, and every certificate's subject says `TEST-ONLY`.
 
-Regenerate everything with OpenSSL 3.4 or later:
+Regenerate everything with OpenSSL 3.4 or later and `xxd` (which writes the nonce request):
 
 ```sh
 crates/rpl-tsa/tests/fixtures/local/gen.sh
@@ -47,8 +47,9 @@ on every run; the tests hash the committed certificates, so nothing else needs u
 | `ku-bad.{cer,pk8}` | Rejected: key usage is `keyAgreement` only |
 
 OpenSSL refuses to issue tokens from the last three certificates, so `tests/common/mod.rs` builds
-those tokens (and the PSS, subject-key-identifier, two-signer, missing-attribute and chosen
-`genTime` cases) itself, writing the DER by hand and signing with the `.pk8` keys.
+those tokens (and the PSS, subject-key-identifier, two-signer, missing-attribute, chosen
+`genTime`, and every other negative case in `tests/negative.rs`) itself, writing the DER by hand
+and signing with the `.pk8` keys.
 
 ## `public/`: real public authorities
 

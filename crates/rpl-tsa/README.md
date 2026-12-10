@@ -15,15 +15,21 @@ pass on 1.88.0).
 - **A token attests the SHA-256 of the canonical checkpoint text** `<origin>\n<size>\n<base64(root)>\n`:
   the first three lines of the checkpoint note, without extension lines or signatures
   (`checkpoint_text`, `checkpoint_imprint`).
-- **Authorities are pinned by the SHA-256 of their signing certificate** (DER), as the genesis
-  lists them. The pin is the trust anchor: there is **no path validation** to a root store and
-  **no revocation checking**. When an authority rotates its signing certificate, its tokens stop
-  verifying until the pin changes, which in the ledger is a `ParamChange` to `P_tsa_list`
-  (SPEC §7.5). Public authorities rotate often (see the fixtures table: one public signing
-  certificate is valid for six weeks).
+- **Authorities are pinned by the SHA-256 of their signing certificates** (DER), as the genesis
+  lists them. The pins are the trust anchor: there is **no path validation** to a root store and
+  **no revocation checking**. An authority may carry up to 4 pins, so a certificate rotation can
+  be staged; a token counts for it if its signing certificate matches any of them, and the
+  authority counts **once, by name**. No pin may appear under two names
+  (`validate_authorities`). When an authority rotates to a certificate that isn't pinned, its
+  tokens stop verifying until a pin is added, which in the ledger is a `ParamChange` to
+  `P_tsa_list` (SPEC §7.5). Public authorities rotate often (see the fixtures table: one public
+  signing certificate is valid for six weeks). `rpl-tlog`'s genesis currently lists one pin per
+  authority; whether it may list several is a SPEC question this crate leaves open.
 - **Algorithms (D51):** RSA with a modulus of at least 3072 bits (PKCS#1 v1.5 or PSS) with
   SHA-256, SHA-384 or SHA-512, or ECDSA P-384 with SHA-384 or SHA-512. Everything else
-  (RSA-2048, P-256, SHA-1, Ed25519, …) is a `Disallowed` error naming what was found. These are
+  (RSA-2048, P-256, SHA-1, Ed25519, …) is a `Disallowed` error naming what was found. RSA keys
+  must be `rsaEncryption` keys of at most 8192 bits (an `id-RSASSA-PSS` key is rejected; an
+  `rsaEncryption` key may sign with PSS). These are
   classical signatures; every token is logged in the composite-signed log, so a token forged
   after a classical break contradicts the logged one (SPEC §21).
 
@@ -44,7 +50,8 @@ let att: TimeAttestation =
 let (atts, errors) = attestations(&tokens, &imprint, &authorities);
 ```
 
-`authorities` is any slice of `PinnedAuthority` (implemented for `(name, [u8; 32])`).
+`authorities` is any slice of `PinnedAuthority` (implemented for `(name, [u8; 32])` and
+`(name, Vec<[u8; 32]>)`).
 `TimeAttestation` carries the authority's index and name, `gen_time_ms` (`genTime` floored to
 whole seconds, in Unix milliseconds), the serial number, policy, signature algorithm and key
 size, certificate hash, and the recorded-but-unchecked accuracy, `tsa` name, nonce and ordering.
@@ -52,6 +59,20 @@ size, certificate hash, and the recorded-but-unchecked accuracy, `tsa` name, non
 without `certReq`.
 
 The full verification checklist is in the crate documentation (`src/lib.rs`).
+
+`attestations` keeps the first valid token per authority **in input order**, so the caller
+decides which token wins. For a logged checkpoint that must be the tokens logged for it, in log
+order: public authorities are stateless, so anyone can fetch a later token over an old
+checkpoint, and tokens supplied out of band must never decide `T_ckpt`, `T_late` or O9a.
+
+## Limits
+
+Every input is bounded before it is decoded (`rpl_tsa::limits`): a token at most 65 535 bytes
+(`rpl-tlog`'s largest log entry), a response at most 4 KiB more, out-of-band certificates at most
+16 of 16 KiB each, at most 64 authorities with 4 pins each, and at most 256 tokens per
+`attestations` call. Every SET OF and SEQUENCE OF is bounded while it is decoded (16
+certificates, 4 `SignerInfo`s, 32 attributes, …), and no SET OF is sorted: each is checked to be
+in DER order in one pass. The real public tokens are 4.2–7.6 KiB.
 
 ## Strict DER, and its two exceptions
 
@@ -65,6 +86,10 @@ tolerated, because neither lets anyone change signed bytes unnoticed:
 - a `TSTInfo` extension may encode `critical` FALSE explicitly (Sectigo's qualified TSA does);
   the `TSTInfo` is signed as transmitted.
 
+There are no others: explicitly encoded DEFAULTs elsewhere (`RSASSA-PSS-params` `saltLength` 20
+or `trailerField` 1, `ESSCertIDv2` SHA-256, `ordering` FALSE) and out-of-order SETs are
+`NotCanonical`.
+
 ## Tests
 
 - `tests/local.rs`: TEST-ONLY OpenSSL authorities (RSA-3072 and P-384 valid; RSA-2048, P-256,
@@ -73,6 +98,10 @@ tolerated, because neither lets anyone change signed bytes unnoticed:
   won't produce; every negative case of the verification checklist; `genTime` floors.
 - `tests/public_tsa.rs`: one token from each of eleven real public authorities, pinned; the
   D51-compliant ones verify and the others are rejected with the algorithm error.
+- `tests/negative.rs`: every other rejection branch (RSA-PSS parameters and their explicit
+  DEFAULTs, algorithm mismatches, `CMSAlgorithmProtection`, `issuerSerial`, signed-attribute and
+  `TSTInfo` errors, `SignerCount(0)`, an ambiguous signer), several pins per authority, the
+  authority-list rules, and the input limits.
 - `tests/fuzz.rs`: every truncation of valid tokens and responses, and a bit flip at every byte
   of the local tokens (every 7th byte of three public tokens); nothing panics, and a mutated
   token either fails or yields exactly the original attestation.
@@ -81,8 +110,10 @@ Fixtures and their regeneration commands: [`tests/fixtures/README.md`](tests/fix
 
 ## Dependencies
 
-RustCrypto: `cms` (pinned to `=0.3.0-rc.2`, the only release on `der` 0.8), `x509-cert`, `der`,
-`spki`, `rsa` (verification only), `p384`, `sha1` (only to match `ESSCertID`) and `sha2`. The
+RustCrypto: `x509-cert`, `der`, `spki`, `rsa` (verification only), `p384`, `sha1` (only to match
+`ESSCertID`) and `sha2`. The CMS structures (`src/cms.rs`) are defined here with `der` derives
+rather than taken from `cms`, whose only release on `der` 0.8 is a release candidate (and which
+sorts SETs while decoding). The
 `rsa` crate's Marvin advisory (RUSTSEC-2023-0071) concerns decryption timing and is fixed in
 0.10.0; this crate never decrypts or holds a private key. `x509-tsp` was not used: its only
 release on `der` 0.8 is a release candidate that also pulls in `cmpv2`, and the few RFC 3161

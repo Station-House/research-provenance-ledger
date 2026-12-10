@@ -1,5 +1,5 @@
 #!/bin/sh
-# Regenerates the TEST-ONLY local fixtures in this directory with OpenSSL 3.4 or later (for
+# Regenerates the TEST-ONLY local fixtures in this directory with `xxd` and OpenSSL 3.4 or later (for
 # `-not_before`/`-not_after`). Every key and certificate here is a throwaway test fixture: none
 # is, or may become, a real timestamp authority. See ../README.md.
 #
