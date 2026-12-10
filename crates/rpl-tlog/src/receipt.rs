@@ -773,12 +773,19 @@ pub fn local_overdue_alarm(receipt: &Receipt, now: UnixMillis, skew_ms: u64) -> 
 }
 
 /// [`receipt_status`], and also the **replacement** case: `leaf_at_index` is the leaf hash the
-/// seal actually holds at the receipt's `leaf_index`, with its inclusion proof in `cp`. If it
-/// verifies and differs from the receipted entry's hash, the seal already has `size > leaf_index`
-/// with another entry there, which no consistent extension can undo (O27): the result is
-/// [`ReceiptStatus::Overdue`] immediately, even before `merge_deadline` (SPEC §7.1).
+/// seal actually holds at the receipt's `leaf_index`, with its inclusion proof in `cp`.
 ///
-/// A `leaf_at_index` that doesn't verify (or a proof longer than 64 hashes) is ignored.
+/// - If it verifies and **equals** the receipted entry's hash, it proves inclusion: the result is
+///   [`ReceiptStatus::Included`], whatever the deadline (so it can never yield a false
+///   accusation).
+/// - If it verifies and **differs**, the seal already has `size > leaf_index` with another entry
+///   there, which no consistent extension can undo (O27): the result is [`ReceiptStatus::Overdue`]
+///   immediately, even before `merge_deadline` (SPEC §7.1). This holds even on an **unattested**
+///   log-signed checkpoint: the log's own kind-2 receipt signature and kind-1 checkpoint signature
+///   prove the contradiction, whatever the attestations.
+///
+/// A `leaf_at_index` that doesn't verify (or a proof longer than 64 hashes) is ignored, and the
+/// result is [`receipt_status`]'s.
 #[must_use]
 pub fn receipt_status_with_leaf(
     receipt: &Receipt,
@@ -807,9 +814,14 @@ pub fn receipt_status_with_leaf(
     if inclusion.is_some_and(|proof| proves(&receipt.entry_hash, proof)) {
         return ReceiptStatus::Included;
     }
-    if leaf_at_index.is_some_and(|(leaf, proof)| *leaf != receipt.entry_hash && proves(leaf, proof))
+    if let Some((leaf, proof)) = leaf_at_index
+        && proves(leaf, proof)
     {
-        return ReceiptStatus::Overdue;
+        return if *leaf == receipt.entry_hash {
+            ReceiptStatus::Included
+        } else {
+            ReceiptStatus::Overdue
+        };
     }
     let bound = u128::from(receipt.merge_deadline()) + u128::from(skew_ms);
     let past_deadline = match checkpoint_time(cp) {

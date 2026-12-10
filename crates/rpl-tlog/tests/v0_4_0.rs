@@ -332,9 +332,21 @@ fn receipt_status_on_the_witnessed_median() {
         ),
         ReceiptStatus::Included
     );
+    // A verified leaf_at_index equal to the receipt's own leaf proves inclusion (M1): Included,
+    // before the deadline and after it, never a false Overdue.
+    let included_late = witnessed(&keys, &log.checkpoint(), [62_000; 3]);
+    assert_eq!(
+        receipt_status_with_leaf(&receipt, &included_late, None, Some((&leaf, &proof)), 0, 0),
+        ReceiptStatus::Included
+    );
+    assert_eq!(
+        receipt_status(&receipt, &included_late, None, 0, 0),
+        ReceiptStatus::Overdue,
+        "without any proof the median alone decides"
+    );
     assert_eq!(
         receipt_status_with_leaf(&receipt, &included, None, Some((&leaf, &proof)), 0, 0),
-        ReceiptStatus::Pending
+        ReceiptStatus::Included
     );
 }
 
@@ -407,4 +419,51 @@ fn unattested_checkpoints_fall_back_to_the_local_alarm() {
         };
         assert_eq!(receipt_status(&receipt, &unattested, None, now, 0), want);
     }
+}
+
+/// m5: a verified replacement is Overdue even on an unattested log-signed checkpoint, before the
+/// deadline: the log's own kind-2 and kind-1 signatures prove the contradiction.
+#[test]
+fn replacement_on_an_unattested_checkpoint() {
+    let origin = "replace.example/log";
+    let keys = TestKeys::new(origin, 3, 63);
+    let policy = keys.policy(2);
+    let mut log = common::log_of(origin, &[1]);
+    log.append(b"receipted");
+    let leaf = log.leaf_hash(1);
+    let note = BatchTree::new(&[leaf])
+        .unwrap()
+        .batch(origin, 1, 1_000, 60_000)
+        .sign(&keys.bound(2).signer)
+        .unwrap();
+    let receipt = Receipt::open(&note, 1, leaf, &[], &policy).unwrap();
+    let mut other = common::log_of(origin, &[1]);
+    other.append(b"something else");
+    let text = CheckpointText::new(origin, 2, other.checkpoint().root, &[]).unwrap();
+    let signed = Note::new(&text.to_bytes(), &[keys.log_sig(2, &text)])
+        .unwrap()
+        .to_bytes();
+    let unattested = WitnessPolicy::from_parts(
+        policy.binding().clone(),
+        &keys.genesis(2).params().log_keys,
+        &[],
+        0,
+        &[],
+        0,
+        BootstrapPhase::Unattested,
+    )
+    .unwrap()
+    .open(&signed)
+    .unwrap();
+    assert_eq!(checkpoint_time(&unattested), None);
+    let theirs = other.leaf_hash(1);
+    let proof = other.inclusion_proof(1, 2).unwrap();
+    assert_eq!(
+        receipt_status_with_leaf(&receipt, &unattested, None, Some((&theirs, &proof)), 0, 0),
+        ReceiptStatus::Overdue
+    );
+    assert_eq!(
+        receipt_status(&receipt, &unattested, None, 0, 0),
+        ReceiptStatus::Pending
+    );
 }

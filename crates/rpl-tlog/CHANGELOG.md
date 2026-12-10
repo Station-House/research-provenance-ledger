@@ -64,9 +64,11 @@ keep their signatures.
   O23 follows.
 - **`local_overdue_alarm(receipt, now, skew_ms)`**: the relying party's local stall alarm,
   `now > merge_deadline + skew_ms` on the caller's clock (SPEC §7.1); never third-party evidence.
-- **`receipt_status_with_leaf`**: also returns `Overdue` immediately when the seal holds another
-  entry at the receipt's leaf index (given that leaf hash and its inclusion proof), even before
-  the deadline (SPEC §7.1).
+- **`receipt_status_with_leaf`**: given the leaf hash the seal holds at the receipt's leaf index
+  and its inclusion proof, returns `Included` if it is the receipted entry (whatever the
+  deadline: never a false accusation) and `Overdue` immediately if it is another entry, even
+  before the deadline and even on an unattested log-signed checkpoint, since the log's own
+  signatures prove the contradiction (SPEC §7.1).
 - `impl rpl_tsa::PinnedAuthority for TimestampAuthority`; `genesis::MAX_TSA_PINS` (4) and
   `genesis::MAX_TSAS` (64, SPEC §7.8's `m ≤ 64`), which are `rpl-tsa`'s own limits.
 - Documentation: one organisation per authority (D55) can't be checked in code; the genesis
