@@ -113,7 +113,8 @@ self-verifying evidence of misbehaviour. **`POST /add-entry` refuses any entry t
 
 **Size budget.** A record must fit one entry (65 535 bytes). With the code-1 log key the
 signature line is about 16.7 KB, leaving about 48.7 KB for the tokens: six to eleven real public
-tokens (4.2 to 7.6 KiB each with certificates), above `P_k_tsa ≥ 3`.
+tokens (4.2 to 7.6 KiB each with certificates), above `P_k_tsa ≥ 3`. One token from each of six
+public authorities (37.1 KB measured) makes a record of about 54.4 KB, with 11 KB to spare.
 
 ## HTTP API
 

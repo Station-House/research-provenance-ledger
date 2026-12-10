@@ -129,7 +129,12 @@
 //! at most 51 bytes (its length line and its 45-byte hash line); [`SealRequest::record_len`] is
 //! exact. That leaves 48 735 bytes for the tokens and their lines: 4.3 KB tokens fit eleven to a
 //! record, 5.5 KB tokens eight, and 7.8 KB tokens six (real public tokens with certificates are
-//! 4.2 to 7.6 KiB), comfortably above the minimum `P_k_tsa = 3`. A code-3 key (a 21 715-byte
+//! 4.2 to 7.6 KiB), comfortably above the minimum `P_k_tsa = 3`. **The worst case deployed:** one
+//! token from each of six public authorities (measured responses of 5 996, 6 625, 7 650,
+//! 6 153, 6 154 and 4 517 bytes, 37 095 in all) makes a 54 413-byte record with a 128-byte origin
+//! and a 20-digit size (54 195 with a 19-byte origin), 11 122 bytes under the limit. Tokens are
+//! carried as raw DER, and nothing per token but its length line and its hash line is added.
+//! A code-3 key (a 21 715-byte
 //! signature) costs 12 312 bytes more. [`SealRequest::sign`] refuses a record over the limit with
 //! [`SealError::TooLarge`] before signing, and the sequencer refuses one over its own
 //! `max_entry_size`.

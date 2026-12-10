@@ -519,6 +519,53 @@ fn the_size_budget_at_the_edge() {
     assert_eq!(CODE1.signature_len(), 12_483);
 }
 
+/// The worst case the deployment needs: one token from each of the six compliant public
+/// authorities, at their measured `TimeStampResp` sizes (each token is a little smaller), with
+/// the code-1 key, the longest origin (128 bytes) and a 20-digit size.
+#[test]
+fn six_real_authorities_fit_one_record() {
+    // DigiCert, Sectigo, GlobalSign, Microsoft, Certum, IdenTrust.
+    const SIZES: [usize; 6] = [5_996, 6_625, 7_650, 6_153, 6_154, 4_517];
+    let origin = format!("{}/log", "a".repeat(124));
+    assert_eq!(origin.len(), 128);
+    let key = composite_key(CODE1, 6);
+    let genesis = tsa_genesis(&key, &origin);
+    let signer = LogSigner::new(&genesis, key, rng(6)).unwrap();
+    let request = SealRequest {
+        checkpoint: Checkpoint {
+            origin,
+            size: u64::MAX,
+            root: Hash([7; 32]),
+        },
+        tokens: SIZES
+            .iter()
+            .enumerate()
+            .map(|(i, &l)| vec![u8::try_from(i).unwrap(); l])
+            .collect(),
+    };
+    let len = request.record_len(CODE1);
+    let tokens: usize = SIZES.iter().sum();
+    println!(
+        "six real authorities: {tokens} token bytes, record {len} bytes, {} bytes to spare",
+        MAX_SEAL_RECORD_LEN - len
+    );
+    assert_eq!(tokens, 37_095);
+    assert_eq!(len, 54_413);
+    // Exactly the tokens, their length and hash lines, and the fixed part: nothing else per token.
+    let one = SealRequest {
+        tokens: vec![vec![0; 1]],
+        ..request.clone()
+    };
+    let per_token_lines: usize = SIZES.iter().map(|l| l.to_string().len() + 1 + 45).sum();
+    assert_eq!(
+        len,
+        one.record_len(CODE1) - 1 - 2 - 45 + tokens + per_token_lines
+    );
+    let record = request.sign(&signer).unwrap();
+    assert_eq!(record.as_bytes().len(), len);
+    assert_eq!(SealRecord::from_bytes(record.as_bytes()).unwrap(), record);
+}
+
 // =========================================================================
 // The pinned vector
 // =========================================================================
