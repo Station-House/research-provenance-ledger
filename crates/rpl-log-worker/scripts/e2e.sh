@@ -169,7 +169,7 @@ start_wrangler
 BASE_URL="$base" SUBMIT_TOKEN="$token" SEAL_TOKEN="$seal_token" \
     cargo test -p rpl-log-worker --test e2e -- --ignored --nocapture --exact first_start_with_init
 mkdir "$state/first-start-mirror"
-BASE_URL="$base" SUBMIT_TOKEN="$token" SEAL_TOKEN="$seal_token" \
+BASE_URL="$base" SEAL_TOKEN="$seal_token" \
     RPL_PUBLISHER_GENESIS="$here/.dev/genesis.bin" PUB_PORT="$((port + 1))" \
     FAKE_PORT="$((port + 2))" E2E_TEST=publisher_worker_first_start \
     MIRROR_EXPORT="$state/first-start-mirror" "$here/../rpl-publisher-worker/scripts/e2e.sh"

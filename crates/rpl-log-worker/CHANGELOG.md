@@ -40,6 +40,11 @@ An additive endpoint: **`POST /init`**, so a log that receives no `add-entry` st
   `MIRROR_EXPORT`) seals size 1 into an empty fake mirror in one commit, and
   `rpl-publisher check-mirror` verifies that mirror. The main run also checks `/init` on the
   running log. The existing phases are unchanged.
+- Review fixes: once the sequencer reports itself initialized, a missing checkpoint is a `500`
+  (a server fault), not `/seal`'s `409` (unit-tested); the first-start runbook's `curl` prints
+  the HTTP status and reads the token's header from standard input (`-K -`), off its arguments;
+  **TEST-ONLY:** the publisher Worker's `scripts/e2e.sh` requires `SUBMIT_TOKEN` only for tests
+  other than `publisher_worker_first_start`, which is no longer passed it.
 
 ### Changed
 

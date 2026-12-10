@@ -79,8 +79,11 @@ impl InitStatus {
 /// # Errors
 ///
 /// `503` if the sequencer couldn't initialize (retry; the error is the sequencer's, logged by
-/// the caller); otherwise as `/seal` reads the checkpoint: `500` if it can't be read or doesn't
-/// open under the genesis policy, `409` if there is none (not expected once initialized).
+/// the caller); otherwise `500`: the checkpoint can't be read or doesn't open under the genesis
+/// policy (as `/seal` reads it), or there is none although the sequencer reported itself
+/// initialized. That last one is `/seal`'s `409` (the log hasn't started), but once `initialize`
+/// has succeeded it can only be a fault on the server's side (the bucket lost the checkpoint, or
+/// Azul answered before initializing), never the client's.
 pub(crate) async fn init<I: Initialize, S: BatchStore>(
     sequencer: &I,
     store: &S,
@@ -91,7 +94,18 @@ pub(crate) async fn init<I: Initialize, S: BatchStore>(
         message: format!("the sequencer couldn't initialize ({e}); retry\n"),
         floor: None,
     })?;
-    let head = current_head(store, policy).await?;
+    let head = current_head(store, policy).await.map_err(|r| {
+        if r.status == 409 {
+            Refusal {
+                status: 500,
+                message: "the sequencer reported initialized, but the log has no checkpoint\n"
+                    .to_owned(),
+                floor: None,
+            }
+        } else {
+            r
+        }
+    })?;
     Ok(InitStatus { size: head.size })
 }
 
@@ -297,6 +311,28 @@ mod tests {
         cp[last] ^= 1;
         fake.objects.borrow_mut().insert("checkpoint".into(), cp);
         assert_eq!(fake.init().unwrap_err().status, 500);
+    }
+
+    /// A sequencer that reports itself initialized without having created the log (here, a
+    /// no-op): the missing checkpoint is a server fault, `500`, not `/seal`'s `409`.
+    #[test]
+    fn no_checkpoint_after_initializing_is_500() {
+        struct NoOp;
+        impl Initialize for NoOp {
+            fn initialize(&self) -> impl Future<Output = Result<(), String>> {
+                std::future::ready(Ok(()))
+            }
+        }
+        let fake = Fake::new();
+        let refusal = block_on(init(&NoOp, &fake, &fake.policy)).unwrap_err();
+        assert_eq!(refusal.status, 500);
+        assert_eq!(
+            refusal.message,
+            "the sequencer reported initialized, but the log has no checkpoint\n"
+        );
+        assert_eq!(refusal.floor, None);
+        assert_eq!(fake.reads.get(), 1);
+        assert!(fake.objects.borrow().is_empty() && fake.pool.borrow().is_empty());
     }
 
     /// The internal path is one Azul's sequencer doesn't route, so its `fetch` answers it with

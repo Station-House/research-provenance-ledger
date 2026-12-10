@@ -175,7 +175,7 @@ public authorities (37.1 KB measured) makes a record of about 54.4 KB, with 11 K
 | | `413`: the nudge would exceed `max_entry_size`; `503` without `rpl-leaf-index`: the append failed (retry); `500`: internal error |
 | `POST /init` (any bootstrap phase), empty body (ignored), header `Authorization: Bearer <SEAL_TOKEN>` | `200`, `text/plain`, one line: `initializing: checkpoint size 0` (the log exists and the genesis is queued; the first round hasn't run yet) or `initialized: checkpoint size <n>` (`n ≥ 1`); idempotent: a repeat call changes nothing (below) |
 | | `401` with `WWW-Authenticate: Bearer`: missing or wrong token (`SUBMIT_TOKEN` doesn't open it), more than one `Authorization` header, or `SEAL_TOKEN` unset (fails closed) |
-| | `503`: the sequencer couldn't be reached or couldn't initialize (its error; retry); `500`: the checkpoint couldn't be read or doesn't open under the genesis (logged with `error!`). All `no-store` |
+| | `503`: the sequencer couldn't be reached or couldn't initialize (its error; retry); `500`: the checkpoint couldn't be read or doesn't open under the genesis, or there is none although the sequencer reported itself initialized (a server fault, not `/seal`'s `409`; logged with `error!`). All `no-store` |
 | `GET /receipt/<index>` (decimal, no leading zeros) | `200` with the same receipt bytes `add-entry` returned, `Cache-Control: public, max-age=604800, immutable` and `Access-Control-Allow-Origin: *`; `400` for a malformed index; `404` if the index isn't sequenced (checked against the checkpoint first); `503` if it is but the tail batch isn't written yet (the callback is being retried); `500` with `error!` if its batch is missing while a later batch exists (it will never be written). `404`, `503` and `500` are `no-store` |
 | `GET /checkpoint` | the signed checkpoint note, `Cache-Control: no-store` |
 | `GET /tile/<path>` | a C2SP `tlog-tiles` hash tile or entry bundle (`tile/entries/...`), `Cache-Control: public, max-age=604800, immutable` (full and partial tiles never change); only canonical tile paths are looked up, anything else is `404` |
@@ -290,12 +290,19 @@ reads it, and answers with its size (`src/init.rs`). So `/init`:
 
 After the first deployment (secrets set, `SUBMIT_TOKEN` possibly unset):
 
-1. `curl -X POST -H "Authorization: Bearer $SEAL_TOKEN" https://<log>/init` answers
-   `initializing: checkpoint size 0` (or `initialized: checkpoint size 1` if the first round has
-   already run);
-2. within a few `P_batch`, `GET /checkpoint` is size 1 and `POST /init` answers
-   `initialized: checkpoint size 1` (repeating it is always safe);
-3. the seal publisher's next run seals size 1 (a seal record covering the genesis) and makes the
+1. `POST /init` answers `200` with `initializing: checkpoint size 0` (or
+   `initialized: checkpoint size 1` if the first round has already run). `-i` prints the status
+   line, and the header goes to curl on its standard input (`-K -`; `printf` is a shell
+   builtin), so the token never appears in a process's arguments:
+
+   ```sh
+   printf 'header = "Authorization: Bearer %s"\n' "$SEAL_TOKEN" |
+       curl -sS -i -X POST -K - https://<log>/init
+   ```
+
+2. Within a few `P_batch`, `GET /checkpoint` is size 1 and `POST /init` answers
+   `initialized: checkpoint size 1` (repeating it is always safe).
+3. The seal publisher's next run seals size 1 (a seal record covering the genesis) and makes the
    mirror's first commit; `rpl-publisher check-mirror` then verifies the mirror against the log.
 
 A `503` means the sequencer couldn't initialize (for example a missing or wrong
