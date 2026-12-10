@@ -294,6 +294,12 @@ impl TileSet {
     /// The consistency proof from `old` to `new`, from the hash tiles of tree `new`; the hashes
     /// are checked against `new.root`.
     ///
+    /// This conflates two different failures under [`TileError::InconsistentRoot`]: a tile that
+    /// doesn't authenticate against `new.root` (a corrupted or tampered tile from any party on
+    /// the path, which says nothing about the log), and authenticated tiles showing that `new`
+    /// doesn't extend `old` (evidence about the log). [`TileSet::prove_consistency`] tells them
+    /// apart; use it wherever the answer becomes a verdict.
+    ///
     /// # Errors
     ///
     /// [`TileError::MissingTile`] if a needed tile isn't in the set,
@@ -305,30 +311,61 @@ impl TileSet {
         old: &Checkpoint,
         new: &Checkpoint,
     ) -> Result<Proof, TileError> {
+        self.prove_consistency(old, new)?
+            .ok_or(TileError::InconsistentRoot)
+    }
+
+    /// Whether `new` extends `old`, from the hash tiles of tree `new`: the consistency proof
+    /// (`Ok(Some(_))`), or `Ok(None)` when the tiles, every one authenticated against
+    /// `new.root`, show that `new`'s tree has another root at `old.size`. A tile that doesn't
+    /// authenticate is a read error, never a verdict.
+    ///
+    /// `Ok(None)` covers equal sizes with different roots, an empty `old` whose root isn't
+    /// [`EMPTY_HASH`] (or an empty `new` whose root isn't), and a proof computed from
+    /// authenticated tiles that doesn't verify. Every hash the proof is built from is read
+    /// through `tlog_tiles`' `TileHashReader`, which recomputes `new.root` from the tiles holding
+    /// the tree's subtree roots and checks every other tile it reads against its authenticated
+    /// parent before returning any hash; so the proof is `new`'s tree's own, and if it doesn't
+    /// verify, `new`'s tree at `old.size` doesn't have root `old.root`.
+    ///
+    /// # Errors
+    ///
+    /// [`TileError::MissingTile`] if a needed tile isn't in the set (fetch it and retry),
+    /// [`TileError::InconsistentRoot`] if a tile doesn't authenticate against `new.root` (or a
+    /// hash tile has the wrong length): no verdict, retry or fetch it elsewhere,
+    /// [`TileError::InvalidRange`] if `old` and `new` have different origins or `old.size > new.size`,
+    /// or [`TileError::Tlog`].
+    pub fn prove_consistency(
+        &self,
+        old: &Checkpoint,
+        new: &Checkpoint,
+    ) -> Result<Option<Proof>, TileError> {
         if old.origin != new.origin || old.size > new.size {
             return Err(TileError::InvalidRange);
         }
         stored_hash_count(new.size)?;
         if old.size == 0 {
             if old.root != EMPTY_HASH || (new.size == 0 && new.root != EMPTY_HASH) {
-                return Err(TileError::InconsistentRoot);
+                return Ok(None);
             }
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         if old.size == new.size {
-            if old.root != new.root {
-                return Err(TileError::InconsistentRoot);
-            }
-            return Ok(Vec::new());
+            return Ok((old.root == new.root).then(Vec::new));
         }
 
         let tile_reader = TileSetReader::new(self);
         let hash_reader = TileHashReader::new(new.size, new.root, &tile_reader);
+        // A tile that fails authentication surfaces here, as `InconsistentRoot` (a read error).
         let proof = consistency_proof(new.size, old.size, &hash_reader)
             .map_err(|err| tile_reader.map_error(err))?;
-        verify_consistency_proof(&proof, new.size, new.root, old.size, old.root)
-            .map_err(|_| TileError::InconsistentRoot)?;
-        Ok(proof)
+        // From here on every hash in `proof` is authenticated against `new.root`: a proof that
+        // doesn't verify is evidence that `new`'s tree has another root at `old.size`.
+        Ok(
+            verify_consistency_proof(&proof, new.size, new.root, old.size, old.root)
+                .is_ok()
+                .then_some(proof),
+        )
     }
 
     /// The root of the first `size` entries of `cp`'s tree, from its hash tiles
@@ -464,11 +501,15 @@ impl TileSet {
     }
 }
 
-/// Adapts a [`TileSet`] as a [`ConsistencyProofs`] source.
+/// Adapts a [`TileSet`] as a [`ConsistencyProofs`] source, through
+/// [`TileSet::prove_consistency`].
 ///
-/// A missing tile surfaces as `Err(TileError::MissingTile(_))` so the caller can fetch it and
-/// retry; [`TileError::InconsistentRoot`] maps to `Ok(None)` because tiles that don't match the
-/// checkpoint's root are equivalent to the log having no valid proof.
+/// `Ok(None)` ("no proof") only when tiles authenticated against `new.root` show that `new`
+/// doesn't extend `old`, so a client raises an alarm only on evidence about the log. A missing
+/// tile surfaces as `Err(TileError::MissingTile(_))` so the caller can fetch it and retry, and a
+/// tile that doesn't authenticate against `new.root` as `Err(TileError::InconsistentRoot)`: a
+/// read error with no verdict (a corrupted or tampered tile from a CDN, a mirror or storage),
+/// to retry or fetch elsewhere.
 impl ConsistencyProofs for TileSet {
     type Error = TileError;
 
@@ -477,10 +518,6 @@ impl ConsistencyProofs for TileSet {
         old: &Checkpoint,
         new: &Checkpoint,
     ) -> Result<Option<Proof>, Self::Error> {
-        match TileSet::consistency_proof(self, old, new) {
-            Ok(proof) => Ok(Some(proof)),
-            Err(TileError::InconsistentRoot) => Ok(None),
-            Err(err) => Err(err),
-        }
+        self.prove_consistency(old, new)
     }
 }

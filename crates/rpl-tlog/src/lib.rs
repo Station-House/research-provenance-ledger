@@ -40,12 +40,14 @@
 //! - [`memlog`]: an in-memory reference log, kept public as the reference fixture for tests and
 //!   conformance against the model.
 //!
-//! **Status: v0.4.2.** Genesis format 2 (one to four pins per timestamp authority, D56), the
+//! **Status: v0.4.3.** Genesis format 2 (one to four pins per timestamp authority, D56), the
 //! median `T_ckpt` with O9a judged on it (D54), and seal records (D57): in the
 //! timestamp-authority phase a seal's times come from the tokens in its seal record. v0.4.2 adds
 //! the seal nudge (`rpl-seal-nudge/v1`, an ordinary entry that moves an idle log past a stuck
-//! seal floor) and its API names. Not yet
-//! implemented: the reserved composite witness cosignature, and parameter changes after genesis
+//! seal floor) and its API names. v0.4.3 adds [`tiles::TileSet::prove_consistency`], which
+//! tells a tile that doesn't authenticate against the newer checkpoint's root (a read error, no
+//! verdict) from authenticated tiles that show a fork; `impl ConsistencyProofs for TileSet` uses
+//! it, so a tampered tile is an error, never an alarm. Not yet implemented: the reserved composite witness cosignature, and parameter changes after genesis
 //! (including the cutover out of the timestamp-authority phase, and `P_tsa_list` changes, so a
 //! seal is verified under the genesis's authorities). The sequencer (`crates/rpl-log-worker`, a
 //! Cloudflare Worker) builds on this crate.

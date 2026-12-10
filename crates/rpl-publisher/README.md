@@ -96,9 +96,9 @@ to the largest entry; it reads only and creates nothing.
 |---|---|---|
 | 0 | Success: sealed (including after a floor recovery, printed as `recovered:`), caught up, or idle (a repaired head copy is printed as `repaired:`); `check-mirror`: the mirror verifies | nothing |
 | 1 | Usage or configuration error (including a missing `SEAL_TOKEN`, and any option out of range, for both commands) | fix the configuration |
-| 2 | Transient: the network, an authority (each one's failure is printed), too few valid tokens, the log unavailable (`429`, `5xx`), polling exhausted, no checkpoint past the seal floor in time | nothing; the next run retries |
+| 2 | Transient: the network, an authority (each one's failure is printed), too few valid tokens, the log unavailable (`429`, `5xx`), polling exhausted, no checkpoint past the seal floor in time, an unauthenticated tile (`unauthenticated tile:`, `PublishError::TileRead`: a tile that doesn't authenticate against the log's signed root or a malformed entry bundle; any party on the path can corrupt a tile, so it is no evidence about the log) | nothing; the next run retries. **Page on consecutive exit-2 runs**: while runs keep failing, receipted entries stay unsealed and can pass `P_mmd`, so a persistent transient failure is an operator alert. A persistent `TileRead` won't clear by itself: the log serves tiles as immutable, so caches (a CDN, a proxy) keep a corrupted copy, and an operator must find and purge it (or check the log's storage) before `P_mmd` passes |
 | 3 | The sequencer refused the seal (a `4xx`: `409`, `422`, `401`, …) or the nudge | a lone `409` is expected (a concurrent run); a `409` after a floor recovery, repeated `409`s, or any `422` need an operator |
-| 4 | **Safety alarm**: a fork or rollback against the mirror, tiles that don't match a signed root, a scan alarm, a seal record that doesn't count (with the reason) or isn't the one requested, a bad receipt, a head copy that matches no mirrored entry (or exists with no entries: `seal-once` refuses to overwrite it, `check-mirror` reports it) | page a person; nothing was mirrored after the alarm (a run's step-4 catch-up may have mirrored a fully verified `S` before it), and every later run stops the same way until it is resolved |
+| 4 | **Safety alarm**: a fork (tiles authenticated against the log's signed root that show another root at the mirror head's size) or rollback against the mirror, a scan alarm, a seal record that doesn't count (with the reason) or isn't the one requested, a bad receipt, a head copy that matches no mirrored entry (or exists with no entries: `seal-once` refuses to overwrite it, `check-mirror` reports it) | page a person; nothing was mirrored after the alarm (a run's step-4 catch-up may have mirrored a fully verified `S` before it), and every later run stops the same way until it is resolved |
 | 5 | The mirror couldn't be opened (a missing directory), read or written, refused the update, or is locked by another run; `check-mirror`: also a head copy that is missing or an earlier entry (an interrupted publish) | check the mirror's storage; a stale head copy is repaired by the next `seal-once` |
 
 ### Configuration
@@ -211,9 +211,13 @@ detect a rewrite of what they pinned, nothing more.
   nudge sent); the nudge's `rpl-leaf-index` checks.
 - `tests/verification.rs`: `POST /seal`'s `503` receipt polling and its bound, `rpl-leaf-index`
   checks, status classes, an oversize response; each way the entry at the receipt can fail to be
-  the requested record; bad receipts; an uncounted record's reason; a scan alarm; a corrupt tile;
+  the requested record; bad receipts; an uncounted record's reason; a scan alarm; a corrupt tile (a read fault);
   a catch-up and a seal in one run; entries between `size(S)` and the record; an empty log; a
   failing entropy source.
+- `tests/tile_auth.rs`: a tampered tile in the head proof (`TileRead`, exit 2, never a fork; the
+  next run seals), a fork with intact and with tampered tiles, `check-mirror` over a tampered
+  tile. `src/log.rs`'s unit test: the same tampered tile is `TileRead` in each of
+  `prove_extends`, the scan and `entries`, and a malformed bundle is too.
 - `tests/check_mirror.rs`: an entry without a seal, out-of-order entries, a head that isn't the
   largest, a forked entry, a stale, missing or foreign head copy, options out of range.
 - `tests/dir_mirror.rs`: the layout, atomic publishing, immutability, an interrupted publish, every

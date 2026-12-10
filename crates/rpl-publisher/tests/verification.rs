@@ -262,9 +262,10 @@ async fn a_scan_alarm_stops_the_run() {
     assert!(matches!(err, PublishError::ScanAlarms(_)), "{err:?}");
 }
 
-/// A corrupt tile (an entry bundle that doesn't match the signed root) is a safety stop.
+/// A corrupt tile (an entry bundle that doesn't match the signed root) is a read fault, no
+/// evidence about the log (0.1.1): transient, with no token fetched and nothing mirrored.
 #[tokio::test]
-async fn a_corrupt_tile_is_a_safety_stop() {
+async fn a_corrupt_tile_is_a_read_fault() {
     let world = World::new();
     world.add_entries(3);
     {
@@ -283,12 +284,16 @@ async fn a_corrupt_tile_is_a_safety_stop() {
     let Err(err) = run(&world, &config(&world), &mirror).await else {
         panic!("a corrupt tile was accepted");
     };
-    assert_eq!(err.class(), ErrorClass::Safety, "{err:?}");
+    assert_eq!(err.class(), ErrorClass::Transient, "{err:?}");
     assert!(
-        matches!(err, PublishError::Tiles(_) | PublishError::Scan(_)),
+        matches!(
+            err,
+            PublishError::TileRead(rpl_tlog::TileError::InconsistentRoot)
+        ),
         "{err:?}"
     );
     assert_eq!(world.tsa_posts.get(), 0);
+    assert_eq!(mirror.publishes.get(), 0);
 }
 
 /// One run that first catches the mirror up with an earlier counted seal, then seals new
