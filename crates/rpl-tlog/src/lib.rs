@@ -10,6 +10,9 @@
 //! application's business (the ledger's records, or any other tenant's). The crate is
 //! transport-free and synchronous at its core, so it builds for native and `wasm32` targets alike:
 //!
+//! - [`genesis`]: the genesis entry (entry 0), its canonical encoding and its pin;
+//! - [`composite`]: the composite log signature, its signed message and context, and its
+//!   signed-note embedding (signer and verifier);
 //! - [`checkpoint`]: checkpoints and the consistency check between two of them (the model's
 //!   `proof(a, b)`), on top of `tlog_core`'s RFC 6962 proofs;
 //! - [`witness`]: opening a checkpoint signed by the log and cosigned by at least `k` of `n`
@@ -37,6 +40,8 @@
 pub mod api;
 pub mod checkpoint;
 pub mod client;
+pub mod composite;
+pub mod genesis;
 pub mod memlog;
 pub mod mirror;
 pub mod receipt;
@@ -63,7 +68,13 @@ pub use client::{
     Alarm, ClientSnapshot, ClientState, CompareError, CompareVerdict, ConsistencyProofs, Gate,
     MissingProof, ProofCache, ServeOutcome,
 };
+pub use composite::{CompositeError, CompositeNoteVerifier, LogSigner, SignatureKind};
+pub use genesis::{
+    BootstrapPhase, Genesis, GenesisError, GenesisParams, GenesisWitness, TimestampAuthority,
+    WitnessAlg,
+};
 pub use receipt::{Receipt, ReceiptError, ReceiptStatus, receipt_status};
+pub use rpl_sig;
 pub use signed_note::{KeyName, NoteSigner, NoteVerifier};
 pub use tiles::TileError;
 pub use tlog_core::{EMPTY_HASH, Hash, LeafIndex, Proof, TlogError, record_hash};

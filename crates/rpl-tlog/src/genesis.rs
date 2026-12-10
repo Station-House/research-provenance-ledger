@@ -1,0 +1,584 @@
+//! The genesis entry: entry 0 of every RPL log, pinning the log's keys and policies (SPEC §7.1,
+//! §7.2, §7.4, D51).
+//!
+//! A [`Genesis`] names the log (`origin`), lists the log's composite signing keys, the witness
+//! policy (`k` of `n` named witness keys) and the timestamp-authority policy (`k_tsa` of a list of
+//! authorities), and says which bootstrap phase the log starts in. Its canonical encoding
+//! ([`Genesis::to_bytes`]) is the log's entry 0, and its **pin** ([`Genesis::pin`]) is that
+//! entry's `tlog-tiles` leaf hash, `record_hash(bytes) = SHA-256(0x00 ‖ bytes)`. Every log
+//! signature binds the pin through its context string ([`crate::composite`]), so a signature made
+//! under one genesis never verifies under another, even with the same key and origin.
+//!
+//! Parameter changes after genesis (`ParamChange`, SPEC §7.5, including the cutover from the
+//! timestamp-authority phase) are out of scope for this module and this release: a verifier is
+//! configured from the genesis alone.
+//!
+//! # Encoding (format 1)
+//!
+//! All integers are big-endian. `str8` is a `u8` length followed by that many bytes; `bytes16` is
+//! a `u16` length followed by that many bytes. The fields come in this order, with nothing
+//! before, between or after them:
+//!
+//! ```text
+//! u8       format                    = 0x01
+//! str8     origin                    1..=128 bytes
+//! u16      log key count             >= 1
+//!   per log key:
+//!     u16      algorithm code        rpl-sig code: 1, 2 or 3
+//!     bytes16  public key            exactly the code's public-key length
+//! u16      witness count  n
+//!   per witness:
+//!     str8     name                  a signed-note key name
+//!     u16      witness algorithm     1 = subtree/v1 (ML-DSA-44), 2 = composite (reserved)
+//!     u16      algorithm parameter   0 for subtree/v1; the rpl-sig code for composite
+//!     bytes16  verifier key          1312 bytes for subtree/v1 (FIPS 204 pkEncode); the
+//!                                    code's public-key length for composite
+//! u16      k
+//! u16      timestamp-authority count
+//!   per authority:
+//!     str8     name
+//!     u8[32]   certificate hash      SHA-256 of the authority's certificate
+//! u16      k_tsa
+//! u8       bootstrap phase           1 = timestamp authority, 2 = witnessed
+//! ```
+//!
+//! Lists keep the order they are given in; the order is part of the encoding (and so of the pin).
+//! Decoding is strict: a wrong format byte, a truncated field, an unknown code, a length that
+//! doesn't match its algorithm, or any trailing byte is an error, and a decoded genesis must also
+//! pass the validation below.
+//!
+//! # Validation
+//!
+//! - `origin` is 1 to 128 bytes of printable ASCII (`0x21..=0x7e`) other than `+`. It is the
+//!   checkpoint origin line and also the log key's signed-note key name, which can contain no
+//!   space or `+` (C2SP `signed-note`).
+//! - At least one log key; no two with the same public-key bytes (whatever their codes); no two
+//!   with the same signed-note key ID (so each signature line names exactly one key).
+//! - Witness names are valid signed-note key names (non-empty, at most 255 bytes, no whitespace,
+//!   no `+`), pairwise distinct and different from `origin`. With `n` witnesses, `k ≤ n`, and
+//!   `2k > n` when `n > 0` (so `k = 0` exactly when `n = 0`; SPEC §7.4).
+//! - Timestamp-authority names are 1 to 255 bytes of UTF-8 with no control characters, pairwise
+//!   distinct. With `m` authorities, `k_tsa = 0` when `m = 0`, and `3 ≤ k_tsa ≤ m` otherwise
+//!   (`P_k_tsa ≥ 3` is a SPEC hard bound, §7.5).
+//! - The encoding fits in one log entry: at most [`crate::api::MAX_ENTRY_LEN`] bytes.
+
+use std::collections::BTreeSet;
+
+use rpl_sig::{Algorithm, PublicKey};
+use signed_note::KeyName;
+use thiserror::Error;
+use tlog_core::{Hash, record_hash, verify_inclusion_proof};
+
+use crate::{api::MAX_ENTRY_LEN, checkpoint::Checkpoint, composite};
+
+/// The genesis encoding's format byte.
+pub const GENESIS_FORMAT: u8 = 1;
+
+/// The longest origin, in bytes.
+pub const MAX_ORIGIN_LEN: usize = 128;
+
+/// The SPEC hard bound on `k_tsa` when the timestamp-authority list is non-empty (`P_k_tsa ≥ 3`).
+pub const MIN_K_TSA: u16 = 3;
+
+/// The length of an ML-DSA-44 public key (FIPS 204 `pkEncode`), a `subtree/v1` verifier key.
+pub const ML_DSA_44_PUBLIC_KEY_LEN: usize = 1312;
+
+/// A witness's cosignature algorithm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WitnessAlg {
+    /// C2SP `subtree/v1` checkpoint cosignatures with ML-DSA-44 (wire code 1, parameter 0).
+    SubtreeV1MlDsa44,
+    /// Composite cosignatures under an `rpl-sig` key (wire code 2, parameter the `rpl-sig` code).
+    /// **Reserved:** a genesis may list one, but `WitnessPolicy::from_genesis` (in `witness`) rejects it
+    /// as unsupported in this release.
+    Composite(Algorithm),
+}
+
+impl WitnessAlg {
+    /// The wire code: 1 for `subtree/v1`, 2 for composite.
+    #[must_use]
+    pub const fn code(self) -> u16 {
+        match self {
+            Self::SubtreeV1MlDsa44 => 1,
+            Self::Composite(_) => 2,
+        }
+    }
+
+    /// The wire parameter: 0 for `subtree/v1`, the `rpl-sig` code for composite.
+    #[must_use]
+    pub const fn parameter(self) -> u16 {
+        match self {
+            Self::SubtreeV1MlDsa44 => 0,
+            Self::Composite(alg) => alg.code(),
+        }
+    }
+
+    /// The verifier key's length.
+    #[must_use]
+    pub const fn public_key_len(self) -> usize {
+        match self {
+            Self::SubtreeV1MlDsa44 => ML_DSA_44_PUBLIC_KEY_LEN,
+            Self::Composite(alg) => alg.public_key_len(),
+        }
+    }
+
+    /// The algorithm a wire `(code, parameter)` pair names.
+    ///
+    /// # Errors
+    ///
+    /// [`GenesisError::Malformed`] for an unknown code, or a parameter the code doesn't allow.
+    pub fn from_wire(code: u16, parameter: u16) -> Result<Self, GenesisError> {
+        match (code, parameter) {
+            (1, 0) => Ok(Self::SubtreeV1MlDsa44),
+            (2, p) => Algorithm::try_from(p)
+                .map(Self::Composite)
+                .map_err(|_| GenesisError::Malformed("unknown composite witness algorithm")),
+            _ => Err(GenesisError::Malformed("unknown witness algorithm")),
+        }
+    }
+}
+
+/// A witness as the genesis lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenesisWitness {
+    /// The witness's signed-note key name.
+    pub name: String,
+    /// Its cosignature algorithm.
+    pub alg: WitnessAlg,
+    /// Its verifier key: the raw public key, without any signed-note type byte.
+    pub key: Vec<u8>,
+}
+
+/// A timestamp authority as the genesis lists it: an opaque descriptor (SPEC §7.2,
+/// `P_tsa_list`). RFC 3161 token verification comes in a later release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimestampAuthority {
+    /// The authority's name.
+    pub name: String,
+    /// SHA-256 of the authority's certificate.
+    pub cert_hash: [u8; 32],
+}
+
+/// The bootstrap phase the log starts in (SPEC §7.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BootstrapPhase {
+    /// Phase 1: checkpoint time comes from RFC 3161 timestamp authorities (wire value 1).
+    TimestampAuthority,
+    /// Phases 2 and 3: checkpoint time comes from witness cosignatures (wire value 2).
+    Witnessed,
+}
+
+impl BootstrapPhase {
+    /// The wire value.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::TimestampAuthority => 1,
+            Self::Witnessed => 2,
+        }
+    }
+}
+
+/// The contents of a genesis entry, before validation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenesisParams {
+    /// The log's origin line, which is also its key name.
+    pub origin: String,
+    /// The log's composite signing keys (at least one).
+    pub log_keys: Vec<PublicKey>,
+    /// The witnesses (`n` is their number).
+    pub witnesses: Vec<GenesisWitness>,
+    /// The number of witness cosignatures a checkpoint needs.
+    pub k: u16,
+    /// The timestamp authorities.
+    pub timestamp_authorities: Vec<TimestampAuthority>,
+    /// The number of distinct timestamp authorities a checkpoint's time needs.
+    pub k_tsa: u16,
+    /// The bootstrap phase.
+    pub bootstrap: BootstrapPhase,
+}
+
+/// Why a genesis entry failed to decode or validate.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum GenesisError {
+    /// The bytes end before the encoding does.
+    #[error("truncated genesis")]
+    Truncated,
+    /// Bytes follow the encoding.
+    #[error("trailing bytes after the genesis")]
+    TrailingBytes,
+    /// The format byte isn't [`GENESIS_FORMAT`].
+    #[error("unsupported genesis format {0}")]
+    UnsupportedFormat(u8),
+    /// A field doesn't decode (an unknown code, a wrong length, invalid UTF-8, …).
+    #[error("malformed genesis: {0}")]
+    Malformed(&'static str),
+    /// The genesis decodes but breaks a policy rule.
+    #[error("invalid genesis policy: {0}")]
+    InvalidPolicy(&'static str),
+}
+
+/// A validated genesis entry, with its canonical encoding and pin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Genesis {
+    params: GenesisParams,
+    bytes: Vec<u8>,
+    pin: Hash,
+}
+
+// `tlog_core::Hash` is a byte array with derived `PartialEq`, so equality is total.
+impl Eq for Genesis {}
+
+fn valid_key_name(name: &str) -> bool {
+    KeyName::new(name.to_owned()).is_ok()
+}
+
+fn valid_origin(origin: &str) -> bool {
+    (1..=MAX_ORIGIN_LEN).contains(&origin.len())
+        && origin
+            .bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && b != b'+')
+}
+
+fn valid_tsa_name(name: &str) -> bool {
+    (1..=255).contains(&name.len()) && !name.chars().any(char::is_control)
+}
+
+fn validate(p: &GenesisParams) -> Result<(), GenesisError> {
+    if !valid_origin(&p.origin) {
+        return Err(GenesisError::InvalidPolicy(
+            "origin must be 1 to 128 bytes of printable ASCII other than '+'",
+        ));
+    }
+    if p.log_keys.is_empty() {
+        return Err(GenesisError::InvalidPolicy(
+            "at least one log key is required",
+        ));
+    }
+    let log_name =
+        KeyName::new(p.origin.clone()).map_err(|_| GenesisError::InvalidPolicy("bad origin"))?;
+    let mut key_bytes = BTreeSet::new();
+    let mut note_ids = BTreeSet::new();
+    for key in &p.log_keys {
+        if !key_bytes.insert(key.as_bytes()) {
+            return Err(GenesisError::InvalidPolicy("duplicate log key"));
+        }
+        if !note_ids.insert(composite::note_key_id(&log_name, key)) {
+            return Err(GenesisError::InvalidPolicy(
+                "two log keys share a signed-note key ID",
+            ));
+        }
+    }
+    let mut names = BTreeSet::new();
+    for w in &p.witnesses {
+        if !valid_key_name(&w.name) {
+            return Err(GenesisError::InvalidPolicy(
+                "a witness name isn't a valid key name",
+            ));
+        }
+        if w.name == p.origin {
+            return Err(GenesisError::InvalidPolicy(
+                "a witness can't share the log's name",
+            ));
+        }
+        if !names.insert(w.name.as_str()) {
+            return Err(GenesisError::InvalidPolicy("duplicate witness name"));
+        }
+        if w.key.len() != w.alg.public_key_len() {
+            return Err(GenesisError::InvalidPolicy(
+                "a witness key has the wrong length for its algorithm",
+            ));
+        }
+    }
+    let n = p.witnesses.len();
+    let k = usize::from(p.k);
+    if k > n {
+        return Err(GenesisError::InvalidPolicy(
+            "k exceeds the number of witnesses",
+        ));
+    }
+    if n > 0 && 2 * k <= n {
+        return Err(GenesisError::InvalidPolicy("2k > n is required"));
+    }
+    let mut tsa_names = BTreeSet::new();
+    for tsa in &p.timestamp_authorities {
+        if !valid_tsa_name(&tsa.name) {
+            return Err(GenesisError::InvalidPolicy(
+                "a timestamp-authority name must be 1 to 255 bytes without control characters",
+            ));
+        }
+        if !tsa_names.insert(tsa.name.as_str()) {
+            return Err(GenesisError::InvalidPolicy(
+                "duplicate timestamp-authority name",
+            ));
+        }
+    }
+    let m = p.timestamp_authorities.len();
+    let k_tsa = usize::from(p.k_tsa);
+    if m == 0 {
+        if k_tsa != 0 {
+            return Err(GenesisError::InvalidPolicy(
+                "k_tsa must be 0 with no timestamp authorities",
+            ));
+        }
+    } else if p.k_tsa < MIN_K_TSA || k_tsa > m {
+        return Err(GenesisError::InvalidPolicy(
+            "3 <= k_tsa <= the number of timestamp authorities is required",
+        ));
+    }
+    Ok(())
+}
+
+fn put_str8(out: &mut Vec<u8>, s: &str) -> Result<(), GenesisError> {
+    let len = u8::try_from(s.len()).map_err(|_| GenesisError::InvalidPolicy("name too long"))?;
+    out.push(len);
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+fn put_bytes16(out: &mut Vec<u8>, b: &[u8]) -> Result<(), GenesisError> {
+    let len = u16::try_from(b.len()).map_err(|_| GenesisError::InvalidPolicy("field too long"))?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(b);
+    Ok(())
+}
+
+fn put_count(out: &mut Vec<u8>, n: usize) -> Result<(), GenesisError> {
+    let n = u16::try_from(n).map_err(|_| GenesisError::InvalidPolicy("list too long"))?;
+    out.extend_from_slice(&n.to_be_bytes());
+    Ok(())
+}
+
+fn encode(p: &GenesisParams) -> Result<Vec<u8>, GenesisError> {
+    let mut out = vec![GENESIS_FORMAT];
+    put_str8(&mut out, &p.origin)?;
+    put_count(&mut out, p.log_keys.len())?;
+    for key in &p.log_keys {
+        out.extend_from_slice(&key.algorithm().code().to_be_bytes());
+        put_bytes16(&mut out, key.as_bytes())?;
+    }
+    put_count(&mut out, p.witnesses.len())?;
+    for w in &p.witnesses {
+        put_str8(&mut out, &w.name)?;
+        out.extend_from_slice(&w.alg.code().to_be_bytes());
+        out.extend_from_slice(&w.alg.parameter().to_be_bytes());
+        put_bytes16(&mut out, &w.key)?;
+    }
+    out.extend_from_slice(&p.k.to_be_bytes());
+    put_count(&mut out, p.timestamp_authorities.len())?;
+    for tsa in &p.timestamp_authorities {
+        put_str8(&mut out, &tsa.name)?;
+        out.extend_from_slice(&tsa.cert_hash);
+    }
+    out.extend_from_slice(&p.k_tsa.to_be_bytes());
+    out.push(p.bootstrap.code());
+    if out.len() > MAX_ENTRY_LEN {
+        return Err(GenesisError::InvalidPolicy(
+            "the genesis doesn't fit in one log entry",
+        ));
+    }
+    Ok(out)
+}
+
+/// A strict reader over the encoding.
+struct Reader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], GenesisError> {
+        if self.rest.len() < n {
+            return Err(GenesisError::Truncated);
+        }
+        let (head, tail) = self.rest.split_at(n);
+        self.rest = tail;
+        Ok(head)
+    }
+
+    fn u8(&mut self) -> Result<u8, GenesisError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, GenesisError> {
+        let b = self.take(2)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    fn str8(&mut self) -> Result<String, GenesisError> {
+        let len = usize::from(self.u8()?);
+        let b = self.take(len)?;
+        String::from_utf8(b.to_vec()).map_err(|_| GenesisError::Malformed("a name isn't UTF-8"))
+    }
+
+    fn bytes16(&mut self) -> Result<&'a [u8], GenesisError> {
+        let len = usize::from(self.u16()?);
+        self.take(len)
+    }
+
+    fn array32(&mut self) -> Result<[u8; 32], GenesisError> {
+        let b = self.take(32)?;
+        let mut out = [0u8; 32];
+        out.copy_from_slice(b);
+        Ok(out)
+    }
+}
+
+impl Genesis {
+    /// Validates `params` and encodes them.
+    ///
+    /// # Errors
+    ///
+    /// [`GenesisError::InvalidPolicy`] if any rule in the [module documentation](self) fails.
+    pub fn new(params: GenesisParams) -> Result<Self, GenesisError> {
+        validate(&params)?;
+        let bytes = encode(&params)?;
+        let pin = record_hash(&bytes);
+        Ok(Self { params, bytes, pin })
+    }
+
+    /// Decodes and validates a genesis entry.
+    ///
+    /// # Errors
+    ///
+    /// [`GenesisError::UnsupportedFormat`], [`GenesisError::Truncated`],
+    /// [`GenesisError::TrailingBytes`] or [`GenesisError::Malformed`] if the bytes aren't a format-1
+    /// encoding, or [`GenesisError::InvalidPolicy`] if the genesis they encode is invalid.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, GenesisError> {
+        let mut r = Reader { rest: bytes };
+        let format = r.u8()?;
+        if format != GENESIS_FORMAT {
+            return Err(GenesisError::UnsupportedFormat(format));
+        }
+        let origin = r.str8()?;
+        let n_log = r.u16()?;
+        let mut log_keys = Vec::with_capacity(usize::from(n_log));
+        for _ in 0..n_log {
+            let alg = Algorithm::try_from(r.u16()?)
+                .map_err(|_| GenesisError::Malformed("unknown log key algorithm"))?;
+            let pk = PublicKey::from_bytes(alg, r.bytes16()?)
+                .map_err(|_| GenesisError::Malformed("a log key has the wrong length"))?;
+            log_keys.push(pk);
+        }
+        let n_wit = r.u16()?;
+        let mut witnesses = Vec::with_capacity(usize::from(n_wit));
+        for _ in 0..n_wit {
+            let name = r.str8()?;
+            let code = r.u16()?;
+            let parameter = r.u16()?;
+            let alg = WitnessAlg::from_wire(code, parameter)?;
+            let key = r.bytes16()?.to_vec();
+            if key.len() != alg.public_key_len() {
+                return Err(GenesisError::Malformed(
+                    "a witness key has the wrong length for its algorithm",
+                ));
+            }
+            witnesses.push(GenesisWitness { name, alg, key });
+        }
+        let k = r.u16()?;
+        let n_tsa = r.u16()?;
+        let mut timestamp_authorities = Vec::with_capacity(usize::from(n_tsa));
+        for _ in 0..n_tsa {
+            let name = r.str8()?;
+            let cert_hash = r.array32()?;
+            timestamp_authorities.push(TimestampAuthority { name, cert_hash });
+        }
+        let k_tsa = r.u16()?;
+        let bootstrap = match r.u8()? {
+            1 => BootstrapPhase::TimestampAuthority,
+            2 => BootstrapPhase::Witnessed,
+            _ => return Err(GenesisError::Malformed("unknown bootstrap phase")),
+        };
+        if !r.rest.is_empty() {
+            return Err(GenesisError::TrailingBytes);
+        }
+        let genesis = Self::new(GenesisParams {
+            origin,
+            log_keys,
+            witnesses,
+            k,
+            timestamp_authorities,
+            k_tsa,
+            bootstrap,
+        })?;
+        // The encoding is canonical: decoding and re-encoding gives back the same bytes.
+        if genesis.bytes != bytes {
+            return Err(GenesisError::Malformed("non-canonical encoding"));
+        }
+        Ok(genesis)
+    }
+
+    /// The canonical encoding: the log's entry 0.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.bytes.clone()
+    }
+
+    /// The canonical encoding, borrowed.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The genesis pin: entry 0's `tlog-tiles` leaf hash, `SHA-256(0x00 ‖ to_bytes())`.
+    #[must_use]
+    pub fn pin(&self) -> Hash {
+        self.pin
+    }
+
+    /// The validated contents.
+    #[must_use]
+    pub fn params(&self) -> &GenesisParams {
+        &self.params
+    }
+
+    /// The log's origin line.
+    #[must_use]
+    pub fn origin(&self) -> &str {
+        &self.params.origin
+    }
+
+    /// The log's composite signing keys.
+    #[must_use]
+    pub fn log_keys(&self) -> &[PublicKey] {
+        &self.params.log_keys
+    }
+
+    /// The witnesses.
+    #[must_use]
+    pub fn witnesses(&self) -> &[GenesisWitness] {
+        &self.params.witnesses
+    }
+
+    /// The number of witness cosignatures a checkpoint needs.
+    #[must_use]
+    pub fn k(&self) -> u16 {
+        self.params.k
+    }
+
+    /// The timestamp authorities.
+    #[must_use]
+    pub fn timestamp_authorities(&self) -> &[TimestampAuthority] {
+        &self.params.timestamp_authorities
+    }
+
+    /// The number of distinct timestamp authorities a checkpoint's time needs.
+    #[must_use]
+    pub fn k_tsa(&self) -> u16 {
+        self.params.k_tsa
+    }
+
+    /// The bootstrap phase.
+    #[must_use]
+    pub fn bootstrap(&self) -> BootstrapPhase {
+        self.params.bootstrap
+    }
+
+    /// Whether `proof` shows that this genesis is entry 0 of `cp`'s tree: `cp` names this log, is
+    /// non-empty, and the inclusion proof of leaf 0 with leaf hash [`Genesis::pin`] verifies.
+    #[must_use]
+    pub fn is_entry_zero_of(&self, cp: &Checkpoint, proof: &[Hash]) -> bool {
+        cp.origin == self.params.origin
+            && cp.size > 0
+            && verify_inclusion_proof(&proof.to_vec(), cp.size, cp.root, 0, self.pin).is_ok()
+    }
+}
