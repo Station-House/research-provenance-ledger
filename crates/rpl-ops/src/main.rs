@@ -19,7 +19,7 @@
 //!   with `--test-only-tsa-dir <dir>`, the dev genesis instead pins the certificates `<dir>/*.cer`
 //!   (the TEST-ONLY fixture authorities in `crates/rpl-tlog/tests/fixtures/tsa`), so a local
 //!   Worker accepts seal records with tokens signed by their committed keys; see
-//!   [`test_only_tsas`]. Nothing else in this tool reads test material.
+//!   `test_only_tsas`. Nothing else in this tool reads test material.
 //!
 //! **Grease collisions.** Azul's checkpoint signing adds a grease signature line under the log's
 //! origin whose signed-note key ID is one of 256 fixed values (`SHA-256("grease\n" ‖ b)[:4]`).
@@ -339,13 +339,20 @@ fn dev_config_origin(dir: &Path) -> Result<String, String> {
 ///
 /// # Errors
 ///
-/// A message if the directory can't be read or holds no certificate.
-pub fn test_only_tsas(dir: &Path) -> Result<Vec<params::TsaJson>, String> {
-    let mut files: Vec<PathBuf> = fs::read_dir(dir)
-        .map_err(io_err(dir))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "cer"))
-        .collect();
+/// A message if the directory or one of its entries can't be read, a `*.cer` entry isn't a
+/// regular file, or it holds no certificate.
+fn test_only_tsas(dir: &Path) -> Result<Vec<params::TsaJson>, String> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(dir).map_err(io_err(dir))? {
+        let path = entry.map_err(io_err(dir))?.path();
+        if path.extension().is_none_or(|x| x != "cer") {
+            continue;
+        }
+        if !path.is_file() {
+            return Err(format!("{}: not a regular file", path.display()));
+        }
+        files.push(path);
+    }
     files.sort();
     let mut groups: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
@@ -668,6 +675,11 @@ mod tests {
         let empty = tmp_dir("dev-setup-tsa-empty");
         let err = dev_setup(&empty, Some("x.example/log"), Some(&empty), false).unwrap_err();
         assert!(err.contains("no *.cer"), "{err}");
+        assert!(!empty.join(".dev").exists());
+        // A *.cer that isn't a file is refused, not skipped.
+        fs::create_dir(empty.join("x.cer")).unwrap();
+        let err = dev_setup(&empty, Some("x.example/log"), Some(&empty), false).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
         assert!(!empty.join(".dev").exists());
         fs::remove_dir_all(&dir).unwrap();
         fs::remove_dir_all(&empty).unwrap();
