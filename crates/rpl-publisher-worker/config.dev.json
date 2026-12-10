@@ -1,0 +1,35 @@
+{
+    "log_url": "http://localhost:8787",
+    "origin": "rpl-dev.example/log",
+    "mirror": {
+        "api_base": "https://api.github.com",
+        "owner": "example-owner",
+        "repo": "example-checkpoint-mirror",
+        "branch": "main"
+    },
+    "authorities": [
+        {
+            "name": "dev-placeholder-1",
+            "url": "http://tsa-1.example/tsa"
+        },
+        {
+            "name": "dev-placeholder-2",
+            "url": "http://tsa-2.example/tsa"
+        },
+        {
+            "name": "dev-placeholder-3",
+            "url": "http://tsa-3.example/tsa"
+        }
+    ],
+    "options": {},
+    "state_prefix": "rpl-publisher/",
+    "audit": {
+        "max_entries": 4096,
+        "max_seal_records": 64,
+        "max_tile_fetches": 128,
+        "alert_after_hours": 24,
+        "stall_alert_hours": 6
+    },
+    "alert_after_failures": 3,
+    "test_only_fake_github": false
+}

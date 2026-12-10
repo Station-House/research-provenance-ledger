@@ -14,7 +14,8 @@ pub enum ErrorClass {
     /// The configuration (an option out of range): nothing was read or sent. Exit code 1.
     Config,
     /// Something transient (the network, an authority, the log's availability, a tile that
-    /// doesn't authenticate against the log's signed root, [`PublishError::TileRead`]): nothing
+    /// doesn't authenticate against the log's signed root, [`PublishError::TileRead`], a saved
+    /// scan state that can't be read, [`PublishError::ScanStateUnreadable`]): nothing
     /// unsafe happened, and the next scheduled run tries again. Exit code 2. A persistent one is
     /// still an operator alert: while runs keep failing, receipted entries stay unsealed and can
     /// pass `P_mmd`, so monitoring should page on consecutive exit-2 runs.
@@ -161,6 +162,19 @@ pub enum PublishError {
         /// What the log served.
         served: Box<Checkpoint>,
     },
+    /// The publisher's saved scan state couldn't be read ([`crate::ScanStateStore::load`]
+    /// failed: a storage error, not "nothing saved" and not bytes that don't decode). The run
+    /// stops before anything is sent ([`ErrorClass::Transient`]) rather than scanning from leaf
+    /// 0, which on a large log one run (a Worker invocation) may not finish; the next run reads
+    /// the store again. A persistent one is an operator alert, as any transient error.
+    #[error("the saved scan state couldn't be read: {0}")]
+    ScanStateUnreadable(String),
+    /// The rolling audit ([`crate::audit_step`]) disagrees with the publisher's saved scan
+    /// state: a scan from leaf 0 to the audit's target counts other seals below the target than
+    /// the saved state does. The saved state was rewritten, or a verifier is wrong: a safety
+    /// stop.
+    #[error("the rolling audit disagrees with the saved scan state: {0}")]
+    AuditMismatch(String),
     /// The log's tiles couldn't be planned or read as planned (a tile still missing after it
     /// was fetched, an invalid range, a `tlog` error). A tile that doesn't authenticate against
     /// the signed checkpoint, or a malformed entry bundle, is [`PublishError::TileRead`].
@@ -255,13 +269,15 @@ impl PublishError {
             | Self::Tokens(_)
             | Self::NotCovered { .. }
             | Self::FloorNotPassed { .. }
-            | Self::TileRead(_) => ErrorClass::Transient,
+            | Self::TileRead(_)
+            | Self::ScanStateUnreadable(_) => ErrorClass::Transient,
             Self::SealRefused { .. } | Self::NudgeRefused { .. } => ErrorClass::Refused,
             Self::BadCheckpoint(_)
             | Self::BadMirrorHead(_)
             | Self::Rollback { .. }
             | Self::Inconsistent { .. }
             | Self::ScanStateFork { .. }
+            | Self::AuditMismatch(_)
             | Self::Tiles(_)
             | Self::Scan(_)
             | Self::ScanFailed(_)

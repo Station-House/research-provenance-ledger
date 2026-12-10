@@ -35,12 +35,17 @@
 #    stopped, it fetches the bucket's checkpoint, re-signs it with B
 #    (`rpl-ops resign-checkpoint`), puts it back, restarts, and runs
 #    `failover_4_after_the_recovery` (the log carries on under B and a seal is mirrored);
-# 6. stops wrangler, puts key A back in .dev.vars, and removes the temporary state, whatever
+# 6. then the seal publisher Worker's end-to-end test against the same Worker
+#    (`../rpl-publisher-worker/scripts/e2e.sh`: a second `wrangler dev` on PORT + 1 runs the
+#    publisher, its fake GitHub and TEST-ONLY authorities on PORT + 2, the cron fired through
+#    `/__scheduled`);
+# 7. stops wrangler, puts key A back in .dev.vars, and removes the temporary state, whatever
 #    the outcome.
 #
-# Environment: PORT (default 8787). Needs Rust (with the wasm32-unknown-unknown target), Node
-# and npm; installs the crate's pinned wrangler (npm ci) and worker-build if missing. Wrangler's
-# telemetry is off (WRANGLER_SEND_METRICS=false).
+# Environment: PORT (default 8787; the publisher Worker's test also uses PORT + 1 and PORT + 2).
+# Needs Rust (with the wasm32-unknown-unknown target), Node and npm; installs the crate's pinned
+# wrangler (npm ci) and worker-build if missing. Wrangler's telemetry is off
+# (WRANGLER_SEND_METRICS=false).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -193,4 +198,7 @@ rm -f "$state/standby.key"
 put_checkpoint "$state/checkpoint.resigned"
 start_wrangler
 publisher_test failover_4_after_the_recovery
-echo "end-to-end test passed (including the failover, the stall and the recovery)"
+BASE_URL="$base" SUBMIT_TOKEN="$token" SEAL_TOKEN="$seal_token" \
+    RPL_PUBLISHER_GENESIS="$here/.dev/genesis.bin" PUB_PORT="$((port + 1))" \
+    FAKE_PORT="$((port + 2))" "$here/../rpl-publisher-worker/scripts/e2e.sh"
+echo "end-to-end test passed (including the failover, the stall, the recovery and the publisher Worker)"

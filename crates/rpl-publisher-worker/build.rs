@@ -1,0 +1,85 @@
+//! Selects, validates and embeds the deployment's config and genesis, by `DEPLOY_ENV` (as
+//! `rpl-log-worker`'s `build.rs` does).
+//!
+//! - The config is `RPL_PUBLISHER_CONFIG_FILE` if set (a path relative to this crate, or
+//!   absolute), else `config.<DEPLOY_ENV>.json` (`DEPLOY_ENV` defaults to `dev`).
+//!   `scripts/e2e.sh` sets it to a copy that points at its local log, fake GitHub and TEST-ONLY
+//!   authorities.
+//! - Outside `DEPLOY_ENV=dev`, the mirror's API base must be exactly `https://api.github.com`
+//!   and the log's URL `https://` (`Config::check_deploy_env`).
+//! - A config asking for the **TEST-ONLY** fake GitHub (`test_only_fake_github`) is refused
+//!   unless the build has the `test-only-fake-github` feature, which only the `dev` wrangler
+//!   environment's build enables; the feature itself is refused for any `DEPLOY_ENV` other than
+//!   `dev`.
+//! - The genesis is `RPL_GENESIS_FILE` if set (a path relative to this crate, or absolute), else
+//!   the sequencer's `../rpl-log-worker/genesis.<DEPLOY_ENV>.bin`, so the two Workers of one
+//!   environment can't be built against different geneses by accident. It must decode, name the
+//!   config's origin, be in the timestamp-authority phase, and accept the config's authorities
+//!   (`rpl_publisher::PublisherConfig::new`'s checks: every name in `P_tsa_list`, at most once,
+//!   at least `P_k_tsa`, well-formed URLs, options in range).
+
+use std::{env, fs, path::PathBuf};
+
+#[path = "src/config.rs"]
+#[allow(dead_code)]
+mod config;
+
+fn main() {
+    let deploy_env = env::var("DEPLOY_ENV").unwrap_or_else(|_| "dev".to_owned());
+    assert!(
+        !deploy_env.is_empty()
+            && deploy_env
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        "DEPLOY_ENV must be ASCII letters, digits and '-'"
+    );
+    let dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+
+    let config_path = match env::var("RPL_PUBLISHER_CONFIG_FILE") {
+        Ok(p) if !p.is_empty() => dir.join(p),
+        _ => dir.join(format!("config.{deploy_env}.json")),
+    };
+    let config_text = fs::read_to_string(&config_path)
+        .unwrap_or_else(|e| panic!("reading {}: {e}", config_path.display()));
+    let config: config::Config = serde_json::from_str(&config_text)
+        .unwrap_or_else(|e| panic!("parsing {}: {e}", config_path.display()));
+    let fake_github = env::var_os("CARGO_FEATURE_TEST_ONLY_FAKE_GITHUB").is_some();
+    assert!(
+        !fake_github || deploy_env == "dev",
+        "the TEST-ONLY `test-only-fake-github` feature is allowed only with DEPLOY_ENV=dev, not \
+         {deploy_env}"
+    );
+    config
+        .check_test_only(fake_github)
+        .and_then(|()| config.check_deploy_env(&deploy_env))
+        .and_then(|()| config.validate())
+        .unwrap_or_else(|e| panic!("{}: {e}", config_path.display()));
+
+    let genesis_path = match env::var("RPL_GENESIS_FILE") {
+        Ok(p) if !p.is_empty() => dir.join(p),
+        _ => dir.join(format!("../rpl-log-worker/genesis.{deploy_env}.bin")),
+    };
+    let genesis = fs::read(&genesis_path)
+        .unwrap_or_else(|e| panic!("reading the genesis {}: {e}", genesis_path.display()));
+    let token = rpl_publisher::SecretToken::new("build-time-check".into())
+        .expect("a well-formed placeholder token");
+    config.publisher(&genesis, token).unwrap_or_else(|e| {
+        panic!(
+            "{} with the genesis {}: {e}",
+            config_path.display(),
+            genesis_path.display()
+        )
+    });
+
+    fs::write(out.join("config.json"), &config_text).expect("writing config.json");
+    fs::write(out.join("genesis.bin"), &genesis).expect("writing genesis.bin");
+
+    println!("cargo::rustc-env=DEPLOY_ENV={deploy_env}");
+    println!("cargo::rerun-if-env-changed=DEPLOY_ENV");
+    println!("cargo::rerun-if-env-changed=RPL_GENESIS_FILE");
+    println!("cargo::rerun-if-env-changed=RPL_PUBLISHER_CONFIG_FILE");
+    println!("cargo::rerun-if-changed={}", config_path.display());
+    println!("cargo::rerun-if-changed={}", genesis_path.display());
+    println!("cargo::rerun-if-changed=src/config.rs");
+}

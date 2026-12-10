@@ -15,10 +15,14 @@
 //!
 //! What the publisher does with it ([`crate::seal_once_with_state`]):
 //!
-//! - **No state, a load failure, bytes that don't decode, a state for another log, another
-//!   verifier or another policy, or one whose head is above the mirror's head (or with an empty
-//!   mirror):** a scan from leaf 0, as without a store ([`ScanStateEvent::Discarded`] says why).
-//!   The store is the publisher's own, so none of these is evidence of anything.
+//! - **No state, bytes that don't decode, a state for another log, another verifier or another
+//!   policy, or one whose head is above the mirror's head (or with an empty mirror):** a scan
+//!   from leaf 0, as without a store ([`ScanStateEvent::Discarded`] says why). The store is the
+//!   publisher's own, so none of these is evidence of anything.
+//! - **A load failure** (the store can't be read): the run stops,
+//!   [`crate::PublishError::ScanStateUnreadable`], transient. A read error is no reason to scan
+//!   from leaf 0, which on a large log one run (a Worker invocation) may not finish; the next run
+//!   reads the store again.
 //! - **The log's checkpoint doesn't extend the saved head** (a fork):
 //!   [`crate::PublishError::ScanStateFork`], a safety stop. The saved head is a checkpoint the
 //!   log signed, an earlier run verified and the mirror held, and it is at most the mirror's
@@ -49,7 +53,8 @@ pub trait ScanStateStore {
     ///
     /// # Errors
     ///
-    /// A storage error (the run then scans from leaf 0).
+    /// A storage error: the run stops with [`crate::PublishError::ScanStateUnreadable`]
+    /// (transient) and doesn't scan from leaf 0. Return `Ok(None)` only when nothing is saved.
     async fn load(&self) -> Result<Option<Vec<u8>>, Self::Error>;
 
     /// Replaces the saved bytes with `state`, atomically.
@@ -71,7 +76,7 @@ pub trait ScanStateStore {
 pub enum ScanStateEvent {
     /// The saved state wasn't used: the run scanned from leaf 0.
     Discarded {
-        /// Why: nothing saved, a load failure, undecodable bytes, another log, verifier or
+        /// Why: nothing saved, undecodable bytes, another log, verifier or
         /// policy, a head the mirror doesn't hold, or a failed re-verification of the latest
         /// counted seal.
         reason: String,
