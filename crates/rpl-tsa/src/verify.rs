@@ -954,18 +954,18 @@ fn pinned_issuers<A: PinnedAuthority>(
     let is_pin = |h: &[u8; 32]| authorities.iter().any(|a| a.cert_sha256s().contains(h));
     let mut first_error: Option<TsaError> = None;
     let mut valid: Vec<(Certificate, [u8; 32])> = Vec::new();
+    let mut checked: Vec<[u8; 32]> = Vec::new();
     for candidate in bag {
         let der = candidate.to_der().map_err(malformed("certificate"))?;
         let cert_sha256: [u8; 32] = Sha256::digest(&der).into();
-        if !is_pin(&cert_sha256) {
+        // A pinned certificate repeated in the token is checked once (at most one signature
+        // verification per distinct pinned certificate).
+        if !is_pin(&cert_sha256) || checked.contains(&cert_sha256) {
             continue;
         }
+        checked.push(cert_sha256);
         match check_issuer(candidate, leaf) {
-            Ok(()) => {
-                if !valid.iter().any(|(_, h)| *h == cert_sha256) {
-                    valid.push((candidate.clone(), cert_sha256));
-                }
-            }
+            Ok(()) => valid.push((candidate.clone(), cert_sha256)),
             Err(error) => {
                 first_error.get_or_insert(TsaError::Issuer { cert_sha256, error });
             }
