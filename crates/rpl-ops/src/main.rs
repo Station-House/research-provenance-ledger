@@ -951,4 +951,48 @@ mod tests {
         assert!(genesis(&params, &dir.join("bad.bin"), false).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// The production genesis the CTO approved (2026-12-10): its pin.
+    const PRODUCTION_PIN: &str = "f7e3b32d710af49abca2fdd15caeb22f8789346e10839c473a077c90e202d893";
+
+    /// Every committed genesis is exactly what `rpl-ops genesis` builds from the JSON beside it,
+    /// so the parameters stay the reviewable source of the bytes; the production genesis keeps
+    /// the approved pin, and staging pins the same authorities and policy under its own origin
+    /// and keys.
+    #[test]
+    fn the_committed_geneses_rebuild_byte_for_byte() {
+        let worker = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rpl-log-worker");
+        let mut built = Vec::new();
+        for env in ["dev", "staging", "production"] {
+            let json = read_genesis_json(&worker.join(format!("genesis.{env}.json"))).unwrap();
+            let rebuilt = build_genesis(&json).unwrap();
+            let committed = fs::read(worker.join(format!("genesis.{env}.bin"))).unwrap();
+            assert_eq!(
+                rebuilt.as_bytes(),
+                committed.as_slice(),
+                "genesis.{env}.bin"
+            );
+            built.push(rebuilt);
+        }
+        let (staging, production) = (&built[1], &built[2]);
+        assert_eq!(encode_hex(&production.pin().0), PRODUCTION_PIN);
+        assert_eq!(production.origin(), "rpl.stationhouse.ai/log");
+        assert_eq!(staging.origin(), "rpl-staging.stationhouse.ai/log");
+        assert_eq!(
+            staging.timestamp_authorities(),
+            production.timestamp_authorities()
+        );
+        assert_eq!(staging.k_tsa(), production.k_tsa());
+        assert_eq!(production.k_tsa(), 3);
+        assert!(staging.witnesses().is_empty() && production.witnesses().is_empty());
+        assert_eq!(staging.bootstrap(), production.bootstrap());
+        assert_eq!(staging.log_keys().len(), 2);
+        assert!(
+            staging
+                .log_keys()
+                .iter()
+                .all(|k| !production.log_keys().contains(k)),
+            "staging never uses a production key"
+        );
+    }
 }
