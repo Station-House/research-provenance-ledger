@@ -1,7 +1,7 @@
 [package]
 name = "rpl-log-worker"
 description = "The Research Provenance Ledger's sequencer: a C2SP tlog-tiles log with composite post-quantum checkpoints and per-batch receipts, on Cloudflare Workers (Azul's generic log Durable Objects)"
-version = "0.4.1"
+version = "0.4.3"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

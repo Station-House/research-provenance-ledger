@@ -11,6 +11,7 @@ mod cleaner_do;
 mod config;
 mod entry;
 mod frontend;
+mod init;
 mod metadata;
 mod seal;
 mod sequencer_do;

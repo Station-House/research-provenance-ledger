@@ -281,7 +281,7 @@ async fn fetch_tiles<S: BatchStore>(
 }
 
 /// The log's current checkpoint, from the public bucket, opened under the genesis policy.
-async fn current_head<S: BatchStore>(
+pub(crate) async fn current_head<S: BatchStore>(
     store: &S,
     policy: &WitnessPolicy,
 ) -> Result<Checkpoint, Refusal> {

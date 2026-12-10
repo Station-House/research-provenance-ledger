@@ -2,6 +2,88 @@
 
 Earlier versions are recorded in the repository's history and SPEC §7.1's import bullet.
 
+## 0.4.3 (2026-12-10)
+
+The staging and production environments (D61). No change to the Worker's code (the deployed
+logs start with 0.4.2's `POST /init`).
+
+### Added
+
+- `wrangler.jsonc`: `env.staging` (`rpl-log-staging` at `rpl-staging.stationhouse.ai`) and
+  `env.production` (`rpl-log` at `rpl.stationhouse.ai`): a Custom Domain each, `workers_dev` and
+  `preview_urls` off, Workers Logs on, `limits.cpu_ms` 30 s, the KV dedup cache, the tile bucket
+  (`rpl-log-tiles-staging`, `rpl-log-tiles`), the Durable Objects and migration as `dev` has
+  them, and a build with that `DEPLOY_ENV` and no feature. No account ID. `dev` is unchanged; the
+  top-level build still refuses.
+- `config.staging.json` and `config.production.json` (D61: `P_batch` 5 s, `P_mmd` 60 min; the
+  other values are justified in `docs/DEPLOY.md`), `genesis.production.bin` and `.json` (the
+  approved production genesis, byte for byte) and `genesis.staging.bin` and `.json` (the
+  disposable staging log's, with its own keys). A unit test checks both configurations against
+  their geneses, including the region, `location_hint` `wnam` (the CTO's, 2026-12-10).
+- `wrangler.jsonc`: each deployed environment names its alert Tail Worker in `tail_consumers`
+  (`rpl-alert-staging`, `rpl-alert`), which pages Slack (`docs/DEPLOY.md`).
+
+### Changed
+
+- `build.rs` refuses a build for any `DEPLOY_ENV` but `dev` while `wrangler.jsonc` still holds a
+  placeholder `REPLACE_WITH_<ENV>_...` for that environment (the KV namespace IDs, known once the
+  operator creates them), so `wrangler deploy` can't send a placeholder to Cloudflare.
+- `build.rs` refuses, before reading anything, a build for any `DEPLOY_ENV` but `dev` while
+  `RPL_CONFIG_FILE` or `RPL_GENESIS_FILE` is set (`config::check_overrides`, unit-tested): a
+  deployed log embeds exactly its committed config and genesis, never an override left in the
+  operator's shell.
+
+## 0.4.2 (2026-12-10)
+
+An additive endpoint: **`POST /init`**, so a log that receives no `add-entry` still starts.
+
+### Fixed
+
+- **A log with `SUBMIT_TOKEN` unset never started.** Azul creates the log (its size-0
+  checkpoint), queues the genesis and sets the sequencing alarm only in
+  `GenericSequencer::initialize`, which runs from its `fetch` or `alarm`; only `add-entry`
+  reaches its `fetch` (`/seal` and `/seal/nudge` are the Sequencer's own and refuse with `409`
+  while there is no checkpoint), and the alarm is first set by `initialize`. With `SUBMIT_TOKEN`
+  unset (`add-entry` fails closed, as in a first production deployment), nothing ever
+  initialized the log, and the publisher could never seal. The end-to-end test hid it: its first
+  `add-entry` initialized the log.
+
+### Added
+
+- **`POST /init`** (`src/init.rs`), gated by `SEAL_TOKEN` with the same constant-time, fail-closed
+  check as `/seal` (`SUBMIT_TOKEN` doesn't open it; two `Authorization` headers, or `SEAL_TOKEN`
+  unset, are `401`), in every bootstrap phase. The Sequencer sends Azul's `fetch` an internal
+  request for a path Azul doesn't route (`/rpl_init`): Azul runs `initialize` first, then answers
+  `404` without reading a body or touching the pool, so `/init` appends nothing but the genesis
+  that Azul's own initialization queues on an empty log. Idempotent. It answers `200` with
+  `initializing: checkpoint size 0` or `initialized: checkpoint size <n>` (the bucket's
+  checkpoint, opened under the genesis as `/seal` reads it), `503` if the sequencer can't be
+  reached or initialized, `500` if the checkpoint doesn't open. The README documents it and the
+  first-start runbook.
+- Tests: `/init`'s gate (no token, a wrong one, `SUBMIT_TOKEN`, two headers, `SEAL_TOKEN` unset
+  or empty; a refused request never reaches the sequencer) and its idempotence and status
+  (against a model of Azul's `initialize`); the internal path isn't one Azul routes.
+- **TEST-ONLY:** `scripts/e2e.sh` starts with **the first start**: on fresh state with
+  `SUBMIT_TOKEN` removed from `.dev.vars`, `first_start_with_init` checks that nothing starts the
+  log but `POST /init`, that `/init` is idempotent, and that the first round sequences exactly the
+  genesis (size 1, leaf 0 the genesis with its pin); then the seal publisher Worker's new
+  `publisher_worker_first_start` (its `scripts/e2e.sh` now takes `E2E_TEST` and
+  `MIRROR_EXPORT`) seals size 1 into an empty fake mirror in one commit, and
+  `rpl-publisher check-mirror` verifies that mirror. The main run also checks `/init` on the
+  running log. The existing phases are unchanged.
+- Review fixes: once the sequencer reports itself initialized, a missing checkpoint is a `500`
+  (a server fault), not `/seal`'s `409` (unit-tested); the first-start runbook's `curl` prints
+  the HTTP status and reads the token's header from standard input (`-K -`), off its arguments;
+  **TEST-ONLY:** the publisher Worker's `scripts/e2e.sh` requires `SUBMIT_TOKEN` only for tests
+  other than `publisher_worker_first_start`, which is no longer passed it.
+
+### Changed
+
+- No other behaviour change: `/add-entry`, `/seal`, `/seal/nudge` (still `409` on a log with no
+  checkpoint), the `GET`s and the Cleaner behave as before. Internally, the frontend's secret
+  check takes a secret lookup (so `/init`'s gate is unit-tested), and `seal::current_head` is
+  shared with `/init`.
+
 ## 0.4.1 (2026-12-10)
 
 ### Changed

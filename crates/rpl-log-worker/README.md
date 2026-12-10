@@ -6,14 +6,17 @@ the same rev as the workspace's other Azul crates). It signs checkpoints and per
 with the log's composite post-quantum key (`rpl-tlog`, `rpl-sig`; SPEC D51), and its entry 0 is
 the deployment's genesis.
 
-**Status: local development only. Nothing here is deployed**, and `wrangler.jsonc` defines only a
-`dev` environment with no account and no routes. Key custody is D61's (below).
+**Status: not yet deployed.** `wrangler.jsonc` defines a local `dev` environment and the two
+deployed ones, `staging` (`rpl-staging.stationhouse.ai`, a disposable log with its own throwaway
+keys) and `production` (`rpl.stationhouse.ai`, origin `rpl.stationhouse.ai/log`), each with its
+committed config and genesis; [`docs/DEPLOY.md`](../../docs/DEPLOY.md) is the operator's runbook.
+Nothing in this repository deploys or touches a Cloudflare account. Key custody is D61's (below).
 
 ## Architecture
 
 ```text
  client ── POST /add-entry (Bearer SUBMIT_TOKEN) ──┐
- operator ─ POST /seal, /seal/nudge (SEAL_TOKEN) ──┤ (straight to the Sequencer DO)
+ operator ─ POST /seal, /seal/nudge, /init ────────┤ (SEAL_TOKEN; straight to the Sequencer DO)
         ── GET /receipt/<i>, /checkpoint,          │
            /tile/..., /receipt-batch/... ───────┐  │
                                                 ▼  ▼
@@ -36,6 +39,9 @@ the deployment's genesis.
                 │  /seal/nudge: same gate; only if size ≤ seal floor,    │
                 │   adds rpl-seal-nudge/v1 <floor> to the pool           │
                 │  initialize: empty log → genesis is the pool's first   │
+                │  /init: runs initialize through Azul's own fetch (an   │
+                │   internal path it doesn't route: 404, no append);     │
+                │   reports the checkpoint's size                        │
                 │  alarm every P_batch (p_batch_millis):                 │
                 │   1. retry a pending receipt-batch callback            │
                 │   2. sequence pool [old, new): tiles → staging,        │
@@ -65,7 +71,7 @@ the operator takes every `P_seal`, gets attested (§7.2) and publishes to the ch
 (§7.3), all **outside the Worker**. Only seals count: for clients' notion of a verified
 checkpoint, for `T_ckpt` and `T_late`, and for `P_mmd` and O9a. A batch checkpoint served at
 `GET /checkpoint` carries no attestation and is never verified on its own. The SPEC's hard bound
-is `0 < P_batch ≤ P_seal_min`; `P_batch`, `P_seal` and `P_mmd` are TBD in Appendix A.
+is `0 < P_batch ≤ P_seal_min`; D61 set `P_batch` = 5 s, `P_seal` = 10 min and `P_mmd` = 60 min.
 
 **Idle rounds.** With `max_sequence_skips = 0`, Azul closes a round on every alarm, even with no
 entries (and with `max_sequence_skips > 0`, every `max_sequence_skips + 1` alarms). An idle round
@@ -170,6 +176,9 @@ public authorities (37.1 KB measured) makes a record of about 54.4 KB, with 11 K
 | | `401`: missing or wrong token, or `SEAL_TOKEN` unset (fails closed); `404`: not the timestamp-authority phase |
 | | `409`: the log's size is above the seal floor (nothing to unstick), a seal or nudge is in progress or still in the pool, or the log has no checkpoint yet |
 | | `413`: the nudge would exceed `max_entry_size`; `503` without `rpl-leaf-index`: the append failed (retry); `500`: internal error |
+| `POST /init` (any bootstrap phase), empty body (ignored), header `Authorization: Bearer <SEAL_TOKEN>` | `200`, `text/plain`, one line: `initializing: checkpoint size 0` (the log exists and the genesis is queued; the first round hasn't run yet) or `initialized: checkpoint size <n>` (`n ≥ 1`); idempotent: a repeat call changes nothing (below) |
+| | `401` with `WWW-Authenticate: Bearer`: missing or wrong token (`SUBMIT_TOKEN` doesn't open it), more than one `Authorization` header, or `SEAL_TOKEN` unset (fails closed) |
+| | `503`: the sequencer couldn't be reached or couldn't initialize (its error; retry); `500`: the checkpoint couldn't be read or doesn't open under the genesis, or there is none although the sequencer reported itself initialized (a server fault, not `/seal`'s `409`; logged with `error!`). All `no-store` |
 | `GET /receipt/<index>` (decimal, no leading zeros) | `200` with the same receipt bytes `add-entry` returned, `Cache-Control: public, max-age=604800, immutable` and `Access-Control-Allow-Origin: *`; `400` for a malformed index; `404` if the index isn't sequenced (checked against the checkpoint first); `503` if it is but the tail batch isn't written yet (the callback is being retried); `500` with `error!` if its batch is missing while a later batch exists (it will never be written). `404`, `503` and `500` are `no-store` |
 | `GET /checkpoint` | the signed checkpoint note, `Cache-Control: no-store` |
 | `GET /tile/<path>` | a C2SP `tlog-tiles` hash tile or entry bundle (`tile/entries/...`), `Cache-Control: public, max-age=604800, immutable` (full and partial tiles never change); only canonical tile paths are looked up, anything else is `404` |
@@ -183,8 +192,8 @@ The `add-entry` response is `no-store`.
 
 `SUBMIT_TOKEN` is an **interim operator gate**, not the ledger's authentication: record-level
 authentication comes with SPEC §9's records. `SEAL_TOKEN` is the operator's own credential for
-`/seal` and `/seal/nudge`, separate from `SUBMIT_TOKEN` so a submitter can never append a seal
-record or a nudge; both are compared the same way and fail closed.
+`/seal`, `/seal/nudge` and `/init`, separate from `SUBMIT_TOKEN` so a submitter can never append
+a seal record or a nudge; both are compared the same way and fail closed.
 
 ## Receipts
 
@@ -254,6 +263,53 @@ pool's first entry; and when it sequences index 0 it asserts that the entry is t
 round's assertion fails and the isolate aborts (stable Rust, `panic = abort`); the Durable Object
 restarts, finds the log still empty, and puts the genesis first again. So leaf 0 is the genesis
 or nothing.
+
+## Starting the log (`POST /init`)
+
+Azul's `initialize` (create the log's size-0 checkpoint, queue the genesis on an empty log, set
+the sequencing alarm) runs only from Azul's own `fetch` or `alarm`, and the alarm is first set by
+`initialize`. `add-entry` reaches Azul's `fetch`; `/seal` and `/seal/nudge` don't (the Sequencer
+handles them itself, and both refuse with `409` while the log has no checkpoint). So a log that
+receives no `add-entry` never starts: in a first production deployment with `SUBMIT_TOKEN` unset
+(`add-entry` fails closed), nothing would ever create the log, and nothing could be sealed.
+
+**`POST /init`** (with `SEAL_TOKEN`) starts it. The Sequencer sends Azul's `fetch` an internal
+request for a path Azul doesn't route (`/rpl_init`): Azul runs `initialize` first (once per
+Durable Object instance, under its own mutex; it creates the log only if no checkpoint exists),
+then answers the unknown path with `404`, reading no body and adding nothing to the pool. The
+Sequencer then reads the log's checkpoint from the bucket, opened under the genesis as `/seal`
+reads it, and answers with its size (`src/init.rs`). So `/init`:
+
+- **appends nothing of its own**: the only entry it can cause is the genesis, queued by Azul's
+  `initialize` on an empty log, which the first round sequences as entry 0;
+- **is idempotent**: a repeat call finds the sequencer initialized and only reads the checkpoint
+  (a new Durable Object instance initializes on its first request or alarm anyway, with or
+  without `/init`);
+- **bypasses no gate**: it is gated like `/seal`, never touches the seal floor or the seal gate
+  (it appends no seal record or nudge), and works in every bootstrap phase (a log in any phase
+  must start).
+
+### Runbook: the first start
+
+After the first deployment (secrets set, `SUBMIT_TOKEN` possibly unset):
+
+1. `POST /init` answers `200` with `initializing: checkpoint size 0` (or
+   `initialized: checkpoint size 1` if the first round has already run). `-i` prints the status
+   line, and the header goes to curl on its standard input (`-K -`; `printf` is a shell
+   builtin), so the token never appears in a process's arguments:
+
+   ```sh
+   printf 'header = "Authorization: Bearer %s"\n' "$SEAL_TOKEN" |
+       curl -sS -i -X POST -K - https://<log>/init
+   ```
+
+2. Within a few `P_batch`, `GET /checkpoint` is size 1 and `POST /init` answers
+   `initialized: checkpoint size 1` (repeating it is always safe).
+3. The seal publisher's next run seals size 1 (a seal record covering the genesis) and makes the
+   mirror's first commit; `rpl-publisher check-mirror` then verifies the mirror against the log.
+
+A `503` means the sequencer couldn't initialize (for example a missing or wrong
+`LOG_SIGNING_KEY`: see "Startup checks"); fix the cause and retry.
 
 ## Startup checks
 
@@ -384,31 +440,33 @@ local bucket after the failover) and runs steps 2 to 5 against `wrangler dev`.
 ## Configuration
 
 `config.<DEPLOY_ENV>.json`, read and validated by `build.rs` (`src/config.rs` documents every
-field). The values in `config.dev.json` are **development values only**:
+field). The values in `config.dev.json` are **development values only**; `config.staging.json` and
+`config.production.json` carry D61's (`docs/DEPLOY.md` justifies each), and a unit test checks
+both against their geneses on every run:
 
-| Field | Meaning | Dev value |
-|---|---|---|
-| `name` | Log name: DO names, bindings `public_<name>` (R2) and `cache_<name>` (KV) | `dev` |
-| `origin` | Origin line and key name; must equal the genesis's | `rpl-dev.example/log` |
-| `logging_level` | Worker log level | `info` |
-| `p_mmd_millis` | `P_mmd` in ms: `merge_deadline = sequenced_at + P_mmd` | `60000` |
-| `p_batch_millis` | `P_batch` in ms (D53): Azul's `sequence_interval`; `0 < P_batch ≤ P_seal_min` | `1000` (dev only; production floor above) |
-| `max_sequence_skips` | Azul's partial-tile skips | `0` |
-| `sequence_skip_threshold_millis` | Azul's skip threshold | `null` |
-| `max_entry_size` | Largest entry (1 to 65 535) | `65535` |
-| `num_batchers` | Azul's Batcher DOs (0: direct to the sequencer) | `0` |
-| `max_batch_entries` | Azul's batcher batch size | `256` |
-| `batch_timeout_millis` | Azul's batcher timeout | `100` |
-| `clean_interval_secs` | Cleaner period | `60` |
-| `location_hint` | DO location hint | `null` |
-| `test_only_hooks` | **TEST-ONLY** hooks for `scripts/e2e.sh` (default `false`). The hook code exists only in a build with the `test-only-hooks` cargo feature (only the `dev` wrangler environment's build enables it), and `build.rs` refuses a config that sets this without it. They take effect only if the embedded genesis also pins nothing but TEST-ONLY authorities (`test-only-tsa-…`, as `rpl-ops dev-setup --test-only-tsa-dir` writes): `POST /seal` with `rpl-test-only-drop-seal-record: 1` then moves the floor and drops the record, as a crash before its round would. A real log's genesis names real authorities, so they stay off. `scripts/e2e.sh` builds with `.dev/config.json`, a copy of this file with the hooks on | `false` |
+| Field | Meaning | Dev value | Staging and production |
+|---|---|---|---|
+| `name` | Log name: DO names, bindings `public_<name>` (R2) and `cache_<name>` (KV). **Never change it on a deployed log**: the Sequencer is the Durable Object of this name, so a new name is a new, empty log | `dev` | `staging`, `production` |
+| `origin` | Origin line and key name; must equal the genesis's | `rpl-dev.example/log` | `rpl-staging.stationhouse.ai/log`, `rpl.stationhouse.ai/log` |
+| `logging_level` | Worker log level | `info` | `info` |
+| `p_mmd_millis` | `P_mmd` in ms: `merge_deadline = sequenced_at + P_mmd` | `60000` | `3600000` (60 min, D61) |
+| `p_batch_millis` | `P_batch` in ms (D53): Azul's `sequence_interval`; `0 < P_batch ≤ P_seal_min` | `1000` (dev only; production floor above) | `5000` (D61) |
+| `max_sequence_skips` | Azul's partial-tile skips | `0` | `0` |
+| `sequence_skip_threshold_millis` | Azul's skip threshold | `null` | `null` |
+| `max_entry_size` | Largest entry (1 to 65 535) | `65535` | `65535` |
+| `num_batchers` | Azul's Batcher DOs (0: direct to the sequencer) | `0` | `0` |
+| `max_batch_entries` | Azul's batcher batch size | `256` | `256` (unused without batchers) |
+| `batch_timeout_millis` | Azul's batcher timeout | `100` | `100` (unused without batchers) |
+| `clean_interval_secs` | Cleaner period | `60` | `600` |
+| `location_hint` | DO location hint (honoured when the Durable Object is first created) | `null` | `wnam` (the CTO's region, the buckets' location too; final once created) |
+| `test_only_hooks` | **TEST-ONLY** hooks for `scripts/e2e.sh` (default `false`). The hook code exists only in a build with the `test-only-hooks` cargo feature (only the `dev` wrangler environment's build enables it), and `build.rs` refuses a config that sets this without it. They take effect only if the embedded genesis also pins nothing but TEST-ONLY authorities (`test-only-tsa-…`, as `rpl-ops dev-setup --test-only-tsa-dir` writes): `POST /seal` with `rpl-test-only-drop-seal-record: 1` then moves the floor and drops the record, as a crash before its round would. A real log's genesis names real authorities, so they stay off. `scripts/e2e.sh` builds with `.dev/config.json`, a copy of this file with the hooks on | `false` | `false` |
 
 Not configurable: deduplication is always on; Azul's pool limit (2500 entries per round) is a
 constant of `generic_log_worker`.
 
 `P_seal` isn't a Worker setting: sealing (attestation and mirroring) happens outside the Worker
-(above). SPEC Appendix A leaves `P_batch`, `P_seal` and `P_mmd` TBD; nothing here proposes
-SPEC values.
+(above), in `rpl-publisher-worker`'s cron. D61 set `P_batch` = 5 s, `P_seal` = 10 min,
+`P_seal_max` = 15 min and `P_mmd` = 60 min (SPEC Appendix A).
 
 ## Building and running locally
 
@@ -429,7 +487,9 @@ RPL_GENESIS_FILE=.dev/genesis.bin npx wrangler -e dev dev       # local only (Mi
 
 - **Config and genesis selection.** `build.rs` embeds `RPL_CONFIG_FILE` if set (relative to
   this crate), else `config.<DEPLOY_ENV>.json`, and `RPL_GENESIS_FILE` if set, else
-  `genesis.<DEPLOY_ENV>.bin`. The committed `genesis.dev.bin` (from `genesis.dev.json`) is a
+  `genesis.<DEPLOY_ENV>.bin`. The two overrides are for local development only: a build for any
+  `DEPLOY_ENV` but `dev` refuses while either is set, so a deployed log always embeds its
+  committed config and genesis. The committed `genesis.dev.bin` (from `genesis.dev.json`) is a
   **build-only** genesis: nobody holds its log key, so a Worker built from it refuses to sign; it
   exists so the workspace builds and lints without a local setup. `rpl-ops dev-setup` writes a
   fresh key and matching genesis to `.dev/` and `.dev.vars`, all gitignored. The dev genesis is in
@@ -462,7 +522,15 @@ RPL_GENESIS_FILE=.dev/genesis.bin npx wrangler -e dev dev       # local only (Mi
   `.dev/test-only-standby.vars`, `rpl-ops dev-setup --test-only-standby-key`), starts
   `wrangler dev` with fresh state in a temporary directory, runs
   `cargo test -p rpl-log-worker --test e2e -- --ignored` (with `SUBMIT_TOKEN` and `SEAL_TOKEN`
-  from `.dev.vars`), and stops wrangler. The seal part posts TEST-ONLY seals (auth, refusals,
+  from `.dev.vars`), and stops wrangler. First, though, **the first start**: on separate fresh
+  state with `SUBMIT_TOKEN` removed from `.dev.vars` (a first production deployment), it checks
+  that `add-entry` is `401`, `/seal` and `/seal/nudge` are `409` and nothing starts the log, that
+  `/init` is `401` without `SEAL_TOKEN` (with `SUBMIT_TOKEN`, or two headers), that two
+  concurrent `/init` calls start it, that the first round sequences exactly the genesis (size 1,
+  leaf 0 the genesis with its pin, its receipt opening) and that repeat calls append nothing;
+  then the seal publisher Worker seals size 1 into an empty fake mirror (one commit), the next
+  trigger is idle, and `rpl-publisher check-mirror` verifies that mirror against the log. The
+  main run also checks `/init`'s gate and idempotence on the running log. The seal part posts TEST-ONLY seals (auth, refusals,
   two concurrent requests for one size giving one record, the floor and its `rpl-seal-floor`
   header, `add-entry`'s refusal of the record's bytes and of the nudge prefix) and verifies the
   records through `rpl-tlog` once a later checkpoint covers them; it checks `/seal/nudge`'s auth
@@ -505,7 +573,8 @@ RPL_GENESIS_FILE=.dev/genesis.bin npx wrangler -e dev dev       # local only (Mi
   `SigningKey` (which zeroizes itself) is built, but the runtime keeps the secret string in the
   isolate's JS heap, outside the Worker's control. Whoever controls the Cloudflare account can
   sign (SPEC §21, "Hosted log key").
-- **Nothing here is deployed**, and nothing in this crate touches a Cloudflare account.
+- **Nothing in this repository deploys** or touches a Cloudflare account; the operator runs
+  `docs/DEPLOY.md`.
 - Signing cost: a code-1 signature takes about 0.3 s in wasm on V8 (`rpl-sig`'s benchmarks), and
   each non-empty round signs twice (checkpoint and batch, both code 1 under D51); idle rounds
   sign nothing (cached). See the production `P_batch` floor above.

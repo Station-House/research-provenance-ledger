@@ -1,0 +1,54 @@
+{
+    "log_url": "https://rpl.stationhouse.ai",
+    "origin": "rpl.stationhouse.ai/log",
+    "mirror": {
+        "api_base": "https://api.github.com",
+        "owner": "Station-House",
+        "repo": "rpl-checkpoints",
+        "branch": "main"
+    },
+    "authorities": [
+        {
+            "name": "digicert",
+            "url": "http://timestamp.digicert.com"
+        },
+        {
+            "name": "sectigo",
+            "url": "http://timestamp.sectigo.com"
+        },
+        {
+            "name": "globalsign",
+            "url": "http://timestamp.globalsign.com/tsa/r6advanced1"
+        },
+        {
+            "name": "microsoft",
+            "url": "http://timestamp.acs.microsoft.com"
+        },
+        {
+            "name": "certum",
+            "url": "http://time.certum.pl"
+        },
+        {
+            "name": "identrust",
+            "url": "http://timestamp.identrust.com"
+        }
+    ],
+    "options": {
+        "tsa_timeout_ms": 10000,
+        "http_timeout_ms": 30000,
+        "poll_interval_ms": 1000,
+        "poll_attempts": 60,
+        "max_entry_size": 65535,
+        "tile_concurrency": 6
+    },
+    "state_prefix": "rpl-publisher/",
+    "audit": {
+        "max_entries": 4096,
+        "max_seal_records": 64,
+        "max_tile_fetches": 128,
+        "alert_after_hours": 24,
+        "stall_alert_hours": 6
+    },
+    "alert_after_failures": 3,
+    "test_only_fake_github": false
+}

@@ -7,9 +7,14 @@ repository** in one atomic commit, and keeps the seal scan's state in a dedicate
 each run reads only the new entries. It is an adapter: every safety decision stays in
 `rpl-publisher`'s host-agnostic core.
 
-**Status: local development only. Nothing here is deployed**, and `wrangler.jsonc` defines only a
-`dev` environment with no account and no routes. Its committed `config.dev.json` names
-placeholder endpoints and a placeholder repository.
+**Status: not yet deployed.** `wrangler.jsonc` defines a local `dev` environment (its
+`config.dev.json` names placeholder endpoints and a placeholder repository) and the two deployed
+ones: `staging` (`rpl-publisher-staging`, sealing the staging log into
+`Station-House/rpl-checkpoints-staging`) and `production` (`rpl-publisher`, sealing
+`https://rpl.stationhouse.ai` into `Station-House/rpl-checkpoints`), each with its committed
+config, no route, the `*/10 * * * *` cron and its own private state bucket.
+[`docs/DEPLOY.md`](../../docs/DEPLOY.md) is the operator's runbook; nothing in this repository
+deploys.
 
 ## What a trigger does (`src/run.rs`)
 
@@ -138,7 +143,8 @@ object that can't be read) is logged at warning level, counted in `consecutive-f
 retried by the next trigger; from `alert_after_failures` (3) in a row the line is `ALERT` at error
 level.
 
-**Page on any error-level line from this Worker** (Workers Logs or Logpush). They are exactly:
+**Page on any error-level line from this Worker** (Workers Logs or Logpush; the deployed
+environments page through the alert Tail Worker, `docs/DEPLOY.md`). They are exactly:
 `SAFETY STOP`, `STOPPED`, `ALERT: N consecutive failed runs` (with `P_seal` = 10 min and
 `P_mmd` = 60 min, three failures leave about half of `P_mmd` to act), `ALERT: the state bucket
 can't be read`, and `ALERT: the rolling audit` (its state can't be read or doesn't decode, no
@@ -227,7 +233,8 @@ stall from; each failed step still logs a warning.
 `config.<DEPLOY_ENV>.json`, embedded by `build.rs` (`RPL_PUBLISHER_CONFIG_FILE` overrides the
 path), validated with the publisher's own checks against the genesis, which is the sequencer's
 `../rpl-log-worker/genesis.<DEPLOY_ENV>.bin` (`RPL_GENESIS_FILE` overrides it), so both Workers
-of one environment are built against the same genesis.
+of one environment are built against the same genesis. The two overrides are for local
+development only: a build for any `DEPLOY_ENV` but `dev` refuses while either is set.
 
 ```jsonc
 {
@@ -253,6 +260,11 @@ of one environment are built against the same genesis.
     "test_only_fake_github": false                 // TEST-ONLY; refused without the feature
 }
 ```
+
+`config.staging.json` and `config.production.json` carry D61's values (the six authorities in
+genesis order, every option stated explicitly, `tile_concurrency` 6 to match the Workers runtime's
+six simultaneous connections per invocation; `docs/DEPLOY.md` justifies each), and a unit test
+checks both against their geneses on every run.
 
 Secrets (`wrangler secret put`): `SEAL_TOKEN` (the sequencer's `POST /seal` and
 `POST /seal/nudge`), `GITHUB_TOKEN` (the mirror's push token) and `STATE_HMAC_KEY` (at least 32
