@@ -3,8 +3,9 @@
 
 //! The Sequencer Durable Object: Azul's `GenericSequencer`, signing checkpoints with the
 //! composite key and writing one signed receipt batch per sequencing round from its checkpoint
-//! callback; and the operator's seal requests (`/seal`, D57) and seal nudges (`/seal/nudge`),
-//! serialised here so the seal floor holds ([`crate::seal`]).
+//! callback; the operator's seal requests (`/seal`, D57) and seal nudges (`/seal/nudge`),
+//! serialised here so the seal floor holds ([`crate::seal`]); and the operator's `/init`, which
+//! starts a log that receives no `add-entry` ([`crate::init`]).
 
 use std::{rc::Rc, time::Duration};
 
@@ -24,6 +25,7 @@ use crate::seal::TEST_ONLY_DROP_RECORD_HEADER;
 use crate::{
     CONFIG, RplLogEntry, RplSequenceMetadata,
     batch_writer::{Round, write_receipt_batch},
+    init::{INIT_ENDPOINT, Initialize},
     seal::{
         Appender, Detach, FloorStore, Refusal, SEAL_ENDPOINT, SEAL_FLOOR_KEY, SEAL_NUDGE_ENDPOINT,
         SealGate, SealOutcome, Sealer, Task, parse_floor,
@@ -118,6 +120,7 @@ impl DurableObject for Sequencer {
         match &self.0 {
             Ok(running) if req.path() == SEAL_ENDPOINT => running.seal(req).await,
             Ok(running) if req.path() == SEAL_NUDGE_ENDPOINT => running.nudge().await,
+            Ok(running) if req.path() == INIT_ENDPOINT => running.init().await,
             Ok(running) => running.seq.fetch(req).await,
             Err(e) => Err(Error::RustError(format!("sequencer refused to start: {e}"))),
         }
@@ -180,6 +183,55 @@ impl Running {
         let appender = PoolAppender(Rc::clone(&self.seq));
         let result = self.sealer(&floor, &appender).nudge().await;
         respond("seal nudge", result)
+    }
+
+    /// `/init`, inside the Durable Object ([`crate::init`]): `200` with the checkpoint's size,
+    /// or the refusal's status and message.
+    async fn init(&self) -> Result<Response> {
+        match crate::init::init(&AzulInit(&self.seq), &self.store, &self.policy).await {
+            Ok(status) => {
+                log::info!(
+                    "{}: init: the sequencer is initialized; checkpoint size {}",
+                    CONFIG.name,
+                    status.size
+                );
+                Response::ok(status.body())
+            }
+            Err(refusal) => {
+                log::error!(
+                    "{}: init failed: {}",
+                    CONFIG.name,
+                    refusal.message.trim_end()
+                );
+                Response::error(refusal.message, refusal.status)
+            }
+        }
+    }
+}
+
+/// Initializes Azul's sequencer through its own `fetch`, with an internal request for
+/// [`INIT_ENDPOINT`], a path it doesn't route: its `fetch` runs `initialize` first (returning
+/// its error if that fails) and then answers the unknown path with `404`, reading no body and
+/// adding nothing to the pool. So `404` means initialized ([`crate::init`]).
+struct AzulInit<'a>(&'a Inner);
+
+impl Initialize for AzulInit<'_> {
+    async fn initialize(&self) -> std::result::Result<(), String> {
+        let req = Request::new_with_init(
+            &format!("http://fake_url.com{INIT_ENDPOINT}"),
+            &RequestInit {
+                method: Method::Post,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let resp = self.0.fetch(req).await.map_err(|e| e.to_string())?;
+        match resp.status_code() {
+            404 => Ok(()),
+            code => Err(format!(
+                "Azul's sequencer answered {code} to {INIT_ENDPOINT}, not 404"
+            )),
+        }
     }
 }
 

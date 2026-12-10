@@ -252,7 +252,6 @@ of the sequencer, so `wrangler deploy -e staging` stops before uploading anythin
 openssl rand -hex 32 | tr -d '\n' > "$SECRETS/staging-seal-token"
 openssl rand -hex 32 | tr -d '\n' > "$SECRETS/staging-submit-token"
 openssl rand -hex 32 > "$SECRETS/staging-state-hmac-key"
-printf 'Authorization: Bearer %s\n' "$(cat "$SECRETS/staging-seal-token")" > "$SECRETS/staging-seal.header"
 printf 'Authorization: Bearer %s\n' "$(cat "$SECRETS/staging-submit-token")" > "$SECRETS/staging-submit.header"
 ```
 
@@ -317,18 +316,23 @@ wlog secret list -e staging          # LOG_SIGNING_KEY, SEAL_TOKEN, SUBMIT_TOKEN
 
 ### S7. Start the log (genesis only) and check entry 0
 
-> **Needs `rpl-log-worker`'s `POST /init` (a separate pull request) merged first**, and the
-> staging sequencer deployed (S5) from a commit that has it. Without it nothing but a first
-> `POST /add-entry` starts the log; production has no `SUBMIT_TOKEN`, and staging starts the
-> same way as production so that its first seal rehearses production's.
+> **Needs `rpl-log-worker` 0.4.2 (`sequencer-v0.4.2`) or later**, which added `POST /init`:
+> deploy the staging sequencer (S5) from a commit that includes it. Without it nothing but a
+> first `POST /add-entry` starts the log; production has no `SUBMIT_TOKEN`, and staging starts
+> the same way as production so that its first seal rehearses production's.
 
 The Sequencer creates the log, queues the genesis as the pool's first entry and starts its
 `P_batch` alarm only once it is initialized. **[CF: changes]** initialize it with the operator's
-token (idempotent: a repeat call changes nothing):
+token (idempotent: a repeat call changes nothing). As in `crates/rpl-log-worker/README.md`
+("Runbook: the first start"), `-i` prints the status line and the header reaches curl on its
+standard input (`-K -`; `printf` is a shell builtin), so the token never appears in a process's
+arguments:
 
 ```sh
-curl -fsS -X POST -H @"$SECRETS/staging-seal.header" "$LOG/init" -w '\n%{http_code}\n'
-#   200, with the checkpoint's current size (0 until the first round has sequenced the genesis)
+printf 'header = "Authorization: Bearer %s"\n' "$(cat "$SECRETS/staging-seal-token")" |
+    curl -sS -i -X POST -K - "$LOG/init"
+#   HTTP 200 and `initializing: checkpoint size 0` (or `initialized: checkpoint size 1` if the
+#   first round has already run); a 503 means the sequencer couldn't initialize (the README)
 sleep 10                                          # at least one P_batch round (5 s)
 curl -fsS "$LOG/checkpoint"
 ```
@@ -527,7 +531,6 @@ deploy from that commit (until then every production build of the sequencer refu
 ```sh
 openssl rand -hex 32 | tr -d '\n' > "$SECRETS/production-seal-token"
 openssl rand -hex 32 > "$SECRETS/production-state-hmac-key"
-printf 'Authorization: Bearer %s\n' "$(cat "$SECRETS/production-seal-token")" > "$SECRETS/production-seal.header"
 ```
 
 No `SUBMIT_TOKEN`. Never reuse a staging value.
@@ -583,16 +586,17 @@ signs with it; P6 would show it.
 
 ### P6. Start the log (genesis only) and check entry 0
 
-> **Needs `rpl-log-worker`'s `POST /init` (a separate pull request) merged first**, and the
-> production sequencer deployed from a commit that has it. Without it nothing but a first
-> `POST /add-entry` starts the log, and production has no `SUBMIT_TOKEN`: don't work around it by
-> setting one and appending an entry (production appends no record entries yet).
+> **Needs `rpl-log-worker` 0.4.2 (`sequencer-v0.4.2`) or later**, which added `POST /init`:
+> deploy the production sequencer (P5) from a commit that includes it. Without it nothing but a
+> first `POST /add-entry` starts the log, and production has no `SUBMIT_TOKEN`: don't work
+> around it by setting one and appending an entry (production appends no record entries yet).
 
-**[CF: changes]** initialize the Sequencer with the operator's token (idempotent):
+**[CF: changes]** initialize the Sequencer with the operator's token (idempotent; as in S7):
 
 ```sh
-curl -fsS -X POST -H @"$SECRETS/production-seal.header" "$LOG/init" -w '\n%{http_code}\n'
-#   200, with the checkpoint's current size (0 until the first round has sequenced the genesis)
+printf 'header = "Authorization: Bearer %s"\n' "$(cat "$SECRETS/production-seal-token")" |
+    curl -sS -i -X POST -K - "$LOG/init"
+#   HTTP 200 and `initializing: checkpoint size 0` (or `initialized: checkpoint size 1`)
 sleep 10                                          # at least one P_batch round (5 s)
 curl -fsS "$LOG/checkpoint"
 ```
@@ -720,7 +724,7 @@ once the hostname is gone.
   and serves nothing the Worker doesn't. The zone rule (step 0.7) keeps automated readers from
   being challenged on the two log hostnames.
 - **Writes are gated:** `POST /add-entry` by `SUBMIT_TOKEN` (unset in production), `POST /seal`,
-  `/seal/nudge` and `/init` (once merged) by `SEAL_TOKEN`; each fails closed when its secret is
+  `/seal/nudge` and `/init` by `SEAL_TOKEN`; each fails closed when its secret is
   unset.
 - **Seals are public on GitHub:** the mirror repositories are public; relying parties verify
   each mirrored checkpoint against the genesis (SPEC §7.3).

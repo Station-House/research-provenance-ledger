@@ -205,6 +205,7 @@ async fn sequencer_end_to_end() {
     check_batch_object_and_errors(&ctx, &receipts, &cp).await;
     check_seals(&ctx, salt).await;
     check_nudge(&ctx).await;
+    check_init(&ctx).await;
 }
 
 /// Three more entries, one at a time: each lands in a later batch than the first wave's, and
@@ -844,5 +845,193 @@ async fn check_nudge(ctx: &Ctx) {
         "nudge: a seal of size {} lost on the idle log is refused at the floor (409, \
          rpl-seal-floor); one nudge appends rpl-seal-nudge/v1 at {}; a seal of size {} follows",
         stuck.size, stuck.size, past.size
+    );
+}
+
+impl Ctx {
+    async fn init(&self, token: Option<&str>) -> reqwest::Response {
+        self.post_to("init", Vec::new(), token).await
+    }
+
+    /// `GET /checkpoint`'s size, opened under the genesis, or `None` while there is none (`404`).
+    async fn checkpoint_size(&self) -> Option<u64> {
+        let resp = self.get("/checkpoint").await;
+        match resp.status() {
+            StatusCode::NOT_FOUND => None,
+            StatusCode::OK => Some(
+                self.policy
+                    .open(&resp.bytes().await.unwrap())
+                    .expect("checkpoint opens")
+                    .checkpoint()
+                    .size,
+            ),
+            s => panic!("GET /checkpoint: {s}"),
+        }
+    }
+
+    /// `POST /init`'s gate: no token, a wrong one, `SUBMIT_TOKEN`, and two `Authorization`
+    /// headers (both `SEAL_TOKEN`) are all `401`.
+    async fn init_refusals(&self) {
+        for token in [None, Some("wrong-token"), Some(self.token.as_str())] {
+            let resp = self.init(token).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{token:?}");
+            assert_eq!(resp.headers()["www-authenticate"], "Bearer");
+        }
+        let resp = self
+            .client
+            .post(format!("{}/init", self.base))
+            .header("authorization", format!("Bearer {}", self.seal_token))
+            .header("authorization", format!("Bearer {}", self.seal_token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "two headers");
+    }
+
+    /// `POST /init` with `SEAL_TOKEN`: `200`, `no-store`, and its status line.
+    async fn init_ok(&self) -> String {
+        let resp = self.init(Some(&self.seal_token)).await;
+        let status = resp.status();
+        let cache = resp.headers().get("cache-control").cloned();
+        let body = resp.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(cache.unwrap(), "no-store");
+        body
+    }
+}
+
+/// `POST /init` on a running log: the gate (`SUBMIT_TOKEN` doesn't open it), and repeat calls
+/// report the checkpoint's size and append nothing.
+async fn check_init(ctx: &Ctx) {
+    ctx.init_refusals().await;
+    let before = ctx.checkpoint().await.checkpoint().clone();
+    for _ in 0..3 {
+        assert_eq!(
+            ctx.init_ok().await,
+            format!("initialized: checkpoint size {}\n", before.size)
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(
+        ctx.checkpoint().await.checkpoint(),
+        &before,
+        "/init appended nothing"
+    );
+    println!(
+        "init: no token, a wrong one, SUBMIT_TOKEN or two headers -> 401; three calls on the \
+         running log report size {} and append nothing",
+        before.size
+    );
+}
+
+/// **The first start** (`scripts/e2e.sh`'s first phase: fresh state, `SUBMIT_TOKEN` unset in
+/// the Worker, as in a first production deployment; the test still knows the dev token, to show
+/// it is refused). Nothing starts the log by itself; `POST /init` does, idempotently, and the
+/// first round sequences exactly the genesis as entry 0. The seal publisher Worker's
+/// `publisher_worker_first_start` then seals it.
+#[tokio::test]
+#[ignore = "needs a fresh `wrangler dev` with SUBMIT_TOKEN unset (scripts/e2e.sh's first phase)"]
+async fn first_start_with_init() {
+    let ctx = Ctx::new();
+    // No log yet, and nothing the operator or a submitter can do (but /init) creates one.
+    assert_eq!(ctx.checkpoint_size().await, None, "a fresh log");
+    let resp = ctx
+        .post(b"first start probe".to_vec(), Some(&ctx.token))
+        .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "SUBMIT_TOKEN unset"
+    );
+    let resp = ctx.nudge(Some(&ctx.seal_token)).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert!(resp.text().await.unwrap().contains("no checkpoint yet"));
+    let guess = Checkpoint {
+        origin: ctx.genesis.origin().to_owned(),
+        size: 1,
+        root: ctx.genesis.pin(),
+    };
+    let body = Ctx::seal_request(&guess, &["a", "b", "c"])
+        .to_bytes()
+        .unwrap();
+    let resp = ctx.seal(body, Some(&ctx.seal_token)).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert!(resp.text().await.unwrap().contains("no checkpoint yet"));
+    ctx.init_refusals().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        ctx.checkpoint_size().await,
+        None,
+        "nothing above started the log"
+    );
+    println!(
+        "first start: no checkpoint; add-entry 401 (SUBMIT_TOKEN unset); /seal and /seal/nudge \
+         409 (no checkpoint yet); /init refused without SEAL_TOKEN; still no checkpoint after 3 s"
+    );
+
+    // POST /init, twice at once: the log is created and the genesis queued, once.
+    let starts = [
+        "initializing: checkpoint size 0\n",
+        "initialized: checkpoint size 1\n",
+    ];
+    let (a, b) = tokio::join!(ctx.init_ok(), ctx.init_ok());
+    assert!(starts.contains(&a.as_str()), "{a:?}");
+    assert!(starts.contains(&b.as_str()), "{b:?}");
+    let mut size = None;
+    for _ in 0..60 {
+        size = ctx.checkpoint_size().await;
+        if size.is_some_and(|s| s > 0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(size, Some(1), "the first round sequences the genesis only");
+    // Repeat calls change nothing, over several rounds.
+    for _ in 0..3 {
+        assert_eq!(ctx.init_ok().await, "initialized: checkpoint size 1\n");
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        ctx.checkpoint_size().await,
+        Some(1),
+        "/init appended nothing"
+    );
+    println!("first start: /init -> {a:?}, {b:?}; checkpoint size 1; three more calls, still 1");
+
+    // Leaf 0 is the genesis, with the expected pin; its receipt opens under the genesis.
+    let cp = ctx.checkpoint().await.checkpoint().clone();
+    assert_eq!(
+        cp.root,
+        ctx.genesis.pin(),
+        "a one-leaf tree's root is its leaf"
+    );
+    let mut set = TileSet::default();
+    let mut paths = inclusion_tiles(0, cp.size).unwrap();
+    paths.extend(entry_tiles(0..cp.size, cp.size).unwrap());
+    for p in paths {
+        if set.contains(&p) {
+            continue;
+        }
+        let resp = ctx.get(&format!("/{p}")).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{p}");
+        set.insert(p, resp.bytes().await.unwrap().to_vec());
+    }
+    let proof0 = set.inclusion_proof(&cp, 0).unwrap();
+    assert!(ctx.genesis.is_entry_zero_of(&cp, &proof0));
+    assert_eq!(set.entries(&cp, 0..1).unwrap()[0], ctx.genesis.as_bytes());
+    let receipt = Receipt::from_wire(&ctx.receipt_by_index(0).await, &ctx.policy).unwrap();
+    assert_eq!(receipt.leaf_index(), 0);
+    assert_eq!(receipt.entry_hash(), record_hash(ctx.genesis.as_bytes()));
+    assert_eq!(receipt.genesis_pin(), &ctx.genesis.pin());
+    assert_eq!(
+        ctx.post(b"first start probe".to_vec(), Some(&ctx.token))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED,
+        "add-entry stays closed"
+    );
+    println!(
+        "first start: leaf 0 is the genesis (pin {:?}); its receipt opens",
+        cp.root
     );
 }
