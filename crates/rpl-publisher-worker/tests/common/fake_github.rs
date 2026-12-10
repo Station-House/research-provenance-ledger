@@ -1,0 +1,531 @@
+//! A fake GitHub for tests: a small HTTP/1.1 server on loopback implementing only the REST
+//! endpoints `GitHubMirror` uses, with Git's semantics where they matter:
+//!
+//! - objects (blobs, trees, commits) are content-addressed (SHA-256 of a canonical encoding,
+//!   truncated to 40 hex digits: the fake's own object names, not Git's) and immutable;
+//! - `POST git/trees` with `base_tree` applies path updates (nested paths included) to that tree;
+//! - `PATCH git/refs/heads/<branch>` with `force: false` moves the branch only if its current
+//!   commit is an ancestor of the new one (a fast forward), else `422` "Update is not a fast
+//!   forward": the real compare-and-swap;
+//! - every request must carry `Authorization: Bearer <token>`, else `401`.
+//!
+//! Tests reach into the state directly (`FakeGitHub::foreign_commit` plays someone else pushing
+//! to the branch) and can inject faults: truncated tree listings, a commit pushed just before
+//! the next `PATCH` (a lost compare-and-swap), a transport error echoing the token. Optionally it
+//! also serves TEST-ONLY RFC 3161 authorities at `POST /tsa/<name>` (the end-to-end test).
+//!
+//! Nothing here talks to a real GitHub.
+
+#![allow(dead_code)]
+
+use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
+    sync::{Arc, Mutex},
+};
+
+use base64::{Engine as _, prelude::BASE64_STANDARD};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+
+/// A tree: name to (kind, object), kind `blob` or `tree`.
+type Tree = BTreeMap<String, (String, String)>;
+
+/// One request as the fake saw it.
+#[derive(Clone, Debug)]
+pub struct Seen {
+    pub method: String,
+    pub path: String,
+    pub authorization: Option<String>,
+}
+
+/// A TEST-ONLY authority's answer to an `rpl-tsa` request body, or `None` to refuse it.
+pub type TsaHandler = Arc<dyn Fn(&str, &[u8]) -> Option<Vec<u8>> + Send + Sync>;
+
+#[derive(Default)]
+pub struct Repo {
+    pub blobs: BTreeMap<String, Vec<u8>>,
+    pub trees: BTreeMap<String, Tree>,
+    /// Commit to (tree, parents, message).
+    pub commits: BTreeMap<String, (String, Vec<String>, String)>,
+    pub branches: BTreeMap<String, String>,
+    pub seen: Vec<Seen>,
+    /// Answer every tree listing with `truncated: true`.
+    pub truncate_trees: bool,
+    /// Before the next `PATCH`, push this foreign commit (path, bytes) to the branch.
+    pub race_next_patch: Option<(String, Vec<u8>)>,
+    /// Answer the next `PATCH` with this status and message, without moving the ref.
+    pub fail_next_patch: Option<(u16, String)>,
+    /// Close the connection of the next `PATCH` without answering, after applying it.
+    pub drop_next_patch: bool,
+    /// TEST-ONLY authority requests answered.
+    pub tsa_requests: u32,
+}
+
+fn name_of(kind: &str, bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(kind.as_bytes());
+    h.update([0]);
+    h.update(bytes);
+    h.finalize()[..20].iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+impl Repo {
+    pub fn put_blob(&mut self, bytes: &[u8]) -> String {
+        let sha = name_of("blob", bytes);
+        self.blobs.insert(sha.clone(), bytes.to_vec());
+        sha
+    }
+
+    fn put_tree(&mut self, tree: Tree) -> String {
+        let enc = serde_json::to_vec(&tree).unwrap();
+        let sha = name_of("tree", &enc);
+        self.trees.insert(sha.clone(), tree);
+        sha
+    }
+
+    fn put_commit(&mut self, tree: &str, parents: Vec<String>, message: &str) -> String {
+        let enc = serde_json::to_vec(&(tree, &parents, message)).unwrap();
+        let sha = name_of("commit", &enc);
+        self.commits
+            .insert(sha.clone(), (tree.to_owned(), parents, message.to_owned()));
+        sha
+    }
+
+    /// `base` with `path` (a `/`-separated path) set to `(kind, sha)`, or removed if `None`.
+    fn set_path(&mut self, base: Option<&str>, path: &str, value: Option<(&str, &str)>) -> String {
+        let mut tree = base.map(|b| self.trees[b].clone()).unwrap_or_default();
+        match path.split_once('/') {
+            None => match value {
+                Some((kind, sha)) => {
+                    tree.insert(path.to_owned(), (kind.to_owned(), sha.to_owned()));
+                }
+                None => {
+                    tree.remove(path);
+                }
+            },
+            Some((dir, rest)) => {
+                let sub = tree
+                    .get(dir)
+                    .filter(|(k, _)| k == "tree")
+                    .map(|(_, s)| s.clone());
+                let new_sub = self.set_path(sub.as_deref(), rest, value);
+                if self.trees[&new_sub].is_empty() {
+                    tree.remove(dir);
+                } else {
+                    tree.insert(dir.to_owned(), ("tree".to_owned(), new_sub));
+                }
+            }
+        }
+        self.put_tree(tree)
+    }
+
+    /// The file at `path` in `commit`.
+    pub fn file_at(&self, commit: &str, path: &str) -> Option<Vec<u8>> {
+        let mut tree = &self.trees[&self.commits[commit].0];
+        let mut parts = path.split('/').peekable();
+        while let Some(part) = parts.next() {
+            let (kind, sha) = tree.get(part)?;
+            if parts.peek().is_none() {
+                return (kind == "blob").then(|| self.blobs[sha].clone());
+            }
+            if kind != "tree" {
+                return None;
+            }
+            tree = &self.trees[sha];
+        }
+        None
+    }
+
+    /// The branch's tip.
+    pub fn tip(&self, branch: &str) -> String {
+        self.branches[branch].clone()
+    }
+
+    /// Every file path in `commit`'s tree.
+    pub fn paths(&self, commit: &str) -> Vec<String> {
+        fn walk(repo: &Repo, tree: &str, prefix: &str, out: &mut Vec<String>) {
+            for (name, (kind, sha)) in &repo.trees[tree] {
+                let path = format!("{prefix}{name}");
+                if kind == "tree" {
+                    walk(repo, sha, &format!("{path}/"), out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, &self.commits[commit].0, "", &mut out);
+        out
+    }
+
+    /// The branch's commits, newest first, following first parents.
+    pub fn log(&self, branch: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut at = Some(self.tip(branch));
+        while let Some(c) = at {
+            at = self.commits[&c].1.first().cloned();
+            out.push(c);
+        }
+        out
+    }
+
+    /// Someone else pushes a commit to `branch` setting (or, with `None`, deleting) files.
+    pub fn foreign_commit(&mut self, branch: &str, files: &[(&str, Option<&[u8]>)]) -> String {
+        let parent = self.tip(branch);
+        let mut tree = self.commits[&parent].0.clone();
+        for (path, bytes) in files {
+            let blob = bytes.map(|b| self.put_blob(b));
+            tree = self.set_path(Some(&tree), path, blob.as_deref().map(|s| ("blob", s)));
+        }
+        let commit = self.put_commit(&tree, vec![parent], "a foreign commit");
+        self.branches.insert(branch.to_owned(), commit.clone());
+        commit
+    }
+
+    fn is_ancestor(&self, ancestor: &str, of: &str) -> bool {
+        let mut stack = vec![of.to_owned()];
+        while let Some(c) = stack.pop() {
+            if c == ancestor {
+                return true;
+            }
+            if let Some((_, parents, _)) = self.commits.get(&c) {
+                stack.extend(parents.iter().cloned());
+            }
+        }
+        false
+    }
+
+    /// How many requests matched `method` and a path containing `part`.
+    pub fn count(&self, method: &str, part: &str) -> usize {
+        self.seen
+            .iter()
+            .filter(|s| s.method == method && s.path.contains(part))
+            .count()
+    }
+}
+
+/// A fake GitHub on a loopback port, serving `/repos/<owner>/<repo>/...`.
+#[derive(Clone)]
+pub struct FakeGitHub {
+    pub repo: Arc<Mutex<Repo>>,
+    pub owner: String,
+    pub name: String,
+    pub token: String,
+    pub port: u16,
+    pub tsa: Option<TsaHandler>,
+}
+
+impl FakeGitHub {
+    /// Binds `127.0.0.1:port` (0 for any) with one branch holding an initial commit with a
+    /// `README`, and serves until the runtime stops.
+    pub async fn start(port: u16, branch: &str, token: &str, tsa: Option<TsaHandler>) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut repo = Repo::default();
+        let readme = repo.put_blob(b"A checkpoint mirror (TEST-ONLY fake).\n");
+        let tree = repo.set_path(None, "README", Some(("blob", &readme)));
+        let commit = repo.put_commit(&tree, vec![], "initial commit");
+        repo.branches.insert(branch.to_owned(), commit);
+        let fake = Self {
+            repo: Arc::new(Mutex::new(repo)),
+            owner: "example-owner".into(),
+            name: "example-mirror".into(),
+            token: token.to_owned(),
+            port,
+            tsa,
+        };
+        let server = fake.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let s = server.clone();
+                tokio::spawn(async move { s.serve(stream).await });
+            }
+        });
+        fake
+    }
+
+    pub fn base(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, Repo> {
+        self.repo.lock().unwrap()
+    }
+
+    async fn serve(&self, mut stream: TcpStream) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            if buf.len() > 1 << 20 {
+                return;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut words = head.split_whitespace();
+        let method = words.next().unwrap_or_default().to_owned();
+        let target = words.next().unwrap_or_default().to_owned();
+        let header = |name: &str| {
+            head.lines().skip(1).find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case(name)
+                    .then(|| v.trim().to_owned())
+            })
+        };
+        let len: usize = header("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        while buf.len() < header_end + len {
+            let n = stream.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body = buf[header_end..header_end + len].to_vec();
+        let (status, reply, content_type) = if let Some(name) = target.strip_prefix("/tsa/") {
+            self.tsa_reply(name, &body)
+        } else {
+            let authorization = header("authorization");
+            {
+                let mut repo = self.lock();
+                repo.seen.push(Seen {
+                    method: method.clone(),
+                    path: target.clone(),
+                    authorization: authorization.clone(),
+                });
+            }
+            let expected = format!("Bearer {}", self.token);
+            let (status, json) = if authorization.as_deref() == Some(expected.as_str()) {
+                self.route(&method, &target, &body)
+            } else {
+                (401, json!({ "message": "Bad credentials" }))
+            };
+            if method == "PATCH" && std::mem::take(&mut self.lock().drop_next_patch) {
+                return;
+            }
+            (status, json.to_string().into_bytes(), "application/json")
+        };
+        let mut out = format!(
+            "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            reply.len()
+        )
+        .into_bytes();
+        out.extend(reply);
+        let _ = stream.write_all(&out).await;
+        let _ = stream.shutdown().await;
+    }
+
+    fn tsa_reply(&self, name: &str, body: &[u8]) -> (u16, Vec<u8>, &'static str) {
+        let answer = self.tsa.as_ref().and_then(|h| h(name, body));
+        match answer {
+            Some(resp) => {
+                self.lock().tsa_requests += 1;
+                (200, resp, "application/timestamp-reply")
+            }
+            None => (400, Vec::new(), "text/plain"),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // one arm per endpoint
+    fn route(&self, method: &str, target: &str, body: &[u8]) -> (u16, Value) {
+        let not_found = (404, json!({ "message": "Not Found" }));
+        let prefix = format!("/repos/{}/{}/", self.owner, self.name);
+        let Some(rest) = target.strip_prefix(&prefix) else {
+            return not_found;
+        };
+        let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let body: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let mut repo = self.lock();
+        let b64 = |bytes: &[u8]| {
+            // GitHub breaks base64 content into 60-character lines.
+            let s = BASE64_STANDARD.encode(bytes);
+            let mut out = String::new();
+            for (i, c) in s.chars().enumerate() {
+                if i > 0 && i % 60 == 0 {
+                    out.push('\n');
+                }
+                out.push(c);
+            }
+            out.push('\n');
+            out
+        };
+        match (method, path) {
+            ("GET", p) if p.starts_with("git/ref/heads/") => {
+                let branch = &p["git/ref/heads/".len()..];
+                match repo.branches.get(branch) {
+                    Some(sha) => (
+                        200,
+                        json!({ "ref": format!("refs/heads/{branch}"), "object": { "sha": sha, "type": "commit" } }),
+                    ),
+                    None => not_found,
+                }
+            }
+            ("GET", p) if p.starts_with("git/commits/") => {
+                match repo.commits.get(&p["git/commits/".len()..]) {
+                    Some((tree, parents, message)) => (
+                        200,
+                        json!({
+                            "sha": &p["git/commits/".len()..],
+                            "tree": { "sha": tree },
+                            "parents": parents.iter().map(|s| json!({ "sha": s })).collect::<Vec<_>>(),
+                            "message": message,
+                        }),
+                    ),
+                    None => not_found,
+                }
+            }
+            ("GET", p) if p.starts_with("git/trees/") => {
+                let sha = &p["git/trees/".len()..];
+                match repo.trees.get(sha) {
+                    Some(tree) => {
+                        let items: Vec<Value> = tree
+                            .iter()
+                            .map(|(name, (kind, sha))| {
+                                let mode = if kind == "tree" { "040000" } else { "100644" };
+                                let mut item =
+                                    json!({ "path": name, "mode": mode, "type": kind, "sha": sha });
+                                if kind == "blob" {
+                                    item["size"] = json!(repo.blobs[sha].len());
+                                }
+                                item
+                            })
+                            .collect();
+                        let truncated = repo.truncate_trees;
+                        (
+                            200,
+                            json!({ "sha": sha, "tree": items, "truncated": truncated }),
+                        )
+                    }
+                    None => not_found,
+                }
+            }
+            ("GET", p) if p.starts_with("git/blobs/") => {
+                match repo.blobs.get(&p["git/blobs/".len()..]) {
+                    Some(bytes) => (
+                        200,
+                        json!({ "sha": &p["git/blobs/".len()..], "size": bytes.len(), "encoding": "base64", "content": b64(bytes) }),
+                    ),
+                    None => not_found,
+                }
+            }
+            ("GET", p) if p.starts_with("contents/") => {
+                let file = &p["contents/".len()..];
+                let Some(commit) = query.strip_prefix("ref=") else {
+                    return (400, json!({ "message": "the fake needs ?ref=<commit>" }));
+                };
+                if !repo.commits.contains_key(commit) {
+                    return not_found;
+                }
+                match repo.file_at(commit, file) {
+                    Some(bytes) => (
+                        200,
+                        json!({ "type": "file", "path": file, "size": bytes.len(), "encoding": "base64", "content": b64(&bytes) }),
+                    ),
+                    None => not_found,
+                }
+            }
+            ("POST", "git/blobs") => {
+                let Some(bytes) = body["content"]
+                    .as_str()
+                    .filter(|_| body["encoding"] == "base64")
+                    .and_then(|c| BASE64_STANDARD.decode(c).ok())
+                else {
+                    return (422, json!({ "message": "bad blob" }));
+                };
+                let sha = repo.put_blob(&bytes);
+                (201, json!({ "sha": sha }))
+            }
+            ("POST", "git/trees") => {
+                let base = body["base_tree"].as_str().map(str::to_owned);
+                if base.as_ref().is_some_and(|b| !repo.trees.contains_key(b)) {
+                    return (422, json!({ "message": "base_tree not found" }));
+                }
+                let mut tree = match &base {
+                    Some(b) => b.clone(),
+                    None => repo.put_tree(Tree::new()),
+                };
+                for item in body["tree"].as_array().cloned().unwrap_or_default() {
+                    let (Some(path), Some(sha)) = (item["path"].as_str(), item["sha"].as_str())
+                    else {
+                        return (422, json!({ "message": "bad tree item" }));
+                    };
+                    if item["type"] != "blob"
+                        || item["mode"] != "100644"
+                        || !repo.blobs.contains_key(sha)
+                    {
+                        return (422, json!({ "message": "bad tree item" }));
+                    }
+                    tree = repo.set_path(Some(&tree), path, Some(("blob", sha)));
+                }
+                (201, json!({ "sha": tree, "tree": [] }))
+            }
+            ("POST", "git/commits") => {
+                let (Some(tree), Some(parents)) =
+                    (body["tree"].as_str(), body["parents"].as_array())
+                else {
+                    return (422, json!({ "message": "bad commit" }));
+                };
+                let parents: Vec<String> = parents
+                    .iter()
+                    .filter_map(|p| p.as_str().map(str::to_owned))
+                    .collect();
+                if !repo.trees.contains_key(tree)
+                    || parents.iter().any(|p| !repo.commits.contains_key(p))
+                {
+                    return (422, json!({ "message": "bad commit" }));
+                }
+                let message = body["message"].as_str().unwrap_or_default().to_owned();
+                let sha = repo.put_commit(tree, parents, &message);
+                (201, json!({ "sha": sha }))
+            }
+            ("PATCH", p) if p.starts_with("git/refs/heads/") => {
+                let branch = p["git/refs/heads/".len()..].to_owned();
+                if let Some((path, bytes)) = repo.race_next_patch.take() {
+                    repo.foreign_commit(&branch, &[(&path, Some(&bytes))]);
+                }
+                if let Some((status, message)) = repo.fail_next_patch.take() {
+                    return (status, json!({ "message": message }));
+                }
+                let (Some(sha), Some(current)) =
+                    (body["sha"].as_str(), repo.branches.get(&branch).cloned())
+                else {
+                    return (422, json!({ "message": "Reference does not exist" }));
+                };
+                if !repo.commits.contains_key(sha) {
+                    return (422, json!({ "message": "Object does not exist" }));
+                }
+                let force = body["force"].as_bool().unwrap_or(false);
+                if !force && !repo.is_ancestor(&current, sha) {
+                    return (422, json!({ "message": "Update is not a fast forward" }));
+                }
+                repo.branches.insert(branch.clone(), sha.to_owned());
+                (
+                    200,
+                    json!({ "ref": format!("refs/heads/{branch}"), "object": { "sha": sha, "type": "commit" } }),
+                )
+            }
+            _ => not_found,
+        }
+    }
+}

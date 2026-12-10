@@ -1,0 +1,388 @@
+//! The Worker's per-environment configuration, `config.<DEPLOY_ENV>.json`.
+//!
+//! `build.rs` reads, validates and embeds it (this file is compiled into both), and checks it
+//! against the embedded genesis with the publisher's own checks ([`Config::publisher`]). The
+//! values in `config.dev.json` are **build-only placeholders**: no such repository, log or
+//! authority endpoint exists.
+//!
+//! Secrets are never here: `SEAL_TOKEN` (the sequencer's `POST /seal` and `POST /seal/nudge`) and
+//! `GITHUB_TOKEN` (the mirror's push token) are Worker secrets (`wrangler secret put`).
+
+use rpl_publisher::{
+    AuthorityEndpoint, ConfigError, LogConfig, Options, PublisherConfig, SecretToken,
+};
+use serde::Deserialize;
+
+/// The Worker's configuration for one deployment (one log, one mirror).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// The log's base URL: `https://`, or `http://` to a loopback host for local development
+    /// (`rpl_publisher::LogConfig::new`'s rule: `SEAL_TOKEN` travels to it).
+    pub log_url: String,
+    /// The log's origin; must be the embedded genesis's.
+    pub origin: String,
+    /// The checkpoint mirror: a branch of a GitHub repository.
+    pub mirror: MirrorConfig,
+    /// The timestamp authorities to ask, by their names in the genesis's `P_tsa_list`; at least
+    /// `P_k_tsa`.
+    pub authorities: Vec<AuthorityConfig>,
+    /// The publisher's timeouts and bounds; every field optional (`rpl_publisher::Options`'s
+    /// defaults).
+    #[serde(default)]
+    pub options: OptionsConfig,
+    /// The prefix of every key the Worker writes in its state bucket (the `publisher_state` R2
+    /// binding): lowercase ASCII letters, digits, `-`, `_` and `/`, at most 64 characters; empty
+    /// for none.
+    pub state_prefix: String,
+    /// The daily forced full rescan: the first trigger at or after this hour (UTC, 0 to 23) on
+    /// each UTC day ignores the saved scan state and the trusted mirror commit, and scans and
+    /// lists everything from scratch (see `crate::run`).
+    pub full_rescan_hour_utc: u8,
+    /// Page the operator after this many consecutive failed runs (not counting safety stops,
+    /// which latch and page at once). With `P_seal` = 10 min and `P_mmd` = 60 min, 3 leaves about
+    /// half of `P_mmd` to act.
+    pub alert_after_failures: u32,
+    /// **TEST-ONLY**: the mirror's API base may be plain `http://` to a loopback host (the local
+    /// end-to-end test's fake GitHub). Refused unless the build has the `test-only-fake-github`
+    /// feature ([`Config::check_test_only`]).
+    #[serde(default)]
+    pub test_only_fake_github: bool,
+}
+
+/// The checkpoint mirror's repository and branch.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MirrorConfig {
+    /// The REST API base, without a trailing `/`: `https://api.github.com`, or another
+    /// `https://` base (GitHub Enterprise Server's `https://<host>/api/v3`).
+    pub api_base: String,
+    /// The repository's owner (a user or an organisation).
+    pub owner: String,
+    /// The repository's name.
+    pub repo: String,
+    /// The mirror branch. It must exist (with at least one commit) before the first run: the
+    /// Worker never creates or deletes a branch.
+    pub branch: String,
+}
+
+/// One timestamp authority.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityConfig {
+    /// Its name in the genesis's `P_tsa_list`.
+    pub name: String,
+    /// Its RFC 3161 endpoint (`http://` or `https://`).
+    pub url: String,
+}
+
+/// `rpl_publisher::Options`, every field optional.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OptionsConfig {
+    /// Per authority request, in ms.
+    pub tsa_timeout_ms: Option<u64>,
+    /// Per request to the log (and the backstop for every fetch), in ms.
+    pub http_timeout_ms: Option<u64>,
+    /// Between polls for the checkpoint covering the record, in ms.
+    pub poll_interval_ms: Option<u64>,
+    /// The bound on those polls.
+    pub poll_attempts: Option<u32>,
+    /// The sequencer's `max_entry_size`.
+    pub max_entry_size: Option<usize>,
+    /// Tile requests in flight.
+    pub tile_concurrency: Option<usize>,
+}
+
+impl OptionsConfig {
+    /// The options, with the defaults filled in.
+    #[must_use]
+    pub fn resolve(&self) -> Options {
+        let d = Options::default();
+        Options {
+            tsa_timeout_ms: self.tsa_timeout_ms.unwrap_or(d.tsa_timeout_ms),
+            http_timeout_ms: self.http_timeout_ms.unwrap_or(d.http_timeout_ms),
+            poll_interval_ms: self.poll_interval_ms.unwrap_or(d.poll_interval_ms),
+            poll_attempts: self.poll_attempts.unwrap_or(d.poll_attempts),
+            max_entry_size: self.max_entry_size.unwrap_or(d.max_entry_size),
+            tile_concurrency: self.tile_concurrency.unwrap_or(d.tile_concurrency),
+        }
+    }
+}
+
+/// Whether `host` (a URL authority without its port) is a loopback name.
+fn is_loopback(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+}
+
+/// A GitHub owner or repository name: 1 to 100 ASCII letters, digits, `-`, `_` and `.`, not `.`
+/// or `..`.
+fn is_repo_name(s: &str) -> bool {
+    (1..=100).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && s != "."
+        && s != ".."
+}
+
+/// A branch name, stricter than Git's: 1 to 200 ASCII letters, digits, `-`, `_`, `.` and `/`;
+/// no empty, `.`-led or `..` component, and not ending in `.lock`.
+fn is_branch(s: &str) -> bool {
+    (1..=200).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+        && s.split('/').all(|c| !c.is_empty() && !c.starts_with('.'))
+        && !s.contains("..")
+        && !s.to_ascii_lowercase().ends_with(".lock")
+}
+
+/// Checks an API base: `https://<host>[:port][/path]` (or, with `allow_loopback_http`,
+/// `http://` to a loopback host), with no user info, query, fragment, whitespace or trailing
+/// `/`, and a host of ASCII letters, digits, `-` and `.` (or a bracketed `[::1]`).
+fn check_api_base(base: &str, allow_loopback_http: bool) -> Result<(), String> {
+    let bad = |why: &str| Err(format!("mirror.api_base {base:?}: {why}"));
+    if !base.is_ascii() || base.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return bad("whitespace, control or non-ASCII characters");
+    }
+    if base.contains(['?', '#', '@', '\\']) {
+        return bad("a query, fragment, user info or backslash");
+    }
+    if base.ends_with('/') {
+        return bad("a trailing '/'");
+    }
+    let (https, rest) = if let Some(rest) = base.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return bad("not https://");
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host = if authority.starts_with('[') {
+        match authority.find(']') {
+            Some(end) => &authority[..=end],
+            None => return bad("a malformed host"),
+        }
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    let port = &authority[host.len()..];
+    if host.is_empty()
+        || !(host == "[::1]"
+            || host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'))
+    {
+        return bad("a malformed host");
+    }
+    if !port.is_empty()
+        && !port
+            .strip_prefix(':')
+            .is_some_and(|p| (1..=5).contains(&p.len()) && p.parse::<u16>().is_ok_and(|n| n > 0))
+    {
+        return bad("a malformed port");
+    }
+    if rest[authority.len()..]
+        .split('/')
+        .skip(1)
+        .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return bad("an empty, '.' or '..' path component");
+    }
+    let loopback_http = allow_loopback_http && is_loopback(host);
+    if !(https || loopback_http) {
+        return bad(
+            "plain http is allowed only to a loopback host, and only in a TEST-ONLY build \
+             (test_only_fake_github with the test-only-fake-github feature)",
+        );
+    }
+    Ok(())
+}
+
+impl Config {
+    /// `build.rs`'s check that a configuration asking for the **TEST-ONLY** fake GitHub
+    /// (`test_only_fake_github`) is built with the `test-only-fake-github` feature.
+    ///
+    /// # Errors
+    ///
+    /// A message if it asks for it in a build without it.
+    pub fn check_test_only(&self, fake_github_compiled: bool) -> Result<(), String> {
+        if self.test_only_fake_github && !fake_github_compiled {
+            Err(
+                "it asks for the TEST-ONLY fake GitHub (test_only_fake_github), but this build \
+                 doesn't have the test-only-fake-github feature: refusing to build (only the dev \
+                 environment's build enables it)"
+                    .into(),
+            )
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Checks the fields that aren't the publisher's: the mirror, the state prefix, the rescan
+    /// hour and the alert threshold. [`Config::publisher`] checks the rest against the genesis.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the first field out of range.
+    pub fn validate(&self) -> Result<(), String> {
+        check_api_base(&self.mirror.api_base, self.test_only_fake_github)?;
+        if !is_repo_name(&self.mirror.owner) {
+            return Err("mirror.owner: 1 to 100 ASCII letters, digits, '-', '_' and '.'".into());
+        }
+        if !is_repo_name(&self.mirror.repo) {
+            return Err("mirror.repo: 1 to 100 ASCII letters, digits, '-', '_' and '.'".into());
+        }
+        if !is_branch(&self.mirror.branch) {
+            return Err(
+                "mirror.branch: ASCII letters, digits, '-', '_', '.' and '/', no empty, \
+                 '.'-led or '..' component, not ending in .lock"
+                    .into(),
+            );
+        }
+        if self.state_prefix.len() > 64
+            || !self.state_prefix.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'/')
+            })
+        {
+            return Err(
+                "state_prefix: at most 64 lowercase ASCII letters, digits, '-', '_' and '/'".into(),
+            );
+        }
+        if self.full_rescan_hour_utc > 23 {
+            return Err("full_rescan_hour_utc: 0 to 23".into());
+        }
+        if self.alert_after_failures == 0 {
+            return Err("alert_after_failures must be positive".into());
+        }
+        Ok(())
+    }
+
+    /// The publisher's configuration: the log (URL, origin, `genesis`), the authorities and the
+    /// options, checked by `rpl-publisher` itself (authorities in the genesis's `P_tsa_list`, at
+    /// least `P_k_tsa`, URLs well formed, options in range), with `seal_token`.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`].
+    pub fn publisher(
+        &self,
+        genesis: &[u8],
+        seal_token: SecretToken,
+    ) -> Result<PublisherConfig, ConfigError> {
+        let log = LogConfig::new(&self.log_url, &self.origin, genesis)?;
+        let authorities: Vec<AuthorityEndpoint> = self
+            .authorities
+            .iter()
+            .map(|a| AuthorityEndpoint {
+                name: a.name.clone(),
+                url: a.url.clone(),
+            })
+            .collect();
+        PublisherConfig::new(log, &authorities, seal_token, self.options.resolve())
+    }
+
+    /// The backstop timeout for every fetch, in ms: the longest of the core's own timeouts (it
+    /// applies those itself; this only bounds a fetch the runtime never completes).
+    #[must_use]
+    pub fn fetch_backstop_ms(&self) -> u64 {
+        let o = self.options.resolve();
+        o.http_timeout_ms.max(o.tsa_timeout_ms)
+    }
+
+    /// The key of `name` in the state bucket.
+    #[must_use]
+    pub fn state_key(&self, name: &str) -> String {
+        format!("{}{name}", self.state_prefix)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev() -> Config {
+        serde_json::from_str(include_str!("../config.dev.json")).unwrap()
+    }
+
+    #[test]
+    fn the_dev_config_validates_and_stays_off_test_only() {
+        let c = dev();
+        c.validate().unwrap();
+        assert!(!c.test_only_fake_github);
+        c.check_test_only(false).unwrap();
+        assert_eq!(c.mirror.api_base, "https://api.github.com");
+    }
+
+    #[test]
+    fn api_bases_are_strict() {
+        for good in [
+            "https://api.github.com",
+            "https://ghe.example/api/v3",
+            "https://ghe.example:8443/api/v3",
+        ] {
+            check_api_base(good, false).unwrap();
+        }
+        check_api_base("http://127.0.0.1:8814", true).unwrap();
+        check_api_base("http://[::1]:8814", true).unwrap();
+        check_api_base("http://localhost:8814", true).unwrap();
+        for bad in [
+            "http://127.0.0.1:8814",
+            "http://api.github.com",
+            "ftp://api.github.com",
+            "https://api.github.com/",
+            "https://user@api.github.com",
+            "https://api.github.com?x",
+            "https://api.github.com#x",
+            "https://api.github.com/a//b",
+            "https://api.github.com/a/../b",
+            "https://api github.com",
+            "https://api.github.com:0",
+            "https://api.github.com:65536",
+            "https://api.github.com:x",
+            "https://",
+            "https://[::2]",
+            "https://api.gith\\ub.com",
+        ] {
+            assert!(check_api_base(bad, false).is_err(), "{bad}");
+        }
+        assert!(check_api_base("http://10.0.0.1:8814", true).is_err());
+    }
+
+    #[test]
+    fn names_are_strict() {
+        assert!(is_repo_name("Station-House") && is_repo_name("a.b_c"));
+        for bad in ["", ".", "..", "a/b", "a b", &"x".repeat(101)] {
+            assert!(!is_repo_name(bad), "{bad}");
+        }
+        assert!(is_branch("main") && is_branch("mirror/v1"));
+        for bad in [
+            "", "/main", "main/", "a//b", "a/../b", ".hidden", "a/.b", "x.lock", "a b",
+        ] {
+            assert!(!is_branch(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn fields_are_checked() {
+        let mut c = dev();
+        c.full_rescan_hour_utc = 24;
+        assert!(c.validate().is_err());
+        let mut c = dev();
+        c.alert_after_failures = 0;
+        assert!(c.validate().is_err());
+        let mut c = dev();
+        c.state_prefix = "Upper/".into();
+        assert!(c.validate().is_err());
+        let mut c = dev();
+        c.mirror.branch = "a..b".into();
+        assert!(c.validate().is_err());
+        let mut c = dev();
+        c.test_only_fake_github = true;
+        assert!(c.check_test_only(false).is_err());
+        c.check_test_only(true).unwrap();
+        c.mirror.api_base = "http://127.0.0.1:8814".into();
+        c.validate().unwrap();
+        assert_eq!(c.state_key("stopped"), "rpl-publisher/stopped");
+    }
+}

@@ -17,9 +17,13 @@
 #    with `seal-once --state`, that a saved seal scan state is resumed (reading only the new
 #    entries), that another log's state means a full scan, and that a tampered saved root is a
 #    safety stop, exit 4);
-# 4. stops wrangler and removes the temporary state, whatever the outcome.
+# 4. then the seal publisher Worker's end-to-end test against the same Worker
+#    (`../rpl-publisher-worker/scripts/e2e.sh`: a second `wrangler dev` on PORT + 1 runs the
+#    publisher, its fake GitHub and TEST-ONLY authorities on PORT + 2, the cron fired through
+#    `/__scheduled`);
+# 5. stops wrangler and removes the temporary state, whatever the outcome.
 #
-# Environment: PORT (default 8787). Needs Rust (with the wasm32-unknown-unknown target), Node
+# Environment: PORT (default 8787; the publisher uses PORT + 1 and PORT + 2). Needs Rust (with the wasm32-unknown-unknown target), Node
 # and npm; installs the crate's pinned wrangler (npm ci) and worker-build if missing. Wrangler's
 # telemetry is off (WRANGLER_SEND_METRICS=false).
 set -euo pipefail
@@ -97,3 +101,6 @@ BASE_URL="$base" SUBMIT_TOKEN="$token" SEAL_TOKEN="$seal_token" \
 BASE_URL="$base" SUBMIT_TOKEN="$token" SEAL_TOKEN="$seal_token" \
     RPL_PUBLISHER_GENESIS="$here/.dev/genesis.bin" \
     cargo test -p rpl-publisher --features native --test e2e -- --ignored --nocapture
+BASE_URL="$base" SUBMIT_TOKEN="$token" SEAL_TOKEN="$seal_token" \
+    RPL_PUBLISHER_GENESIS="$here/.dev/genesis.bin" PUB_PORT="$((port + 1))" \
+    FAKE_PORT="$((port + 2))" "$here/../rpl-publisher-worker/scripts/e2e.sh"
