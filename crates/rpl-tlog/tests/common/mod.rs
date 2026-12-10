@@ -73,7 +73,7 @@ pub fn tsas() -> Vec<TimestampAuthority> {
     (0..3u8)
         .map(|i| TimestampAuthority {
             name: format!("tsa-{i}.example"),
-            cert_hash: [0x70 + i; 32],
+            pins: vec![[0x70 + i; 32]],
         })
         .collect()
 }

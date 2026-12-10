@@ -16,6 +16,9 @@ serde = ["dep:serde"]
 base64.workspace = true
 # The composite post-quantum signature (ML-DSA-87 + SLH-DSA) the log signs with (D51).
 rpl-sig = { path = "../rpl-sig", version = "0.1.0" }
+# The timestamp-authority list's pinning rules (`rpl_tsa::PinnedAuthority`, its limits); RFC 3161
+# token verification for the timestamp-authority phase (D48) comes with the D57 seal design.
+rpl-tsa = { path = "../rpl-tsa", version = "0.1.0" }
 serde = { workspace = true, optional = true }
 sha2.workspace = true
 signature.workspace = true

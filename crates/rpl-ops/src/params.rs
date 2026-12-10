@@ -6,7 +6,7 @@
 //!   "log_keys": [{ "alg": 1, "public_key": "<base64>" }],
 //!   "witnesses": [{ "name": "witness.example", "alg": "subtree/v1", "key": "<base64>" }],
 //!   "k": 1,
-//!   "timestamp_authorities": [{ "name": "tsa.example", "cert_hash": "<64 hex digits>" }],
+//!   "timestamp_authorities": [{ "name": "tsa.example", "pins": ["<64 hex digits>"] }],
 //!   "k_tsa": 3,
 //!   "bootstrap": "witnessed"
 //! }
@@ -19,8 +19,10 @@
 //!   `pkEncode`) or `"composite/<code>"` (reserved: a genesis may list one, but verifiers reject
 //!   it in this release); `key` is standard base64.
 //! - `k`: optional (default 0), the witness threshold.
-//! - `timestamp_authorities`: optional (default empty); `cert_hash` is the SHA-256 of the
-//!   authority's certificate, as 64 hexadecimal digits.
+//! - `timestamp_authorities`: optional (default empty); `pins` lists one to four SHA-256 hashes
+//!   of the authority's signing certificates (DER), each as 64 hexadecimal digits (genesis format
+//!   2, D56). Each authority must be run by a different organisation (D55): record its legal
+//!   operator and URL alongside the genesis.
 //! - `k_tsa`: optional (default 0), the timestamp-authority threshold.
 //! - `bootstrap`: `"timestamp-authority"` or `"witnessed"`.
 //!
@@ -87,8 +89,8 @@ pub struct WitnessJson {
 pub struct TsaJson {
     /// The authority's name.
     pub name: String,
-    /// SHA-256 of its certificate, 64 hexadecimal digits.
-    pub cert_hash: String,
+    /// SHA-256 of each of its signing certificates (one to four), 64 hexadecimal digits each.
+    pub pins: Vec<String>,
 }
 
 /// Decodes lowercase or uppercase hexadecimal.
@@ -161,14 +163,19 @@ impl GenesisJson {
             .iter()
             .enumerate()
             .map(|(i, t)| {
-                let cert_hash: [u8; 32] = decode_hex(&t.cert_hash)
-                    .and_then(|b| b.try_into().ok())
-                    .ok_or_else(|| {
-                        format!("timestamp_authorities[{i}].cert_hash: expected 64 hex digits")
-                    })?;
+                let pins =
+                    t.pins
+                        .iter()
+                        .enumerate()
+                        .map(|(j, pin)| {
+                            decode_hex(pin).and_then(|b| b.try_into().ok()).ok_or_else(|| {
+                            format!("timestamp_authorities[{i}].pins[{j}]: expected 64 hex digits")
+                        })
+                        })
+                        .collect::<Result<Vec<[u8; 32]>, String>>()?;
                 Ok(TimestampAuthority {
                     name: t.name.clone(),
-                    cert_hash,
+                    pins,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -201,9 +208,9 @@ fn parse_witness_alg(s: &str) -> Option<WitnessAlg> {
     Algorithm::try_from(code).ok().map(WitnessAlg::Composite)
 }
 
-/// The dev genesis's placeholder timestamp authorities: `dev-placeholder-1` to `-3`. Their
-/// certificate hashes are zero but for the last byte (1, 2, 3), since a genesis needs distinct
-/// hashes; they name no real authority.
+/// The dev genesis's placeholder timestamp authorities: `dev-placeholder-1` to `-3`, one pin each.
+/// The pins are zero but for the last byte (1, 2, 3), since a genesis needs distinct pins; they
+/// name no real authority.
 #[must_use]
 pub fn dev_placeholder_tsas() -> Vec<TsaJson> {
     (1..=3u8)
@@ -212,7 +219,7 @@ pub fn dev_placeholder_tsas() -> Vec<TsaJson> {
             hash[31] = i;
             TsaJson {
                 name: format!("dev-placeholder-{i}"),
-                cert_hash: encode_hex(&hash),
+                pins: vec![encode_hex(&hash)],
             }
         })
         .collect()
@@ -278,8 +285,9 @@ mod tests {
             ]
         );
         for (i, t) in genesis.timestamp_authorities().iter().enumerate() {
-            assert!(t.cert_hash[..31].iter().all(|&b| b == 0));
-            assert_eq!(usize::from(t.cert_hash[31]), i + 1);
+            assert_eq!(t.pins.len(), 1);
+            assert!(t.pins[0][..31].iter().all(|&b| b == 0));
+            assert_eq!(usize::from(t.pins[0][31]), i + 1);
         }
     }
 
@@ -307,8 +315,23 @@ mod tests {
                 .contains("log_keys[0].public_key")
         );
         let mut bad_hash = good.clone();
-        bad_hash["timestamp_authorities"][0]["cert_hash"] = serde_json::json!("00");
-        assert!(parse(bad_hash).unwrap_err().contains("cert_hash"));
+        bad_hash["timestamp_authorities"][0]["pins"] = serde_json::json!(["00"]);
+        assert!(parse(bad_hash).unwrap_err().contains("pins[0]"));
+        let mut old_field = good.clone();
+        old_field["timestamp_authorities"][0] =
+            serde_json::json!({ "name": "t", "cert_hash": "00".repeat(32) });
+        assert!(parse(old_field).is_err());
+        // Two pins for one authority are fine; none, five, or a repeated pin aren't (D56).
+        let pin = |b: u8| encode_hex(&[b; 32]);
+        let tsa_genesis = |pins: Vec<String>| {
+            let mut v = good.clone();
+            v["timestamp_authorities"][0]["pins"] = serde_json::json!(pins);
+            parse(v).and_then(|p| Genesis::new(p).map_err(|e| e.to_string()))
+        };
+        assert!(tsa_genesis(vec![pin(9), pin(10)]).is_ok());
+        assert!(tsa_genesis(vec![]).is_err());
+        assert!(tsa_genesis((10..15).map(pin).collect()).is_err());
+        assert!(tsa_genesis(vec![pin(9), pin(9)]).is_err());
         let mut bad_phase = good.clone();
         bad_phase["bootstrap"] = serde_json::json!("unattested");
         assert!(parse(bad_phase).unwrap_err().contains("bootstrap"));
