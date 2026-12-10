@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/rpl-log-worker", "crates/rpl-ops", "crates/rpl-sig", "crates/rpl-tlog"]
+members = [
+    "crates/rpl-log-worker",
+    "crates/rpl-ops",
+    "crates/rpl-sig",
+    "crates/rpl-tlog",
+    "crates/rpl-tsa",
+]
 
 [workspace.package]
 version = "0.3.1"
