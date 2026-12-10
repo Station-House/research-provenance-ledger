@@ -40,7 +40,9 @@ use rpl_publisher::{
     DirMirror, LogConfig, Mirror, Options, check_mirror,
     native::{ReqwestHttp, TokioClock},
 };
-use rpl_tlog::{Checkpoint, CosignedCheckpoint, Genesis, SealRequest, WitnessPolicy};
+use rpl_tlog::{
+    Checkpoint, CosignedCheckpoint, Genesis, SealRequest, SealScanState, WitnessPolicy,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -346,6 +348,10 @@ async fn publisher_end_to_end() {
     //    overwritten.
     refuse_a_foreign_head_copy(&tmp.0.join("mirror"), config).await;
 
+    // 9. A saved scan state (--state): saved, resumed, another log's discarded, a tampered root
+    //    a safety stop.
+    resume_from_saved_state(&client, &base, &policy, config, &tmp.0).await;
+
     server.abort();
 }
 
@@ -532,4 +538,123 @@ async fn recover_from_a_lost_seal(
         String::from_utf8_lossy(&out.stdout).starts_with("idle: "),
         "{text}"
     );
+}
+
+/// Adds an ordinary entry and waits until a checkpoint covers it.
+async fn add_entry(client: &reqwest::Client, base: &str, policy: &WitnessPolicy, what: &str) {
+    let resp = client
+        .post(format!("{base}/add-entry"))
+        .header("authorization", format!("Bearer {}", env("SUBMIT_TOKEN")))
+        .body(format!("publisher e2e {what} {}", std::process::id()))
+        .send()
+        .await
+        .unwrap();
+    let index: u64 = resp.headers()["rpl-leaf-index"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    covering(client, base, policy, index).await;
+}
+
+/// The saved state's bytes with line `i` replaced by `with`.
+fn state_with_line(bytes: &[u8], i: usize, with: &str) -> Vec<u8> {
+    let mut lines: Vec<String> = String::from_utf8(bytes.to_vec())
+        .unwrap()
+        .split_inclusive('\n')
+        .map(str::to_owned)
+        .collect();
+    lines[i] = format!("{with}\n");
+    lines.concat().into_bytes()
+}
+
+/// `seal-once --state`: the first run scans from leaf 0 and saves; the second resumes, reading
+/// only the entries after the saved head; a state of another log is discarded (a full scan); a
+/// tampered saved root is a safety stop (exit 4) that leaves the file as it was.
+async fn resume_from_saved_state(
+    client: &reqwest::Client,
+    base: &str,
+    policy: &WitnessPolicy,
+    config: &str,
+    dir: &Path,
+) {
+    let path = dir.join("scan-state");
+    let state = path.to_str().unwrap();
+    let saved = || SealScanState::from_bytes(&std::fs::read(&path).unwrap()).unwrap();
+
+    add_entry(client, base, policy, "state 1").await;
+    let out = cli(&["seal-once", "--config", config, "--state", state]).await;
+    let text = show("seal-once --state (first)", &out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("scan state: not used (nothing saved); full scan"),
+        "{text}"
+    );
+    assert!(text.contains("sealed: "), "{text}");
+    let first = saved();
+    assert!(
+        text.contains(&format!("scan state: saved at size {}", first.head().size)),
+        "{text}"
+    );
+    assert_eq!(first.binding(), policy.binding());
+
+    add_entry(client, base, policy, "state 2").await;
+    let log_size = checkpoint(client, base, policy).await.checkpoint().size;
+    let out = cli(&["seal-once", "--config", config, "--state", state]).await;
+    let text = show("seal-once --state (resumed)", &out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    let from = first.head().size;
+    assert!(
+        text.contains(&format!(
+            "scan state: resumed at size {from}, read entries {from}..{log_size}"
+        )),
+        "{text}"
+    );
+    assert!(text.contains("sealed: "), "{text}");
+    assert!(!text.contains("full scan"), "{text}");
+    let second = saved();
+    assert!(second.head().size > log_size, "the state is M's");
+    assert!(second.counted_at().len() > first.counted_at().len());
+
+    // Another log's state (its origin line changed): a full scan, then this log's state saved.
+    let good = std::fs::read(&path).unwrap();
+    std::fs::write(&path, state_with_line(&good, 4, "other.example/log")).unwrap();
+    let out = cli(&["seal-once", "--config", config, "--state", state]).await;
+    let text = show("seal-once --state (another log's)", &out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("scan state: not used (it is another log's); full scan"),
+        "{text}"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).starts_with("idle: "),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        good,
+        "this log's state saved again"
+    );
+
+    // A tampered saved root: a safety stop, the file left as it was.
+    let tampered = state_with_line(&good, 7, "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=");
+    std::fs::write(&path, &tampered).unwrap();
+    let out = cli(&["seal-once", "--config", config, "--state", state]).await;
+    let text = show("seal-once --state (tampered root)", &out);
+    assert_eq!(out.status.code(), Some(4), "{text}");
+    assert!(
+        text.contains("doesn't extend the saved scan's head"),
+        "{text}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), tampered);
+
+    // Put back, an idle run resumes; check-mirror (never reading the state) passes.
+    std::fs::write(&path, &good).unwrap();
+    let out = cli(&["seal-once", "--config", config, "--state", state]).await;
+    let text = show("seal-once --state (put back)", &out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("scan state: resumed at size"), "{text}");
+    let out = cli(&["check-mirror", "--config", config]).await;
+    let text = show("check-mirror (after the state runs)", &out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
 }

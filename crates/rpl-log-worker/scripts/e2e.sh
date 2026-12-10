@@ -13,7 +13,10 @@
 #    the seal publisher's end-to-end test against the same Worker
 #    (`cargo test -p rpl-publisher --features native --test e2e -- --ignored`: the
 #    `rpl-publisher` CLI seals the log with TEST-ONLY authorities served by the test itself on
-#    loopback, mirrors to a temporary directory, and checks that a second run is a no-op);
+#    loopback, mirrors to a temporary directory, and checks that a second run is a no-op; then,
+#    with `seal-once --state`, that a saved seal scan state is resumed (reading only the new
+#    entries), that another log's state means a full scan, and that a tampered saved root is a
+#    safety stop, exit 4);
 # 4. stops wrangler and removes the temporary state, whatever the outcome.
 #
 # Environment: PORT (default 8787). Needs Rust (with the wasm32-unknown-unknown target), Node
