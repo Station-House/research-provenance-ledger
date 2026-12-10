@@ -3,8 +3,10 @@ name: rpl-freshness
 # The RPL log's independent freshness check (tools/rpl-freshness/README.md): from outside
 # Cloudflare, so an outage of the Workers, the seal publisher's Cron Trigger or the alerting Tail
 # Worker still pages. It pages Slack (the repository secret RPL_SLACK_WEBHOOK_URL) when the log
-# has entries left unsealed past their merge deadline (P_mmd), serves a checkpoint behind or
-# different from the mirror's, or can't be read on consecutive runs; an idle log never pages.
+# has an entry left unsealed for 30 minutes (or past its merge deadline, P_mmd), serves a
+# checkpoint behind or different from the mirror's, or can't be read on consecutive runs; an idle
+# log never pages. Scheduled runs also post a weekly heartbeat (Mondays, the first run from 09:00
+# UTC), so a schedule that stopped shows up as a missing heartbeat.
 #
 # Scheduled runs do nothing until the repository variable RPL_FRESHNESS_SCHEDULE is `on` (set it
 # once production is deployed); a manual run always runs. Only this repository's own code runs
@@ -81,6 +83,8 @@ jobs:
           LOG_URL: ${{ steps.endpoints.outputs.log }}
           MIRROR: ${{ steps.endpoints.outputs.mirror }}
           DRY_RUN: ${{ inputs.dry_run && 'yes' || '' }}
+          # The weekly heartbeat proves the schedule runs, so only scheduled runs post it.
+          HEARTBEAT: ${{ github.event_name == 'schedule' && 'yes' || '' }}
           # Masked by GitHub in the log; the script never prints it. Absent: nothing is posted
           # and the job fails.
           RPL_SLACK_WEBHOOK_URL: ${{ secrets.RPL_SLACK_WEBHOOK_URL }}
@@ -89,9 +93,12 @@ jobs:
         run: |
           args=(--env "$RPL_ENV" --log-url "$LOG_URL" --mirror-repo "$MIRROR" --state "$STATE")
           if [ -n "$DRY_RUN" ]; then args+=(--dry-run); fi
+          if [ -n "$HEARTBEAT" ]; then args+=(--heartbeat); fi
           python3 -I tools/rpl-freshness/rpl_freshness.py "${args[@]}"
+      # Not when the run was cancelled (by hand, or the job's timeout): its state may be the
+      # restored, stale one.
       - name: Save the state
-        if: always() && !inputs.dry_run && hashFiles(env.STATE) != ''
+        if: (success() || failure()) && !inputs.dry_run && hashFiles(env.STATE) != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.STATE }}

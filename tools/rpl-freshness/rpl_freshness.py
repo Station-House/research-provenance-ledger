@@ -14,8 +14,10 @@ One run:
    of entry M, the oldest uncovered entry (`GET <log>/receipt/<M>`): its signed batch note carries
    `merge_deadline` = `sequenced_at + P_mmd`, and every later entry's deadline is no earlier;
 3. raises these alarms:
-   - `unsealed-past-mmd`: L > M and now > merge_deadline(M) - early (default early = 0): a
-     receipted entry has stayed unsealed past P_mmd. Re-read the mirror first, to confirm;
+   - `unsealed-too-long`: L > M and entry M has been unsealed for `early-page` minutes
+     (EARLY_PAGE_MINUTES, 30: 3 x P_seal), or is past its merge deadline, whichever comes first:
+     so the operator is paged while P_mmd can still be met. Re-read the mirror first, to
+     confirm;
    - `log-behind-mirror`: L < M (a rollback, or a stale or foreign log);
    - `fork`: L == M with different roots, or different origins;
    - `log-unreachable`: the log's checkpoint or receipt couldn't be read (after retries) on
@@ -26,8 +28,12 @@ One run:
    alarm posts FIRING, a persisting one STILL FIRING at most every `repeat` hours, one that is
    evaluated and gone CLEARED; an alarm that couldn't be evaluated (its endpoint unreachable)
    keeps its state;
-5. posts one Slack message, if any, to the webhook in $RPL_SLACK_WEBHOOK_URL. If the variable is
-   absent nothing is posted and the run fails (exit 3). Exit 1 while any alarm is active, else 0.
+5. with --heartbeat (the scheduled runs), adds a weekly "freshness check alive" line to the
+   message of the first run at or after HEARTBEAT_WEEKDAY HEARTBEAT_HOUR_UTC:00 UTC, so a
+   schedule that stopped running shows up as a missing heartbeat;
+6. posts one Slack message, if any, to the webhook in $RPL_SLACK_WEBHOOK_URL, which must start
+   with --webhook-prefix. If the variable is absent nothing is posted and the run fails (exit 3).
+   Exit 1 while any alarm is active, else 0.
 
 Nothing here verifies a signature: this is an operator's liveness signal, not a trust decision
 (verifiers check notes against the genesis). Never prints the webhook's URL.
@@ -35,6 +41,7 @@ Nothing here verifies a signature: this is an operator's liveness signal, not a 
 
 import argparse
 import base64
+from http import client as http_client  # `http` is the fetcher's name below
 import json
 import os
 import sys
@@ -47,14 +54,26 @@ import urllib.request
 P_MMD_MINUTES = 60
 CONSECUTIVE_FAILURES = 2
 REPEAT_HOURS = 6
-EARLY_MINUTES = 0
+# Page when the oldest uncovered entry has been unsealed this long (3 x P_seal), or at its
+# merge deadline if that comes first: the operator learns while P_mmd can still be met.
+EARLY_PAGE_MINUTES = 30
+WEBHOOK_PREFIX = "https://hooks.slack.com/services/"
 ATTEMPTS = 3
 BACKOFF_SECONDS = (10, 30)
 TIMEOUT_SECONDS = 20
 MAX_BODY = 1 << 20
+MAX_ERROR_BODY = 200
+
+# The weekly heartbeat (scheduled runs only): the first run at or after Monday 09:00 UTC posts
+# "freshness check alive", so a stopped schedule shows up as a missing Monday post.
+HEARTBEAT_WEEKDAY = 0  # Monday (time.gmtime's tm_wday)
+HEARTBEAT_HOUR_UTC = 9
+WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+HOUR_MS = 3_600_000
+DAY_MS = 24 * HOUR_MS
 
 STATE_VERSION = 1
-LOG_KINDS = ("unsealed-past-mmd", "log-behind-mirror", "fork")
+LOG_KINDS = ("unsealed-too-long", "log-behind-mirror", "fork")
 EXIT_OK, EXIT_ALARM, EXIT_ERROR, EXIT_NO_WEBHOOK = 0, 1, 2, 3
 
 
@@ -74,16 +93,19 @@ class Http:
         self.opener = urllib.request.build_opener(Http._NoRedirect)
 
     def get(self, url, headers):
-        """(status, body); raises OSError on a transport failure."""
+        """(status, body); raises OSError or http.client.HTTPException on a transport
+        failure."""
         req = urllib.request.Request(url, headers=headers, method="GET")
         try:
             with self.opener.open(req, timeout=self.timeout) as resp:
                 return resp.status, resp.read(MAX_BODY + 1)
         except urllib.error.HTTPError as e:
-            return e.code, e.read(4096)
+            with e:
+                return e.code, e.read(4096)
 
     def post_json(self, url, payload):
-        """Posts JSON; returns (status, body). Raises OSError on a transport failure."""
+        """Posts JSON; returns (status, body). Raises OSError or http.client.HTTPException on a
+        transport failure, ValueError on a malformed URL."""
         data = json.dumps(payload).encode()
         req = urllib.request.Request(
             url, data=data, method="POST", headers={"content-type": "application/json"}
@@ -92,7 +114,8 @@ class Http:
             with self.opener.open(req, timeout=self.timeout) as resp:
                 return resp.status, resp.read(4096)
         except urllib.error.HTTPError as e:
-            return e.code, e.read(4096)
+            with e:
+                return e.code, e.read(4096)
 
 
 def fetch(http, url, headers, attempts, sleep, backoff=BACKOFF_SECONDS, allow_404=False):
@@ -103,7 +126,7 @@ def fetch(http, url, headers, attempts, sleep, backoff=BACKOFF_SECONDS, allow_40
             sleep(backoff[min(i - 1, len(backoff) - 1)])
         try:
             status, body = http.get(url, headers)
-        except OSError as e:
+        except (OSError, http_client.HTTPException) as e:
             last = f"transport: {type(e).__name__}"
             continue
         if status == 200:
@@ -118,12 +141,17 @@ def fetch(http, url, headers, attempts, sleep, backoff=BACKOFF_SECONDS, allow_40
     raise ProbeError(last)
 
 
+def digits(x):
+    """Whether `x` is ASCII digits only (str.isdigit also accepts other Unicode digits)."""
+    return x.isascii() and x.isdigit()
+
+
 def parse_checkpoint(body):
     """(origin, size, root) from a C2SP checkpoint note's first three lines."""
     try:
         lines = body.decode("utf-8").split("\n")
         origin, size, root = lines[0], lines[1], lines[2]
-        if not origin or not size.isdigit() or (size != "0" and size.startswith("0")):
+        if not origin or not digits(size) or (size != "0" and size.startswith("0")):
             raise ValueError
         if len(base64.b64decode(root, validate=True)) != 32:
             raise ValueError
@@ -142,7 +170,7 @@ def parse_receipt(body):
         if h[0] != "rpl-entry-receipt/v1" or n[0] != "rpl-receipt-batch/v1":
             raise ValueError
         nums = [h[1], n[2], n[3], n[5], n[6]]
-        if not all(x.isdigit() for x in nums):
+        if not all(digits(x) for x in nums):
             raise ValueError
         leaf, first, count, seq, deadline = (int(x) for x in nums)
         if not first <= leaf < first + count:
@@ -168,7 +196,7 @@ class Config:
         self.mirror_repo = args.mirror_repo
         self.branch = args.branch
         self.github_api = args.github_api.rstrip("/")
-        self.early_ms = args.early_minutes * 60_000
+        self.early_page_ms = args.early_page_minutes * 60_000
         self.consecutive = args.consecutive
         self.repeat_ms = args.repeat_hours * 3_600_000
         self.attempts = args.attempts
@@ -179,7 +207,7 @@ def read_mirror(http, cfg, sleep):
     """(origin, size, root), or None for a mirror without a head copy yet."""
     url = (
         f"{cfg.github_api}/repos/{cfg.mirror_repo}/contents/checkpoint"
-        f"?ref={urllib.parse.quote(cfg.branch)}"
+        f"?ref={urllib.parse.quote(cfg.branch, safe='')}"
     )
     headers = {
         "accept": "application/vnd.github.raw",
@@ -248,7 +276,8 @@ def observe(http, cfg, now_ms, sleep=time.sleep):
         f"entries {m_size}..{l_size - 1} unsealed; entry {m_size} sequenced at "
         f"{iso(r['sequenced_at'])}, merge deadline {iso(deadline)}"
     )
-    if now_ms > deadline - cfg.early_ms:
+    page_at = min(r["sequenced_at"] + cfg.early_page_ms, deadline)
+    if now_ms > page_at:
         # Confirm against a fresh read: a seal mirrored meanwhile isn't an alarm.
         try:
             again = read_mirror(http, cfg, sleep)
@@ -260,16 +289,20 @@ def observe(http, cfg, now_ms, sleep=time.sleep):
             return out
         late = (now_ms - deadline) // 60_000
         when = f"{late} min past" if now_ms > deadline else f"{-late} min before"
-        out["alarms"]["unsealed-past-mmd"] = (
+        unsealed = (now_ms - r["sequenced_at"]) // 60_000
+        out["alarms"]["unsealed-too-long"] = (
             f"{l_size - m_size} entr{'y' if l_size - m_size == 1 else 'ies'} from index {m_size} "
             f"unsealed (log size {l_size}, mirror size {m_size}); entry {m_size} sequenced at "
-            f"{iso(r['sequenced_at'])}, {when} its merge deadline {iso(deadline)}"
+            f"{iso(r['sequenced_at'])}, unsealed for {unsealed} min, {when} its merge deadline "
+            f"{iso(deadline)}"
         )
     return out
 
 
 def decide(state, obs, now_ms, cfg):
-    """Updates `state` with one run's findings; returns the notices [(what, kind, detail)]."""
+    """Updates `state` with one run's findings; returns the notices
+    [(what, kind, detail, prev_posted_ms)], where prev_posted_ms is the alarm's last_posted_ms
+    before the notice (what `unposted` restores if it isn't delivered)."""
     state.setdefault("version", STATE_VERSION)
     alarms = state.setdefault("alarms", {})
     fails = state.setdefault("failures", {"log": 0, "mirror": 0})
@@ -286,27 +319,35 @@ def decide(state, obs, now_ms, cfg):
         a = alarms.get(kind)
         if a is None:
             alarms[kind] = {"since_ms": now_ms, "last_posted_ms": now_ms, "detail": detail}
-            notices.append(("FIRING", kind, detail))
+            notices.append(("FIRING", kind, detail, None))
         else:
             a["detail"] = detail
-            if a["last_posted_ms"] is None:
+            prev = a["last_posted_ms"]
+            if prev is None:
                 a["last_posted_ms"] = now_ms
-                notices.append(("FIRING", kind, detail))
-            elif now_ms - a["last_posted_ms"] >= cfg.repeat_ms:
+                notices.append(("FIRING", kind, detail, prev))
+            elif now_ms - prev >= cfg.repeat_ms:
                 a["last_posted_ms"] = now_ms
-                notices.append(("STILL FIRING", kind, f"since {iso(a['since_ms'])}: {detail}"))
+                notices.append(
+                    ("STILL FIRING", kind, f"since {iso(a['since_ms'])}: {detail}", prev)
+                )
     for kind in [k for k in alarms if k not in current and k in evaluated]:
         a = alarms.pop(kind)
         if a["last_posted_ms"] is not None:
-            notices.append(("CLEARED", kind, f"active since {iso(a['since_ms'])}"))
+            notices.append(
+                ("CLEARED", kind, f"active since {iso(a['since_ms'])}", a["last_posted_ms"])
+            )
     return notices
 
 
 def unposted(state, notices):
-    """Marks FIRING and STILL FIRING notices unposted, so the next run posts them again."""
-    for what, kind, _ in notices:
+    """Puts FIRING and STILL FIRING alarms whose notice wasn't delivered back as they were before
+    it (last_posted_ms = the notice's prev_posted_ms): the next run posts FIRING again if nothing
+    was ever delivered, else STILL FIRING (the previous notice is still `repeat` old), and a run
+    that finds the alarm gone still posts CLEARED after a delivered FIRING."""
+    for what, kind, _, prev in notices:
         if what != "CLEARED" and kind in state.get("alarms", {}):
-            state["alarms"][kind]["last_posted_ms"] = None
+            state["alarms"][kind]["last_posted_ms"] = prev
 
 
 def command_data(s, prop=False):
@@ -320,11 +361,33 @@ def escape(s):
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def message(cfg, notices):
+def one_line(s):
+    """`s` with its line breaks as spaces, so it stays on its notice's line."""
+    return s.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+
+
+def message(cfg, notices, heartbeat=None):
     lines = [f"[RPL {escape(cfg.env)}] freshness check ({escape(cfg.log_url)})"]
-    for what, kind, detail in notices:
-        lines.append(f"*{what}* `{kind}`: {escape(detail)}")
+    for what, kind, detail, _ in notices:
+        lines.append(f"*{what}* `{kind}`: {escape(one_line(detail))}")
+    if heartbeat is not None:
+        lines.append(escape(one_line(heartbeat)))
     return "\n".join(lines)[:3500]
+
+
+def heartbeat_slot(now_ms):
+    """The latest weekly heartbeat time (HEARTBEAT_WEEKDAY, HEARTBEAT_HOUR_UTC:00 UTC) at or
+    before `now_ms`."""
+    day = now_ms // DAY_MS
+    weekday = (day + 3) % 7  # 1970-01-01 was a Thursday (Monday = 0)
+    slot = (day - (weekday - HEARTBEAT_WEEKDAY) % 7) * DAY_MS + HEARTBEAT_HOUR_UTC * HOUR_MS
+    return slot if slot <= now_ms else slot - 7 * DAY_MS
+
+
+def heartbeat_due(state, now_ms):
+    """Whether this run is the first since the latest heartbeat slot (a lost state posts one
+    more)."""
+    return state.get("heartbeat_ms", 0) < heartbeat_slot(now_ms)
 
 
 def iso(ms):
@@ -349,7 +412,12 @@ def save_state(path, state):
 
 
 def redact(text, url):
-    return text.replace(url, "<redacted>") if url else text
+    """`text` without the webhook's URL or its path (the secret part)."""
+    if not url:
+        return text
+    text = text.replace(url, "<redacted>")
+    path = urllib.parse.urlsplit(url).path
+    return text.replace(path, "<redacted>") if len(path) > 1 else text
 
 
 def parse_args(argv):
@@ -362,17 +430,24 @@ def parse_args(argv):
     p.add_argument("--state", required=True, help="the state file (read, then written)")
     p.add_argument("--now-ms", type=int, help="the time, for tests (default: the clock)")
     p.add_argument("--p-mmd-minutes", type=int, default=P_MMD_MINUTES,
-                   help="P_mmd; only bounds --early-minutes (the deadline is the receipt's)")
-    p.add_argument("--early-minutes", type=int, default=EARLY_MINUTES,
-                   help="alarm this long before an uncovered entry's merge deadline")
+                   help="P_mmd; only bounds --early-page-minutes (the deadline is the receipt's)")
+    p.add_argument("--early-page-minutes", type=int, default=EARLY_PAGE_MINUTES,
+                   help="alarm once the oldest uncovered entry has been unsealed this long "
+                        "(or at its merge deadline, if earlier)")
     p.add_argument("--consecutive", type=int, default=CONSECUTIVE_FAILURES)
     p.add_argument("--repeat-hours", type=int, default=REPEAT_HOURS)
     p.add_argument("--attempts", type=int, default=ATTEMPTS)
+    p.add_argument("--webhook-prefix", default=WEBHOOK_PREFIX,
+                   help="what $RPL_SLACK_WEBHOOK_URL must start with (else nothing is posted)")
+    p.add_argument("--heartbeat", action="store_true",
+                   help="post the weekly heartbeat when due (the scheduled runs)")
     p.add_argument("--dry-run", action="store_true",
                    help="print the message instead of posting; the state file isn't written")
     args = p.parse_args(argv)
-    if not 0 <= args.early_minutes < args.p_mmd_minutes or args.consecutive < 1:
-        p.error("need 0 <= --early-minutes < --p-mmd-minutes and --consecutive >= 1")
+    if not 0 < args.early_page_minutes <= args.p_mmd_minutes or args.consecutive < 1:
+        p.error("need 0 < --early-page-minutes <= --p-mmd-minutes and --consecutive >= 1")
+    if not args.webhook_prefix.startswith("https://"):
+        p.error("--webhook-prefix must be an https:// URL prefix")
     return args
 
 
@@ -387,24 +462,41 @@ def main(argv=None, http=None, sleep=time.sleep, environ=None):
     for note in obs["notes"]:
         print(command_data(note))
     notices = decide(state, obs, now_ms, cfg)
-    webhook = environ.get("RPL_SLACK_WEBHOOK_URL", "")
+    webhook = environ.get("RPL_SLACK_WEBHOOK_URL", "").strip()
     status = EXIT_ALARM if state["alarms"] else EXIT_OK
     for kind, a in sorted(state["alarms"].items()):
         title = command_data(f"RPL {cfg.env}: {kind}", prop=True)
         print(f"::error title={title}::{command_data(a['detail'])}")
-    if notices:
-        text = message(cfg, notices)
+    heartbeat = None
+    if args.heartbeat and heartbeat_due(state, now_ms):
+        active = len(state["alarms"])
+        heartbeat = (
+            f"freshness check alive (weekly heartbeat, {WEEKDAYS[HEARTBEAT_WEEKDAY]}s "
+            f"{HEARTBEAT_HOUR_UTC:02d}:00 UTC): {active} alarm{'' if active == 1 else 's'} "
+            f"active; " + "; ".join(obs["notes"])
+        )
+    if notices or heartbeat is not None:
+        text = message(cfg, notices, heartbeat)
         if args.dry_run:
             print("would post:\n" + text)
         elif not webhook:
             unposted(state, notices)
+        elif not webhook.startswith(args.webhook_prefix):
+            unposted(state, notices)
+            print("::error::RPL_SLACK_WEBHOOK_URL doesn't start with --webhook-prefix: not posting")
+            status = max(status, EXIT_ERROR)
         else:
             try:
                 code, body = http.post_json(webhook, {"text": text})
                 if not 200 <= code < 300:
-                    raise ProbeError(f"Slack answered {code}: {body[:200].decode('utf-8', 'replace')}")
-                print(f"posted {len(notices)} notice(s)")
-            except (OSError, ProbeError) as e:
+                    # Redacted before it is cut, so a cut can't leave a prefix of the secret.
+                    quoted = redact(body.decode("utf-8", "replace"), webhook)[:MAX_ERROR_BODY]
+                    raise ProbeError(f"Slack answered {code}: {quoted}")
+                print(f"posted {len(notices)} notice(s)"
+                      + (" and the heartbeat" if heartbeat is not None else ""))
+                if heartbeat is not None:
+                    state["heartbeat_ms"] = now_ms
+            except (OSError, http_client.HTTPException, ValueError, ProbeError) as e:
                 unposted(state, notices)
                 why = command_data(redact(str(e), webhook))
                 print(f"::error::the Slack post failed: {why}")
