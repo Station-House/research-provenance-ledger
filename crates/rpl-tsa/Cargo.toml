@@ -11,7 +11,6 @@ readme = "README.md"
 
 [dependencies]
 base64.workspace = true
-cms = { version = "=0.3.0-rc.2", default-features = false }
 der = { version = "0.8.3", default-features = false, features = ["alloc", "derive", "oid"] }
 p384 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
 rsa = { version = "0.10.0", default-features = false, features = ["encoding", "pkcs1v15"] }

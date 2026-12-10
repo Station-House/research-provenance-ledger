@@ -2,15 +2,11 @@
 
 use std::collections::BTreeSet;
 
-use cms::cert::CertificateChoices;
-use cms::content_info::ContentInfo;
-use cms::signed_data::{SignerIdentifier, SignerInfo};
 use der::asn1::{Int, ObjectIdentifier, OctetString};
 use der::{Encode, Tag, Tagged};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use x509_cert::Certificate;
-use x509_cert::attr::Attribute;
 use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::{ExtendedKeyUsage, KeyUsage, SubjectKeyIdentifier};
 
@@ -18,25 +14,37 @@ use crate::algorithm::{
     self, HashAlgorithm, SignatureAlgorithm, digest_algorithm, oid, same_algorithm,
 };
 use crate::asn1::{
-    CmsAlgorithmProtection, IssuerSerial, PkiStatusInfo, SignedData, SigningCertificate,
-    SigningCertificateV2, TimeStampResp, TstInfo,
+    CmsAlgorithmProtection, IssuerSerial, PkiStatusInfo, SigningCertificate, SigningCertificateV2,
+    TimeStampResp, TstInfo,
 };
+use crate::cms::{Attribute, ContentInfo, SignedData, SignerIdentifier, SignerInfo};
 use crate::error::{TsaError, decode_strict, malformed};
+use crate::limits::{
+    MAX_AUTHORITIES, MAX_CERTIFICATE_LEN, MAX_EXTRA_CERTIFICATES, MAX_PINS_PER_AUTHORITY,
+    MAX_RESPONSE_LEN, MAX_TOKEN_LEN, MAX_TOKENS,
+};
 use crate::time::{parse_generalized_time, secs_to_ms};
 
-/// A timestamp authority pinned by the SHA-256 of its signing certificate (DER).
+/// A timestamp authority pinned by the SHA-256 of its signing certificates (DER).
 ///
-/// The pin is the whole trust anchor: there is no path validation to a root store and no
-/// revocation checking. A certificate rotation at an authority therefore needs a new pin (in the
-/// ledger, a `ParamChange` to `P_tsa_list`, SPEC §7.2 and §7.5).
+/// The pins are the whole trust anchor: there is no path validation to a root store and no
+/// revocation checking. An authority may have up to [`MAX_PINS_PER_AUTHORITY`] pins, so a
+/// rotation can be staged before the authority switches certificates; a token counts for the
+/// authority if its signing certificate matches **any** of them, and the authority counts **once
+/// by name** however many of its pins appear ([`attestations`]). Adding a pin is, in the ledger, a
+/// `ParamChange` to `P_tsa_list` (SPEC §7.2 and §7.5).
 ///
-/// Implemented for `(name, cert_sha256)` pairs; a caller with its own authority type (such as
-/// `rpl-tlog`'s genesis `TimestampAuthority`) can implement it directly.
+/// `rpl-tlog`'s genesis currently lists one pin per authority; whether a genesis entry may carry
+/// several is a SPEC question this crate leaves open.
+///
+/// Implemented for `(name, cert_sha256)` and `(name, Vec<cert_sha256>)` pairs; a caller with its
+/// own authority type (such as `rpl-tlog`'s genesis `TimestampAuthority`) can implement it
+/// directly. See [`validate_authorities`] for what a list must satisfy.
 pub trait PinnedAuthority {
-    /// The authority's name, as listed.
+    /// The authority's name, as listed. Entries with the same name are one authority.
     fn name(&self) -> &str;
-    /// SHA-256 of the authority's signing certificate (DER).
-    fn cert_sha256(&self) -> &[u8; 32];
+    /// SHA-256 of each of the authority's signing certificates (DER).
+    fn cert_sha256s(&self) -> &[[u8; 32]];
 }
 
 impl<N: AsRef<str>> PinnedAuthority for (N, [u8; 32]) {
@@ -44,7 +52,17 @@ impl<N: AsRef<str>> PinnedAuthority for (N, [u8; 32]) {
         self.0.as_ref()
     }
 
-    fn cert_sha256(&self) -> &[u8; 32] {
+    fn cert_sha256s(&self) -> &[[u8; 32]] {
+        core::slice::from_ref(&self.1)
+    }
+}
+
+impl<N: AsRef<str>> PinnedAuthority for (N, Vec<[u8; 32]>) {
+    fn name(&self) -> &str {
+        self.0.as_ref()
+    }
+
+    fn cert_sha256s(&self) -> &[[u8; 32]] {
         &self.1
     }
 }
@@ -54,9 +72,59 @@ impl<T: PinnedAuthority + ?Sized> PinnedAuthority for &T {
         (**self).name()
     }
 
-    fn cert_sha256(&self) -> &[u8; 32] {
-        (**self).cert_sha256()
+    fn cert_sha256s(&self) -> &[[u8; 32]] {
+        (**self).cert_sha256s()
     }
+}
+
+/// Checks an authority list: at most [`MAX_AUTHORITIES`] entries, each with at least one pin; at
+/// most [`MAX_PINS_PER_AUTHORITY`] distinct pins per name (counting every entry with that name);
+/// and no pin under two different names, which would let one certificate count for two
+/// authorities. Every verification function calls it.
+///
+/// # Errors
+///
+/// [`TsaError::InvalidAuthorities`] naming the first violation.
+pub fn validate_authorities<A: PinnedAuthority>(authorities: &[A]) -> Result<(), TsaError> {
+    if authorities.len() > MAX_AUTHORITIES {
+        return Err(TsaError::InvalidAuthorities(
+            "more than MAX_AUTHORITIES entries",
+        ));
+    }
+    for (i, a) in authorities.iter().enumerate() {
+        if a.cert_sha256s().is_empty() {
+            return Err(TsaError::InvalidAuthorities("an authority has no pins"));
+        }
+        if a.cert_sha256s().len() > MAX_PINS_PER_AUTHORITY {
+            return Err(TsaError::InvalidAuthorities(
+                "more than MAX_PINS_PER_AUTHORITY pins",
+            ));
+        }
+        for pin in a.cert_sha256s() {
+            if authorities[..i]
+                .iter()
+                .any(|b| b.name() != a.name() && b.cert_sha256s().contains(pin))
+            {
+                return Err(TsaError::InvalidAuthorities("one pin under two names"));
+            }
+        }
+        // Distinct pins across every entry with this name, counted at its first entry.
+        if !authorities[..i].iter().any(|b| b.name() == a.name()) {
+            let mut pins: Vec<&[u8; 32]> = authorities[i..]
+                .iter()
+                .filter(|b| b.name() == a.name())
+                .flat_map(PinnedAuthority::cert_sha256s)
+                .collect();
+            pins.sort_unstable();
+            pins.dedup();
+            if pins.len() > MAX_PINS_PER_AUTHORITY {
+                return Err(TsaError::InvalidAuthorities(
+                    "more than MAX_PINS_PER_AUTHORITY pins for one name",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `TSTInfo`'s `accuracy` (RFC 3161 §2.4.2): absent fields are zero.
@@ -73,9 +141,9 @@ pub struct Accuracy {
 /// A verified time attestation: what one valid token says, and who said it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimeAttestation {
-    /// Index of the authority in the list the token was verified against.
+    /// Index of the first entry in the authority list that pins the signing certificate.
     pub authority_index: usize,
-    /// That authority's name.
+    /// That authority's name: the identity [`attestations`] counts by.
     pub authority_name: String,
     /// `genTime` floored to whole seconds, in Unix milliseconds (a multiple of 1000; SPEC §7.2
     /// Granularity). An honest authority's clock read strictly less than
@@ -87,7 +155,7 @@ pub struct TimeAttestation {
     pub policy: String,
     /// The signature algorithm and key size.
     pub signature_algorithm: SignatureAlgorithm,
-    /// SHA-256 of the signing certificate (DER), equal to the authority's pin.
+    /// SHA-256 of the signing certificate (DER), equal to one of the authority's pins.
     pub cert_sha256: [u8; 32],
     /// `accuracy`, if the token states one. Recorded, not checked.
     pub accuracy: Option<Accuracy>,
@@ -124,7 +192,8 @@ pub fn verify_token<A: PinnedAuthority>(
 ///
 /// # Errors
 ///
-/// As [`verify_token`]; an extra certificate that isn't canonical DER is an error.
+/// As [`verify_token`]; an extra certificate that isn't canonical DER is an error, and so are
+/// more than [`MAX_EXTRA_CERTIFICATES`] of them or one longer than [`MAX_CERTIFICATE_LEN`].
 pub fn verify_token_with_certificates<A: PinnedAuthority>(
     token_der: &[u8],
     expected_imprint: &[u8; 32],
@@ -132,6 +201,16 @@ pub fn verify_token_with_certificates<A: PinnedAuthority>(
     nonce: Option<&[u8]>,
     extra_certificates: &[&[u8]],
 ) -> Result<TimeAttestation, TsaError> {
+    // Limits first, before anything is decoded or allocated.
+    check_len("token", token_der.len(), MAX_TOKEN_LEN)?;
+    if extra_certificates.len() > MAX_EXTRA_CERTIFICATES {
+        return Err(TsaError::TooMany("out-of-band certificates"));
+    }
+    for cert in extra_certificates {
+        check_len("out-of-band certificate", cert.len(), MAX_CERTIFICATE_LEN)?;
+    }
+    validate_authorities(authorities)?;
+
     // ContentInfo and SignedData, strictly.
     let content_info: ContentInfo = decode_strict(token_der, "ContentInfo")?;
     if content_info.content_type != oid::SIGNED_DATA {
@@ -149,25 +228,16 @@ pub fn verify_token_with_certificates<A: PinnedAuthority>(
     if encap.econtent_type != oid::CT_TST_INFO {
         return Err(TsaError::NotTstInfo(encap.econtent_type.to_string()));
     }
-    let econtent = encap.econtent.as_ref().ok_or(TsaError::MissingContent)?;
-    if econtent.tag() != Tag::OctetString {
-        return Err(TsaError::Malformed {
-            what: "eContent",
-            detail: "not a primitive OCTET STRING".into(),
-        });
-    }
-    let tst_der = econtent.value();
+    let tst_der = encap
+        .econtent
+        .as_ref()
+        .ok_or(TsaError::MissingContent)?
+        .as_bytes();
 
-    let signer_count = signed_data.signer_infos.0.len();
-    if signer_count != 1 {
-        return Err(TsaError::SignerCount(signer_count));
-    }
-    let signer = signed_data
-        .signer_infos
-        .0
-        .iter()
-        .next()
-        .ok_or(TsaError::SignerCount(0))?;
+    let signer = match signed_data.signer_infos.0.as_slice() {
+        [signer] => signer,
+        others => return Err(TsaError::SignerCount(others.len())),
+    };
 
     // The signer's certificate, and its pin.
     let cert = find_signer_certificate(&signed_data, signer, extra_certificates)?;
@@ -175,7 +245,7 @@ pub fn verify_token_with_certificates<A: PinnedAuthority>(
     let cert_sha256: [u8; 32] = Sha256::digest(&cert_der).into();
     let authority_index = authorities
         .iter()
-        .position(|a| *a.cert_sha256() == cert_sha256)
+        .position(|a| a.cert_sha256s().contains(&cert_sha256))
         .ok_or(TsaError::UnpinnedCertificate { cert_sha256 })?;
 
     // Algorithms (D51) before anything is hashed or verified.
@@ -268,6 +338,13 @@ fn check_tst_info(
     {
         return Err(TsaError::NonceMismatch);
     }
+    if tst.extensions.as_ref().is_some_and(|e| e.is_empty()) {
+        // Extensions ::= SEQUENCE SIZE (1..MAX) OF Extension.
+        return Err(TsaError::Malformed {
+            what: "TSTInfo",
+            detail: "extensions is an empty SEQUENCE".into(),
+        });
+    }
     if let Some(ext) = tst
         .extensions
         .as_ref()
@@ -311,12 +388,32 @@ fn check_tst_info(
 ///
 /// # Errors
 ///
+/// [`TsaError::TooLarge`] for a response over [`MAX_RESPONSE_LEN`] bytes,
 /// [`TsaError::NotGranted`] for any other status, [`TsaError::MissingToken`] if a granted
 /// response has no token, and decoding errors.
 pub fn token_from_response(response_der: &[u8]) -> Result<Vec<u8>, TsaError> {
+    check_len("response", response_der.len(), MAX_RESPONSE_LEN)?;
     let resp: TimeStampResp = decode_strict(response_der, "TimeStampResp")?;
+    if resp
+        .status
+        .status_string
+        .as_ref()
+        .is_some_and(|s| s.is_empty())
+    {
+        return Err(TsaError::Malformed {
+            what: "PKIStatusInfo",
+            detail: "statusString is an empty SEQUENCE".into(),
+        });
+    }
     check_status(&resp.status)?;
     let token = resp.time_stamp_token.ok_or(TsaError::MissingToken)?;
+    // A TimeStampToken is a ContentInfo: a SEQUENCE.
+    if token.tag() != Tag::Sequence {
+        return Err(TsaError::Malformed {
+            what: "TimeStampToken",
+            detail: "not a ContentInfo SEQUENCE".into(),
+        });
+    }
     token.to_der().map_err(malformed("TimeStampToken"))
 }
 
@@ -335,13 +432,21 @@ pub fn verify_response<A: PinnedAuthority>(
     verify_token(&token, expected_imprint, authorities, nonce)
 }
 
-/// Verifies every token and keeps **one attestation per distinct authority**: the first valid
-/// token for each, in input order (SPEC §7.2: each authority counts at most once toward `k_tsa`).
+/// Verifies every token and keeps **one attestation per distinct authority, by name**: the
+/// first valid token for each, in input order (SPEC §7.2: each authority counts at most once
+/// toward `k_tsa`). A token matching any of an authority's pins counts for that authority, and
+/// entries sharing a name are one authority.
 ///
 /// Returns the attestations, in the order their authorities first verified, and the index and
 /// error of every token that failed. A valid token from an authority already counted is dropped
-/// silently. Nonces aren't checked here: tokens of a logged checkpoint are verified long after
-/// the requests.
+/// silently, but only after it is fully verified (so invalid tokens are always reported); callers
+/// should bound the number of tokens, and at most [`MAX_TOKENS`] are verified (any beyond are
+/// reported as [`TsaError::TooMany`]). An invalid authority list fails every token with
+/// [`TsaError::InvalidAuthorities`]. Nonces aren't checked here: tokens of a logged checkpoint
+/// are verified long after the requests.
+///
+/// Input order decides which token wins for an authority, so callers must pass a canonical
+/// order; for a logged checkpoint, the tokens logged for it, in log order.
 #[must_use]
 pub fn attestations<T: AsRef<[u8]>, A: PinnedAuthority>(
     tokens: &[T],
@@ -350,10 +455,17 @@ pub fn attestations<T: AsRef<[u8]>, A: PinnedAuthority>(
 ) -> (Vec<TimeAttestation>, Vec<(usize, TsaError)>) {
     let mut out: Vec<TimeAttestation> = Vec::new();
     let mut errors = Vec::new();
+    if let Err(e) = validate_authorities(authorities) {
+        return (out, (0..tokens.len()).map(|i| (i, e.clone())).collect());
+    }
     for (i, token) in tokens.iter().enumerate() {
+        if i >= MAX_TOKENS {
+            errors.push((i, TsaError::TooMany("tokens")));
+            continue;
+        }
         match verify_token(token.as_ref(), expected_imprint, authorities, None) {
             Ok(att) => {
-                if !out.iter().any(|a| a.authority_index == att.authority_index) {
+                if !out.iter().any(|a| a.authority_name == att.authority_name) {
                     out.push(att);
                 }
             }
@@ -361,6 +473,13 @@ pub fn attestations<T: AsRef<[u8]>, A: PinnedAuthority>(
         }
     }
     (out, errors)
+}
+
+fn check_len(what: &'static str, len: usize, max: usize) -> Result<(), TsaError> {
+    if len > max {
+        return Err(TsaError::TooLarge { what, len, max });
+    }
+    Ok(())
 }
 
 fn check_status(status: &PkiStatusInfo) -> Result<(), TsaError> {
@@ -385,6 +504,9 @@ fn check_status(status: &PkiStatusInfo) -> Result<(), TsaError> {
 
 /// Whether a DER INTEGER equals a big-endian unsigned value.
 fn same_unsigned(n: &Int, expected: &[u8]) -> bool {
+    if expected.is_empty() {
+        return false; // no value, so no match (not zero)
+    }
     let got = n.as_bytes();
     if got.first().is_some_and(|b| b & 0x80 != 0) {
         return false; // negative
@@ -397,28 +519,27 @@ fn strip_zeros(b: &[u8]) -> &[u8] {
     &b[start..]
 }
 
-/// The one certificate matching the `SignerIdentifier`, among the token's certificates and the
-/// extra ones.
+/// The one certificate matching the `SignerIdentifier`, among the token's certificates (its
+/// `Certificate` choices; other `CertificateChoices` are skipped) and the extra ones. Every
+/// certificate must be canonical DER.
 fn find_signer_certificate(
     signed_data: &SignedData,
     signer: &SignerInfo,
     extra: &[&[u8]],
 ) -> Result<Certificate, TsaError> {
-    let mut candidates: Vec<Certificate> = signed_data
-        .certificates
-        .iter()
-        .flat_map(|certs| certs.iter())
-        .filter_map(|c| match c {
-            CertificateChoices::Certificate(cert) => Some(cert.clone()),
-            CertificateChoices::Other(_) => None,
-        })
-        .collect();
+    let mut candidates: Vec<Certificate> = Vec::new();
+    for choice in signed_data.certificates.iter().flat_map(|c| c.iter()) {
+        if choice.tag() == Tag::Sequence {
+            let der = choice.to_der().map_err(malformed("certificate"))?;
+            candidates.push(decode_strict(&der, "certificate")?);
+        }
+    }
     for der in extra {
         candidates.push(decode_strict(der, "out-of-band certificate")?);
     }
     let mut found: Option<Certificate> = None;
     for cert in candidates {
-        if !matches_sid(&cert, &signer.sid)? {
+        if !matches_sid(&cert, &signer.sid) {
             continue;
         }
         match &found {
@@ -430,17 +551,20 @@ fn find_signer_certificate(
     found.ok_or(TsaError::SignerCertificateNotFound)
 }
 
-fn matches_sid(cert: &Certificate, sid: &SignerIdentifier) -> Result<bool, TsaError> {
+/// Whether `cert` is the one `sid` names. A certificate whose subject key identifier extension
+/// is malformed or repeated simply doesn't match by key identifier, so an unrelated chain
+/// certificate can't abort the search.
+fn matches_sid(cert: &Certificate, sid: &SignerIdentifier) -> bool {
     let tbs = cert.tbs_certificate();
-    Ok(match sid {
+    match sid {
         SignerIdentifier::IssuerAndSerialNumber(ias) => {
             *tbs.issuer() == ias.issuer && *tbs.serial_number() == ias.serial_number
         }
-        SignerIdentifier::SubjectKeyIdentifier(ski) => tbs
-            .get_extension::<SubjectKeyIdentifier>()
-            .map_err(malformed("certificate subjectKeyIdentifier"))?
-            .is_some_and(|(_, own)| own == *ski),
-    })
+        SignerIdentifier::SubjectKeyIdentifier(ski) => matches!(
+            tbs.get_extension::<SubjectKeyIdentifier>(),
+            Ok(Some((_, own))) if own.0 == *ski
+        ),
+    }
 }
 
 /// One attribute's single value, or `None` if the type is absent. A repeated type or a
@@ -473,6 +597,10 @@ fn check_signed_attributes(
         .ok_or(TsaError::MissingSignedAttributes)?
         .iter()
         .collect();
+    if attrs.is_empty() {
+        // SignedAttributes ::= SET SIZE (1..MAX) OF Attribute.
+        return Err(TsaError::MissingSignedAttributes);
+    }
     let mut seen = BTreeSet::new();
     if !attrs.iter().all(|a| seen.insert(a.oid)) {
         return Err(TsaError::SignedAttribute("an attribute type appears twice"));
@@ -558,13 +686,15 @@ fn check_signed_attributes(
             .ok_or(TsaError::SigningCertificateMismatch("no ESSCertIDv2"))?;
         let hash = match &first.hash_algorithm {
             None => HashAlgorithm::Sha256,
-            Some(alg) if alg.oid == oid::SHA256 => {
+            Some(alg) => match digest_algorithm(alg)? {
                 // DER omits a value equal to its DEFAULT.
-                return Err(TsaError::NotCanonical(
-                    "ESSCertIDv2 (explicit default SHA-256)",
-                ));
-            }
-            Some(alg) => digest_algorithm(alg)?,
+                HashAlgorithm::Sha256 => {
+                    return Err(TsaError::NotCanonical(
+                        "ESSCertIDv2 (explicit default SHA-256)",
+                    ));
+                }
+                other => other,
+            },
         };
         if first.cert_hash.as_bytes() != hash.digest(cert_der).as_slice() {
             return Err(TsaError::SigningCertificateMismatch("ESSCertIDv2 hash"));

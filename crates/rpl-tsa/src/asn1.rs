@@ -1,48 +1,17 @@
 //! The RFC 3161, RFC 5035 and RFC 5816 ASN.1 structures the verifier needs, with `der` derives.
 //!
-//! CMS itself (RFC 5652) comes from the `cms` crate. Everything here is decoded strictly and then
+//! The CMS structures (RFC 5652) are in [`crate::cms`]. Everything here is decoded strictly and then
 //! re-encoded and compared with the input, so a value that isn't canonical DER is rejected even
 //! where the decoder alone would tolerate it.
 
-use cms::cert::CertificateChoices;
-use cms::content_info::CmsVersion;
-use cms::revocation::RevocationInfoChoices;
-use cms::signed_data::{DigestAlgorithmIdentifiers, EncapsulatedContentInfo, SignerInfos};
 use der::asn1::{Any, BitString, Int, ObjectIdentifier, OctetString};
 use der::{DecodeValue, EncodeValue, FixedTag, Header, Length, Reader, Sequence, Tag, Writer};
 use spki::AlgorithmIdentifierOwned;
 use x509_cert::ext::pkix::name::{GeneralName, GeneralNames};
 use x509_cert::serial_number::SerialNumber;
 
-/// CMS `SignedData` (RFC 5652 §5.1), as `cms` defines it except that `certificates` keeps its
-/// transmitted order.
-///
-/// ```text
-/// SignedData ::= SEQUENCE {
-///    version CMSVersion,
-///    digestAlgorithms SET OF DigestAlgorithmIdentifier,
-///    encapContentInfo EncapsulatedContentInfo,
-///    certificates [0] IMPLICIT CertificateSet OPTIONAL,
-///    crls [1] IMPLICIT RevocationInfoChoices OPTIONAL,
-///    signerInfos SignerInfos }
-/// ```
-///
-/// DER sorts a SET OF, but most public authorities send their certificates in chain order (8 of
-/// the 11 tokens in `tests/fixtures/public`). The certificates aren't signed (the signer's is
-/// bound by the `signingCertificate` attribute and the pin), so their order is tolerated: they
-/// decode as a SEQUENCE OF under the same tag, which keeps the strict re-encoding check exact
-/// for everything else.
-#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
-pub(crate) struct SignedData {
-    pub version: CmsVersion,
-    pub digest_algorithms: DigestAlgorithmIdentifiers,
-    pub encap_content_info: EncapsulatedContentInfo,
-    #[asn1(context_specific = "0", tag_mode = "IMPLICIT", optional = "true")]
-    pub certificates: Option<Vec<CertificateChoices>>,
-    #[asn1(context_specific = "1", tag_mode = "IMPLICIT", optional = "true")]
-    pub crls: Option<RevocationInfoChoices>,
-    pub signer_infos: SignerInfos,
-}
+use crate::cms::Bounded;
+use crate::limits;
 
 /// `MessageImprint ::= SEQUENCE { hashAlgorithm AlgorithmIdentifier, hashedMessage OCTET STRING }`
 /// (RFC 3161 §2.4.1).
@@ -92,7 +61,7 @@ pub(crate) struct TimeStampReq {
 pub(crate) struct PkiStatusInfo {
     pub status: Int,
     #[asn1(optional = "true")]
-    pub status_string: Option<Vec<String>>,
+    pub status_string: Option<Bounded<String, { limits::MAX_STATUS_STRINGS }, false>>,
     #[asn1(optional = "true")]
     pub fail_info: Option<BitString>,
 }
@@ -183,7 +152,7 @@ pub(crate) struct TstInfo {
     #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
     pub tsa: Option<GeneralName>,
     #[asn1(context_specific = "1", tag_mode = "IMPLICIT", optional = "true")]
-    pub extensions: Option<Vec<TstExtension>>,
+    pub extensions: Option<Bounded<TstExtension, { limits::MAX_TST_EXTENSIONS }, false>>,
 }
 
 /// An X.509 `Extension` inside a `TSTInfo`, with `critical` kept as encoded.
@@ -227,9 +196,9 @@ pub(crate) struct EssCertId {
 /// PolicyInformation OPTIONAL }` (RFC 2634 §5.4).
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub(crate) struct SigningCertificate {
-    pub certs: Vec<EssCertId>,
+    pub certs: Bounded<EssCertId, { limits::MAX_ESS_CERT_IDS }, false>,
     #[asn1(optional = "true")]
-    pub policies: Option<Vec<Any>>,
+    pub policies: Option<Bounded<Any, { limits::MAX_ESS_CERT_IDS }, false>>,
 }
 
 /// `ESSCertIDv2` (RFC 5035 §4).
@@ -256,9 +225,9 @@ pub(crate) struct EssCertIdV2 {
 /// PolicyInformation OPTIONAL }` (RFC 5035 §3).
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub(crate) struct SigningCertificateV2 {
-    pub certs: Vec<EssCertIdV2>,
+    pub certs: Bounded<EssCertIdV2, { limits::MAX_ESS_CERT_IDS }, false>,
     #[asn1(optional = "true")]
-    pub policies: Option<Vec<Any>>,
+    pub policies: Option<Bounded<Any, { limits::MAX_ESS_CERT_IDS }, false>>,
 }
 
 /// `CMSAlgorithmProtection` (RFC 6211 §2).

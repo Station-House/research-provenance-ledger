@@ -67,6 +67,25 @@ pub enum TsaError {
         /// The decoder's message.
         detail: String,
     },
+    /// An input is longer than its limit (see [`crate::limits`]); checked before decoding.
+    #[error("{what} is {len} bytes, more than the limit of {max}")]
+    TooLarge {
+        /// The input.
+        what: &'static str,
+        /// Its length in bytes.
+        len: usize,
+        /// The limit.
+        max: usize,
+    },
+    /// A collection inside the named structure (or the list of tokens or certificates passed
+    /// in) has more elements than its limit (see [`crate::limits`]).
+    #[error("too many elements in {0}")]
+    TooMany(&'static str),
+    /// The authority list is invalid: empty pins, more than
+    /// [`crate::limits::MAX_PINS_PER_AUTHORITY`] pins for one name, more than
+    /// [`crate::limits::MAX_AUTHORITIES`] entries, or one pin listed under two names.
+    #[error("invalid authority list: {0}")]
+    InvalidAuthorities(&'static str),
     /// The input has bytes after the end of its outer DER value.
     #[error("{0} has trailing bytes")]
     TrailingBytes(&'static str),
@@ -194,6 +213,11 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 pub(crate) fn malformed(what: &'static str) -> impl FnOnce(der::Error) -> TsaError {
     move |e| match e.kind() {
         der::ErrorKind::TrailingData { .. } => TsaError::TrailingBytes(what),
+        // Raised by `cms::Bounded`: a collection over its limit, or a SET OF out of DER order.
+        der::ErrorKind::Overlength => TsaError::TooMany(what),
+        der::ErrorKind::SetOrdering | der::ErrorKind::Noncanonical { .. } => {
+            TsaError::NotCanonical(what)
+        }
         _ => TsaError::Malformed {
             what,
             detail: e.to_string(),

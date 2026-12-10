@@ -50,6 +50,10 @@ pub(crate) mod oid {
 /// The smallest RSA modulus D51 allows, in bits.
 pub const MIN_RSA_BITS: u32 = 3072;
 
+/// The largest RSA modulus accepted, in bits: the `rsa` crate's own ceiling, which also bounds
+/// the cost of a verification. A larger key is [`TsaError::Malformed`].
+pub const MAX_RSA_BITS: u32 = 8192;
+
 /// A SHA-2 digest the verifier accepts.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -195,12 +199,16 @@ fn key_bits(spki: &SubjectPublicKeyInfoOwned) -> Result<&[u8], TsaError> {
 }
 
 /// Classifies the certificate's key against D51, rejecting anything else.
+///
+/// RSA keys must be `rsaEncryption` keys; an `id-RSASSA-PSS` `SubjectPublicKeyInfo` (RFC 4055
+/// §1.2) is rejected as [`Disallowed::KeyAlgorithm`] (fail closed: no public authority uses one).
+/// An `rsaEncryption` key may still sign with PSS.
 pub(crate) fn signer_key(spki: &SubjectPublicKeyInfoOwned) -> Result<SignerKey, TsaError> {
     match spki.algorithm.oid {
         oid::RSA_ENCRYPTION => {
             if !params_absent_or_null(&spki.algorithm) {
                 return Err(TsaError::AlgorithmMismatch(
-                    "rsaEncryption key parameters must be NULL",
+                    "rsaEncryption key parameters must be absent or NULL",
                 ));
             }
             let pkcs1 = rsa::pkcs1::RsaPublicKey::<UintRef<'_>>::from_der(key_bits(spki)?)
@@ -281,7 +289,7 @@ pub(crate) fn signature_algorithm(
         (SignerKey::Rsa(_, bits), oid::RSA_ENCRYPTION) => {
             if !params_absent_or_null(sig_alg) {
                 return Err(TsaError::AlgorithmMismatch(
-                    "rsaEncryption parameters must be NULL",
+                    "rsaEncryption parameters must be absent or NULL",
                 ));
             }
             Ok(SignatureAlgorithm::RsaPkcs1v15 {
@@ -295,7 +303,7 @@ pub(crate) fn signature_algorithm(
         ) => {
             if !params_absent_or_null(sig_alg) {
                 return Err(TsaError::AlgorithmMismatch(
-                    "PKCS#1 v1.5 parameters must be NULL",
+                    "PKCS#1 v1.5 parameters must be absent or NULL",
                 ));
             }
             let hash = match o {
@@ -392,10 +400,27 @@ fn pss_params(sig_alg: &AlgorithmIdentifierOwned) -> Result<(HashAlgorithm, u32)
             Disallowed::PssParameters("MGF1 digest differs from the signature digest").into(),
         );
     }
-    if p.trailer_field.is_some_and(|t| t != 1) {
-        return Err(Disallowed::PssParameters("trailer field is not 1").into());
+    // DER omits a value equal to its DEFAULT, so explicit 20 and 1 are not canonical.
+    match p.trailer_field {
+        None => {}
+        Some(1) => {
+            return Err(TsaError::NotCanonical(
+                "RSASSA-PSS-params (explicit default trailerField)",
+            ));
+        }
+        Some(_) => return Err(Disallowed::PssParameters("trailer field is not 1").into()),
     }
-    let salt_len = p.salt_length.unwrap_or(20);
+    // Any salt length RFC 4055 allows is accepted, 0 included: PSS security against forgery
+    // doesn't rest on the salt.
+    let salt_len = match p.salt_length {
+        None => 20,
+        Some(20) => {
+            return Err(TsaError::NotCanonical(
+                "RSASSA-PSS-params (explicit default saltLength)",
+            ));
+        }
+        Some(n) => n,
+    };
     Ok((hash, salt_len))
 }
 
