@@ -92,8 +92,8 @@ impl Default for AuditBounds {
     fn default() -> Self {
         Self {
             max_entries: 4096,
-            max_seal_records: 16,
-            max_tile_fetches: 64,
+            max_seal_records: 64,
+            max_tile_fetches: 128,
         }
     }
 }

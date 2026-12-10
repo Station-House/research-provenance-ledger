@@ -83,8 +83,8 @@ cat >.dev/config.json <<JSON
     "state_prefix": "rpl-publisher/",
     "audit": {
         "max_entries": 4096,
-        "max_seal_records": 16,
-        "max_tile_fetches": 64,
+        "max_seal_records": 64,
+        "max_tile_fetches": 128,
         "alert_after_hours": 168
     },
     "alert_after_failures": 3,

@@ -183,8 +183,10 @@ twice), verifies at most `audit.max_seal_records` seal records, and stops after 
 `scan-state`. A cycle's target is pinned to the saved state's head when it starts, so a busy log
 can't starve it; each step proves that the log extends the target and the audit's own progress,
 and any fork or scan alarm latches at once. At the target the counted seals below it must equal
-the saved state's, or the run latches (`the rolling audit disagrees`). With the defaults a cycle
-reads about 590 000 entries a day. A cycle running longer than `audit.alert_after_hours` (168)
+the saved state's, or the run latches (`the rolling audit disagrees`). With the defaults (4096 entries,
+64 seal records, 128 fetches) a step reads at most 16 bundles, so a cycle reads up to about 590 000
+entries a day; on a slow log where half the entries are seal records, the 64-record bound binds
+and a cycle reads about 18 000 entries a day. A cycle running longer than `audit.alert_after_hours` (168)
 pages on every trigger; an audit state that can't be read pages and skips the step; one that
 doesn't decode pages and restarts the cycle.
 
@@ -210,8 +212,8 @@ of one environment are built against the same genesis.
     "state_prefix": "rpl-publisher/",
     "audit": {                                     // the rolling audit, per step
         "max_entries": 4096,                       // a multiple of 256
-        "max_seal_records": 16,
-        "max_tile_fetches": 64,
+        "max_seal_records": 64,
+        "max_tile_fetches": 128,
         "alert_after_hours": 168                   // page when a cycle runs longer
     },
     "alert_after_failures": 3,

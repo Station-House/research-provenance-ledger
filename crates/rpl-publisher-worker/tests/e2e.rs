@@ -338,10 +338,10 @@ async fn publisher_worker_end_to_end() {
     // 4. A forbidden commit: someone with the push token deletes the first entry. A safety
     //    stop, the latch set, nothing written, no authority asked.
     let first_path = format!("checkpoints/{:020}", first.checkpoint().size);
-    let first_note = fake
-        .lock()
-        .file_at(&fake.lock().tip(BRANCH), &first_path)
-        .unwrap();
+    let first_note = {
+        let r = fake.lock();
+        r.file_at(&r.tip(BRANCH), &first_path).unwrap()
+    };
     let deleted = fake.lock().foreign_commit(BRANCH, &[(&first_path, None)]);
     add_entry(&client, &base, &policy, "third").await;
     let asked = fake.lock().tsa_requests;
