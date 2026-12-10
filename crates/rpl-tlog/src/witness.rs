@@ -332,6 +332,71 @@ impl WitnessPolicy {
         self.witness_names.len()
     }
 
+    /// SHA-256 of every parameter of this policy that a verdict reads (opening a checkpoint,
+    /// and judging and attesting a seal record): a saved seal scan state records it, and a scan
+    /// is resumed only under a policy with the same digest
+    /// ([`crate::SealScanner::resume`]).
+    ///
+    /// The hashed bytes, with `u16`, `u32` and `u64` big-endian and `field(x)` the `u64` length
+    /// of `x` followed by `x`:
+    ///
+    /// ```text
+    /// "rpl-witness-policy-digest/v1\n"
+    /// field(context prefix) field(key-ID domain) field(origin) genesis pin (32 bytes)
+    /// u8 bootstrap phase (0 unattested, 1 timestamp authority, 2 witnessed)
+    /// u64 log keys, then per log key in signed-note key-ID order:
+    ///     u16 algorithm code, field(public key)
+    /// u64 witnesses, then per witness in (name, key ID) order: field(name), u32 key ID
+    /// u64 k
+    /// u64 timestamp authorities, then per authority in the policy's order:
+    ///     field(name), u64 pins, each pin (32 bytes) in order
+    /// u16 k_tsa
+    /// ```
+    ///
+    /// A witness is hashed by its name and signed-note key ID, not its key bytes, which the
+    /// policy doesn't keep. A policy in the timestamp-authority phase, the only one a seal scan
+    /// runs under, has no witnesses (`k = 0`).
+    #[must_use]
+    pub fn policy_digest(&self) -> Hash {
+        use sha2::{Digest, Sha256};
+        fn field(h: &mut Sha256, x: &[u8]) {
+            h.update((x.len() as u64).to_be_bytes());
+            h.update(x);
+        }
+        let mut h = Sha256::new();
+        h.update(b"rpl-witness-policy-digest/v1\n");
+        field(&mut h, self.binding.ctx_prefix());
+        field(&mut h, self.binding.key_id_domain());
+        field(&mut h, self.binding.origin().as_bytes());
+        h.update(self.binding.genesis_pin().0);
+        h.update([match self.bootstrap {
+            BootstrapPhase::Unattested => 0u8,
+            BootstrapPhase::TimestampAuthority => 1,
+            BootstrapPhase::Witnessed => 2,
+        }]);
+        h.update((self.log_checkpoint.len() as u64).to_be_bytes());
+        for v in self.log_checkpoint.values() {
+            h.update(v.public_key().algorithm().code().to_be_bytes());
+            field(&mut h, v.public_key().as_bytes());
+        }
+        h.update((self.witness_verifiers.len() as u64).to_be_bytes());
+        for (name, id) in self.witness_verifiers.keys() {
+            field(&mut h, name.as_str().as_bytes());
+            h.update(id.to_be_bytes());
+        }
+        h.update((self.k as u64).to_be_bytes());
+        h.update((self.timestamp_authorities.len() as u64).to_be_bytes());
+        for a in &self.timestamp_authorities {
+            field(&mut h, a.name.as_bytes());
+            h.update((a.pins.len() as u64).to_be_bytes());
+            for pin in &a.pins {
+                h.update(pin);
+            }
+        }
+        h.update(self.k_tsa.to_be_bytes());
+        Hash(h.finalize().into())
+    }
+
     fn is_listed_name(&self, name: &KeyName) -> bool {
         name.as_str() == self.origin || self.witness_names.contains(name.as_str())
     }

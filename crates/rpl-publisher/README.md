@@ -8,7 +8,8 @@ The Research Provenance Ledger's **seal publisher** for the timestamp-authority 
    (a consistency proof from the log's tiles);
 2. scans every entry of `S` with `rpl-tlog`'s `SealScanner` (any alarm stops the run) and finds
    the latest counted seal: from leaf 0, or, with a saved scan state (`--state`), resumed from
-   the last run's scan, reading only the entries after it (below);
+   the last saved scan, reading only the entries after it (below); with a store, the state at
+   `H` is saved once the scan reaches it clean;
 3. mirrors `S` first if the mirror doesn't yet cover that seal's record (a run that stopped
    after appending a record is completed here);
 4. stops (`idle`) unless some entry at or above the latest counted seal's size isn't itself a
@@ -34,24 +35,32 @@ A seal scan must read every entry of the log, from the genesis, to know which se
 (SPEC §7.2, D59). Without saved state each run reads the whole log once (the scan of `M` resumes
 the run's own scan of `S`), so the cost grows with the log. `seal_once_with_state` (the CLI's
 `seal-once --state <file>`) keeps the scan's progress between runs in a `ScanStateStore`
-(`rpl-tlog`'s `SealScanState`, `rpl-seal-scan-state/v1`: the log's binding, the verifier's
-versions, the checkpoint scanned, the floor and each counted seal's size and leaf index), so a
+(`rpl-tlog`'s `SealScanState`, `rpl-seal-scan-state/v1`: the verifier's versions, the policy's
+digest, the log's binding, the checkpoint scanned, the floor and each counted seal's size and
+leaf index), so a
 run reads only the entries appended since the last, plus the bundle holding the latest seal
 record, which it re-verifies:
 
 - the resumed scan has **exactly the verdicts of a scan from leaf 0** (`rpl-tlog` checks this at
   every split point of its test logs): a verdict depends only on the floor and the counted sizes,
   which the state carries, and the log's own roots, proven against the new checkpoint;
-- the state is saved at the end of a run that hit no safety stop, for the newest checkpoint the
-  run scanned and proved consistent (`M` after a seal, else `S`); **never after an alarm** (a log
-  with an alarm is scanned in full every run); a failed save is a warning;
-- no state, a load failure, an undecodable state, a state of another log or another verifier
-  (`rpl-tlog` or `rpl-tsa` upgraded), or a latest seal that doesn't re-verify: a scan from leaf 0,
-  reported on stderr (`scan state: not used (...); full scan`), never an alarm (the store is the
-  publisher's own);
-- a log checkpoint that doesn't extend the saved head (a fork, or a rollback below it) is a
-  **safety stop** (exit 4), never a fallback: the saved head is a checkpoint the log signed and an
-  earlier run verified.
+- a state is saved **only for a checkpoint the mirror holds**, from a complete scan of it with
+  no alarm: the mirror's head `H` once the scan reaches it clean (before any token is fetched),
+  `S` once a catch-up has mirrored it, and `M` once it is mirrored. Nothing past an error or an
+  alarm is ever saved: a token failure, a refused seal, an alarm in the scan of `M` or a mirror
+  failure leaves the state at `H`, and a log with an alarm before `H` is scanned in full every
+  run. With an empty mirror nothing is saved until the first checkpoint is mirrored. A failed
+  save is a warning;
+- no state, a load failure, an undecodable state, a state of another log, another verifier
+  (`rpl-tlog` or `rpl-tsa` upgraded) or another policy (other keys, authorities, pins or
+  `k_tsa`), a state above the mirror's head or with an empty mirror, or a latest seal that
+  doesn't re-verify: a scan from leaf 0, reported on stderr (`scan state: not used (...); full
+  scan`), never an alarm (the store is the publisher's own);
+- a log checkpoint that doesn't extend the saved head is a **safety stop** (exit 4), never a
+  fallback: the saved head is a checkpoint the log signed, an earlier run verified and the
+  mirror held. Since it is at most the mirror's head, which the log must extend anyway, a stale
+  checkpoint read behaves exactly as without state (a rollback against the mirror only if it is
+  below the mirror's head).
 
 The state file is trusted like the configuration: whoever can rewrite it can make a resumed scan
 count what a full scan wouldn't. Keep it where only the publisher writes. `check-mirror` never
@@ -101,9 +110,10 @@ I/O through traits:
 The library depends on no runtime, network stack or filesystem and builds for
 `wasm32-unknown-unknown` (`cargo build --target wasm32-unknown-unknown -p rpl-publisher --lib`).
 The `native` feature adds `native::ReqwestHttp` (rustls, no redirects, hard size caps),
-`native::TokioClock`, the directory-backed `DirMirror`, and the CLI. A Worker host would
-implement the four traits over `fetch`, `Date.now`/`scheduler.wait`, `crypto.getRandomValues` and
-R2; none of that is built here.
+`native::TokioClock`, the directory-backed `DirMirror`, the file-backed `FileScanState`, and the
+CLI. A Worker host would implement the four required traits (plus, optionally,
+`ScanStateStore`) over `fetch`, `Date.now`/`scheduler.wait`, `crypto.getRandomValues` and R2;
+none of that is built here.
 
 ## The CLI (`native`)
 
@@ -254,11 +264,18 @@ detect a rewrite of what they pinned, nothing more.
   failing entropy source.
 - `tests/scan_state.rs`: `seal_once_with_state` step by step against `seal_once` on an identical
   log: the same outcomes and mirror, the saved state always that of a scan from leaf 0 of the
-  newest head, and resumed runs never reading an entry bundle below the saved head and the latest
-  seal (counted on the mock's tile fetches); a fork, a rollback and a tampered saved root stop
-  (safety); nothing saved after an alarm; an undecodable state, a load failure, another log's or
-  another verifier's state, and a latest seal that doesn't re-verify mean a full scan; a failed
-  save is reported, not fatal.
+  mirror's head, and resumed runs never reading an entry bundle below the saved head and the
+  latest seal (counted on the mock's tile fetches). Nothing saved past `H` on a token failure, a
+  refused seal, a mirror failure at step 8 (and the next run catches up, `CaughtUp`, as without
+  state) or an alarm at step 7; an idle run saves at `H`; the floor recovery resumes. A saved
+  head on another branch than the mirror and a tampered saved root stop (safety); a stale
+  checkpoint below `H` is a rollback and one at `H` is idle, as without state; a tampered tile on
+  the resumed path is `TileRead`, never a fork; nothing saved after an alarm; an undecodable
+  state, a load failure, another log's, verifier's or policy's state, one above the mirror's head
+  or with an empty mirror, and a latest seal that doesn't re-verify mean a full scan; a failed
+  save is reported, not fatal. `src/file_state.rs`'s unit tests: a missing file, a round trip,
+  no temporary file left, an oversized file, a missing directory, a path naming no file, and a
+  temporary file the save didn't create is left alone.
 - `tests/tile_auth.rs`: a tampered tile in the head proof (`TileRead`, exit 2, never a fork; the
   next run seals), a fork with intact and with tampered tiles, `check-mirror` over a tampered
   tile. `src/log.rs`'s unit test: the same tampered tile is `TileRead` in each of

@@ -1648,6 +1648,7 @@ dependencies = [
 name = "rpl-publisher"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
  "der",
  "fs4",
  "futures-util",

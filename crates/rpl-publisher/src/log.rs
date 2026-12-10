@@ -244,10 +244,10 @@ impl<'a, H: Http, C: Clock> LogClient<'a, H, C> {
     ///
     /// # Errors
     ///
-    /// [`PublishError::ScanStateFork`] if `cp` doesn't extend the saved head (a safety stop);
-    /// [`PublishError::Scan`] with [`SealError::ScanStateMismatch`] if the state is another
-    /// log's or another verifier's (the caller scans from leaf 0); otherwise as
-    /// [`LogClient::scan`].
+    /// [`PublishError::ScanStateFork`] if `proof` doesn't prove that `cp` extends the saved head
+    /// (a safety stop); [`PublishError::Scan`] with [`SealError::ScanStateMismatch`] or
+    /// [`SealError::ScanStatePolicyMismatch`] if the state is another log's, verifier's or
+    /// policy's (the caller scans from leaf 0); otherwise as [`LogClient::scan`].
     pub(crate) async fn scan_from(
         &self,
         state: &SealScanState,
@@ -257,8 +257,11 @@ impl<'a, H: Http, C: Clock> LogClient<'a, H, C> {
     ) -> Result<SealScanner<'a>, PublishError> {
         let (from, size) = (state.head().size, cp.checkpoint().size);
         if from < size {
-            self.fetch_tiles(set, entry_tiles(from..size, size).map_err(tile_error)?)
-                .await?;
+            self.fetch_tiles(
+                set,
+                entry_tiles(from..size, size).map_err(PublishError::Tiles)?,
+            )
+            .await?;
         }
         self.scan_rounds(set, |policy, set| {
             SealScanner::scan_tiles_from(policy, state, cp, proof, set)
@@ -287,6 +290,47 @@ impl<'a, H: Http, C: Clock> LogClient<'a, H, C> {
                 Err(ScanError::Seal(SealError::ResumeInconsistent { saved, new })) => {
                     return Err(PublishError::ScanStateFork { saved, served: new });
                 }
+                Err(ScanError::Seal(e)) => return Err(PublishError::Scan(e)),
+                Err(e) => return Err(PublishError::ScanFailed(e.to_string())),
+            }
+        }
+        Err(PublishError::ScanFailed("too many tile rounds".into()))
+    }
+
+    /// Fetches the entry bundles (and their hash tiles) of `scan`'s trusted checkpoint for the
+    /// entries [`SealScanner::observed`]`..end`, then reads them into `scan`
+    /// ([`SealScanner::scan_tiles_to`]), fetching each further tile it asks for (at most
+    /// [`MAX_SCAN_ROUNDS`] times, never one it already holds). Each round goes on from the
+    /// entry that asked.
+    ///
+    /// # Errors
+    ///
+    /// As [`LogClient::scan`]: a tile that doesn't authenticate is
+    /// [`PublishError::TileRead`].
+    pub(crate) async fn scan_to(
+        &self,
+        scan: &mut SealScanner<'a>,
+        end: u64,
+        set: &mut TileSet,
+    ) -> Result<(), PublishError> {
+        let (from, size) = (scan.observed(), scan.head().size);
+        if from < end && end <= size {
+            self.fetch_tiles(
+                set,
+                entry_tiles(from..end, size).map_err(PublishError::Tiles)?,
+            )
+            .await?;
+        }
+        for _ in 0..MAX_SCAN_ROUNDS {
+            match scan.scan_tiles_to(set, end) {
+                Ok(()) => return Ok(()),
+                Err(ScanError::Tile(TileError::MissingTile(path))) => {
+                    if set.contains(&path) {
+                        return Err(PublishError::Tiles(TileError::MissingTile(path)));
+                    }
+                    self.fetch_tiles(set, vec![path]).await?;
+                }
+                Err(ScanError::Tile(e)) => return Err(tile_error(e)),
                 Err(ScanError::Seal(e)) => return Err(PublishError::Scan(e)),
                 Err(e) => return Err(PublishError::ScanFailed(e.to_string())),
             }

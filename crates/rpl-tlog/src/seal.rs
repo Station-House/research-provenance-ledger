@@ -180,7 +180,7 @@
 //! [`SealError::TooLarge`] before signing, and the sequencer refuses one over its own
 //! `max_entry_size`.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Bound};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use rpl_sig::{Algorithm, rand_core::CryptoRng};
@@ -196,7 +196,7 @@ use crate::{
     checkpoint::{Checkpoint, verify_extends},
     composite::{LogBinding, LogSigner, MAX_BODY_LEN, SignatureKind},
     genesis::{BootstrapPhase, MAX_PROOF_LEN},
-    scan_state::{SealScanState, scan_state_verifier},
+    scan_state::{MAX_BINDING_FIELD_LEN, SealScanState, scan_state_verifier},
     tiles::{TileError, TileSet},
     time::AttestedTimes,
     witness::{CosignedCheckpoint, WitnessPolicy},
@@ -409,6 +409,16 @@ pub enum SealError {
     /// leaf 0).
     #[error("the saved seal scan state is for another {0}")]
     ScanStateMismatch(&'static str),
+    /// A saved scan state was reached under a policy with another digest
+    /// ([`WitnessPolicy::policy_digest`]: other log keys, timestamp authorities, pins, `k_tsa`
+    /// or phase): it is not resumed (the caller scans from leaf 0).
+    #[error("the saved seal scan state was reached under another policy")]
+    ScanStatePolicyMismatch,
+    /// [`SealScanner::state`] under a binding whose field (named) is longer than
+    /// [`crate::scan_state::MAX_BINDING_FIELD_LEN`]: its state wouldn't decode, so none is
+    /// exported.
+    #[error("the scan state can't be encoded: the {0} is too long")]
+    UnencodableScanState(&'static str),
     /// The trusted checkpoint doesn't extend the saved scan's head (no consistency proof from
     /// the saved head, a smaller size, or another root at the same size): a fork or a rollback
     /// of the log. A safety event, never a reason to fall back to a full scan.
@@ -1167,6 +1177,16 @@ fn trusted_head<'a>(
     Ok(mirrored.checkpoint())
 }
 
+/// `consistency` proves that `new` extends `old`: within [`MAX_PROOF_LEN`], and empty when
+/// there is nothing to prove (equal sizes, or an empty `old`), whatever
+/// [`verify_extends`] makes of extra hashes.
+fn extends(old: &Checkpoint, new: &Checkpoint, consistency: &[Hash]) -> bool {
+    if (old.size == new.size || old.size == 0) && !consistency.is_empty() {
+        return false;
+    }
+    consistency.len() <= MAX_PROOF_LEN && verify_extends(old, new, consistency)
+}
+
 /// Leaf 0 is the log's genesis (SPEC §7.8).
 fn check_genesis(policy: &WitnessPolicy, entry: &[u8]) -> Result<(), SealError> {
     if record_hash(entry) == *policy.genesis_pin() {
@@ -1796,8 +1816,8 @@ impl<'p> SealScanner<'p> {
         index: LeafIndex,
     ) -> Result<Option<&SealAttestedCheckpoint>, SealError> {
         self.counted_at
-            .iter()
-            .find(|(size, _)| index < **size)
+            .range((Bound::Excluded(index), Bound::Unbounded))
+            .next()
             .map(|(&size, &i)| self.held(size, i))
             .transpose()
     }
@@ -1850,14 +1870,17 @@ impl<'p> SealScanner<'p> {
     }
 
     /// The scan's progress, to resume from later ([`SealScanner::resume`]): the log's binding,
-    /// the verifier ([`crate::scan_state::scan_state_verifier`]), the trusted checkpoint, the
-    /// floor and every counted seal's size and leaf index.
+    /// the verifier ([`crate::scan_state::scan_state_verifier`]), the policy's digest
+    /// ([`WitnessPolicy::policy_digest`]), the trusted checkpoint, the floor and every counted
+    /// seal's size and leaf index.
     ///
     /// # Errors
     ///
     /// [`SealError::ScanAlarmed`] if the scan raised any alarm (a resumed scan must never
     /// forget one: such a log gets a full scan); [`SealError::ScanIncomplete`] unless the scan
-    /// has read every entry of its trusted checkpoint (`observed() = size(M)`).
+    /// has read every entry of its trusted checkpoint (`observed() = size(M)`);
+    /// [`SealError::UnencodableScanState`] if a field of the binding is longer than
+    /// [`MAX_BINDING_FIELD_LEN`], so that every exported state decodes.
     pub fn state(&self) -> Result<SealScanState, SealError> {
         if !self.alarms.is_empty() {
             return Err(SealError::ScanAlarmed {
@@ -1870,13 +1893,67 @@ impl<'p> SealScanner<'p> {
                 size: self.head.size,
             });
         }
+        self.export(self.head.clone())
+    }
+
+    /// The state with head `head` (already checked against the scan): refused if the binding
+    /// can't round-trip through the encoding.
+    fn export(&self, head: Checkpoint) -> Result<SealScanState, SealError> {
+        let binding = self.policy.binding();
+        for (what, len) in [
+            ("context prefix", binding.ctx_prefix().len()),
+            ("key-ID domain", binding.key_id_domain().len()),
+            ("origin", binding.origin().len()),
+        ] {
+            if len > MAX_BINDING_FIELD_LEN {
+                return Err(SealError::UnencodableScanState(what));
+            }
+        }
         Ok(SealScanState {
-            binding: self.policy.binding().clone(),
+            binding: binding.clone(),
             verifier: scan_state_verifier(),
-            head: self.head.clone(),
+            policy: self.policy.policy_digest().0,
+            head,
             floor: self.floor,
             counted_at: self.counted_at.clone(),
         })
+    }
+
+    /// The state of this scan at `earlier`, a checkpoint its trusted checkpoint `M` extends
+    /// (`consistency` is the proof from `earlier` to `M`), once the scan has read exactly
+    /// `earlier`'s entries (`observed() = size(earlier)`, [`SealScanner::scan_tiles_to`]). The
+    /// verdict on an entry reads only the log's roots at sizes up to its own index, the same in
+    /// `earlier`'s tree and in `M`'s, so this is the state a complete scan of `earlier` would
+    /// export.
+    ///
+    /// # Errors
+    ///
+    /// As [`SealScanner::state`] ([`SealError::ScanIncomplete`] unless `observed() =
+    /// size(earlier)`), or [`SealError::ResumeInconsistent`] if `consistency` doesn't prove
+    /// that `M` extends `earlier` (the caller's error).
+    pub fn state_at(
+        &self,
+        earlier: &Checkpoint,
+        consistency: &[Hash],
+    ) -> Result<SealScanState, SealError> {
+        if !self.alarms.is_empty() {
+            return Err(SealError::ScanAlarmed {
+                alarms: self.alarms.len(),
+            });
+        }
+        if self.next != earlier.size {
+            return Err(SealError::ScanIncomplete {
+                observed: self.next,
+                size: earlier.size,
+            });
+        }
+        if !extends(earlier, &self.head, consistency) {
+            return Err(SealError::ResumeInconsistent {
+                saved: Box::new(earlier.clone()),
+                new: Box::new(self.head.clone()),
+            });
+        }
+        self.export(earlier.clone())
     }
 
     /// A scanner of the log `policy` describes, resumed from `state` and reading against the
@@ -1891,7 +1968,8 @@ impl<'p> SealScanner<'p> {
     ///
     /// [`SealError::NotTimestampAuthorityPhase`] or [`SealError::BindingMismatch`] as
     /// [`SealScanner::new`]; [`SealError::ScanStateMismatch`] if `state` is another log's or
-    /// another verifier's (scan from leaf 0 instead); [`SealError::ResumeInconsistent`] if
+    /// another verifier's, or [`SealError::ScanStatePolicyMismatch`] if it was reached under
+    /// a policy with another digest (scan from leaf 0 instead); [`SealError::ResumeInconsistent`] if
     /// `consistency` doesn't prove that `mirrored` extends the saved head (a fork or a
     /// rollback, if the proof came from the log's own tiles: a safety event, not a reason to
     /// scan from leaf 0).
@@ -1908,7 +1986,10 @@ impl<'p> SealScanner<'p> {
         if state.verifier != scan_state_verifier() {
             return Err(SealError::ScanStateMismatch("verifier"));
         }
-        if consistency.len() > MAX_PROOF_LEN || !verify_extends(&state.head, &head, consistency) {
+        if state.policy != policy.policy_digest().0 {
+            return Err(SealError::ScanStatePolicyMismatch);
+        }
+        if !extends(&state.head, &head, consistency) {
             return Err(SealError::ResumeInconsistent {
                 saved: Box::new(state.head.clone()),
                 new: Box::new(head),
@@ -1977,23 +2058,57 @@ impl<'p> SealScanner<'p> {
         Ok(scanner)
     }
 
-    /// Reads the entries `observed()..size(M)` from `tiles` and judges them: leaf 0 must be the
-    /// genesis, and every seal record is judged with the log's root from the hash tiles.
+    /// Reads the entries `observed()..size(M)` from `tiles` and judges them.
     fn scan_rest(&mut self, tiles: &TileSet) -> Result<(), ScanError> {
-        let head = self.head.clone();
+        self.scan_tiles_to(tiles, self.head.size)
+    }
+
+    /// Reads the entries `observed()..end` of the trusted checkpoint `M` from `tiles`, checked
+    /// against `M`'s root, and judges them as [`SealScanner::scan_tiles`] does: leaf 0 must be
+    /// the genesis, and every seal record is judged with the log's root from `M`'s hash tiles.
+    /// Each entry is observed in turn, so after an error the scanner has observed exactly the
+    /// entries before the one that failed, and a call after fetching the missing tile goes on
+    /// from there. `end = observed()` reads nothing.
+    ///
+    /// With `end < size(M)`, the scanner can then export the state of the earlier checkpoint of
+    /// size `end` ([`SealScanner::state_at`]) and go on to `size(M)`, all from `M`'s tiles.
+    ///
+    /// # Errors
+    ///
+    /// [`ScanError::Seal`] with [`SealError::OutOfOrder`] if `end < observed()`,
+    /// [`SealError::NotCovered`] if `end > size(M)`, or [`SealError::GenesisMismatch`] if
+    /// leaf 0 isn't the log's genesis; [`ScanError::Tile`] if a tile is missing or the tiles are
+    /// inconsistent with `M`.
+    pub fn scan_tiles_to(&mut self, tiles: &TileSet, end: u64) -> Result<(), ScanError> {
         let start = self.next;
-        if start >= head.size {
+        if end < start {
+            return Err(SealError::OutOfOrder {
+                leaf_index: end,
+                expected: start,
+            }
+            .into());
+        }
+        if end > self.head.size {
+            return Err(SealError::NotCovered {
+                leaf_index: end - 1,
+                size: self.head.size,
+            }
+            .into());
+        }
+        if start == end {
             return Ok(());
         }
-        let entries = tiles.entries(&head, start..head.size)?;
+        let head = self.head.clone();
+        let entries = tiles.entries(&head, start..end)?;
         for (index, entry) in (start..).zip(&entries) {
             if index == 0 {
                 check_genesis(self.policy, entry)?;
             } else if entry.starts_with(SEAL_RECORD_MAGIC) {
+                // `judge` changes nothing before it fails (only `root_at` can fail it).
                 self.judge(index, entry, |size| tiles.root_at(&head, size))?;
             }
+            self.next = index + 1;
         }
-        self.next = head.size;
         Ok(())
     }
 }

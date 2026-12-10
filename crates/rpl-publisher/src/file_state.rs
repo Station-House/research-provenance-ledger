@@ -73,24 +73,30 @@ impl FileScanState {
             std::process::id(),
             SAVES.fetch_add(1, Ordering::Relaxed)
         ));
-        let tmp = dir.join(tmp_name);
-        let written = (|| {
-            let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-            f.write_all(state)?;
-            f.sync_all()?;
-            drop(f);
-            fs::rename(&tmp, &self.path)
-        })();
-        if let Err(e) = written {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        // The rename is durable once the directory is synced (where a directory can be opened).
-        if let Ok(d) = File::open(&dir) {
-            let _ = d.sync_all();
-        }
-        Ok(())
+        write_atomically(&dir.join(tmp_name), &self.path, &dir, state)
     }
+}
+
+/// Writes `state` to the new file `tmp`, syncs it, renames it over `path` and syncs `dir`. `tmp`
+/// is removed on failure only if this call created it: an existing `tmp` (`create_new` refuses
+/// it) is left alone.
+fn write_atomically(tmp: &Path, path: &Path, dir: &Path, state: &[u8]) -> io::Result<()> {
+    let mut f = OpenOptions::new().write(true).create_new(true).open(tmp)?;
+    let written = (move || {
+        f.write_all(state)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(tmp, path)
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(tmp);
+        return Err(e);
+    }
+    // The rename is durable once the directory is synced (where a directory can be opened).
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
 }
 
 impl ScanStateStore for FileScanState {
@@ -106,5 +112,119 @@ impl ScanStateStore for FileScanState {
 
     fn event(&self, event: &ScanStateEvent) {
         (self.report)(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static DIRS: AtomicU64 = AtomicU64::new(0);
+
+    /// A fresh empty directory under the system's temporary directory, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "rpl-publisher-file-state-{}-{}",
+                std::process::id(),
+                DIRS.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn store(path: impl Into<PathBuf>) -> FileScanState {
+        FileScanState::new(path, |_| {})
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_missing_file_is_nothing_saved() {
+        let dir = TempDir::new();
+        assert_eq!(store(dir.0.join("state")).load_now().unwrap(), None);
+    }
+
+    #[test]
+    fn a_save_loads_back_and_an_overwrite_leaves_no_temporary_file() {
+        let dir = TempDir::new();
+        let s = store(dir.0.join("state"));
+        s.save_now(b"first").unwrap();
+        assert_eq!(s.load_now().unwrap().as_deref(), Some(&b"first"[..]));
+        s.save_now(b"second, longer").unwrap();
+        s.save_now(b"third").unwrap();
+        assert_eq!(s.load_now().unwrap().as_deref(), Some(&b"third"[..]));
+        assert_eq!(entries(&dir.0), ["state"]);
+        assert_eq!(s.path(), dir.0.join("state"));
+    }
+
+    #[test]
+    fn an_oversized_file_is_a_load_error() {
+        let dir = TempDir::new();
+        let path = dir.0.join("state");
+        let f = File::create(&path).unwrap();
+        f.set_len(MAX_STATE_FILE_LEN + 1).unwrap();
+        let err = store(&path).load_now().unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
+        // At the limit it loads.
+        f.set_len(MAX_STATE_FILE_LEN).unwrap();
+        let bytes = store(&path).load_now().unwrap().unwrap();
+        assert_eq!(bytes.len() as u64, MAX_STATE_FILE_LEN);
+    }
+
+    #[test]
+    fn a_missing_directory_is_a_save_error_and_writes_nothing() {
+        let dir = TempDir::new();
+        let s = store(dir.0.join("absent").join("state"));
+        assert_eq!(
+            s.save_now(b"x").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(entries(&dir.0), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_path_naming_no_file_is_a_save_error() {
+        for path in ["/", ".."] {
+            let err = store(path).save_now(b"x").unwrap_err();
+            assert!(err.to_string().contains("names no file"), "{path}: {err}");
+        }
+    }
+
+    /// m3: a temporary file this save didn't create (`create_new` refused it) is left alone.
+    #[test]
+    fn an_existing_temporary_file_is_not_removed() {
+        let dir = TempDir::new();
+        let (tmp, path) = (dir.0.join("state.tmp"), dir.0.join("state"));
+        fs::write(&tmp, b"someone else's").unwrap();
+        let err = write_atomically(&tmp, &path, &dir.0, b"new").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&tmp).unwrap(), b"someone else's");
+        assert!(!path.exists());
+        // A failure after this call created the file removes it: the rename onto a directory.
+        fs::remove_file(&tmp).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("inside"), b"").unwrap();
+        write_atomically(&tmp, &path, &dir.0, b"new").unwrap_err();
+        assert!(!tmp.exists());
     }
 }

@@ -146,10 +146,13 @@ pub enum PublishError {
         new: Box<Checkpoint>,
     },
     /// The log's checkpoint doesn't extend the head of the publisher's saved scan state
-    /// ([`crate::ScanStateStore`]): a checkpoint the log signed earlier and the run verified
-    /// (a fork, or a rollback below it). Never a reason to fall back to a full scan.
+    /// ([`crate::ScanStateStore`]): a checkpoint the log signed earlier, an earlier run
+    /// verified and the mirror held, at most the mirror's head. Proven from tiles authenticated
+    /// against the log's signed root (a tile that doesn't authenticate is
+    /// [`PublishError::TileRead`]): the saved head and the mirror's are on different branches
+    /// of the log, or the state was rewritten. Never a reason to fall back to a full scan.
     #[error(
-        "the log's checkpoint (size {}) doesn't extend the saved scan's head (size {}): a fork or a rollback",
+        "the log's checkpoint (size {}) doesn't extend the saved scan's head (size {}): a fork, or a rewritten state",
         .served.size, .saved.size
     )]
     ScanStateFork {

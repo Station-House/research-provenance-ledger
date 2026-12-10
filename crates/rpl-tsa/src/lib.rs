@@ -83,9 +83,9 @@
 //! tokens supplied out of band must never decide `T_ckpt`, `T_late` or O9a. The `k_tsa` threshold, the median
 //! `T_ckpt` and the latest `T_late` belong to `rpl-tlog`.
 //!
-//! **Status: v0.1.0.** `rpl-tlog` (0.4.1) counts a seal's tokens with [`attestations`], over the
-//! tokens of the seal's seal record in their logged order (D57), and its sequencer checks every
-//! token with [`verify_token`] before appending one.
+//! **Status: v0.1.1** (v0.1.1 adds [`VERSION`]). `rpl-tlog` counts a seal's tokens with
+//! [`attestations`], over the tokens of the seal's seal record in their logged order (D57), and
+//! its sequencer checks every token with [`verify_token`] before appending one.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

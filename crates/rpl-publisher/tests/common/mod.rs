@@ -153,10 +153,26 @@ pub struct LogState {
     /// Append this many ordinary entries before the record (they land between `size(S)` and
     /// the record's index).
     pub entries_before_record: usize,
+    /// Append this entry (once) just before the next seal record, after any racing entries.
+    pub entry_before_record: Option<Vec<u8>>,
     /// After the next seal is appended, corrupt (flip the first byte of) every tile it wrote
     /// that wasn't there before: a party on the path serving bad tiles for `M`. `publish`
     /// restores them.
     pub corrupt_tiles_after_seal: bool,
+}
+
+impl LogState {
+    /// The entries that land between `size(S)` and the seal record
+    /// ([`LogState::entries_before_record`], [`LogState::entry_before_record`]).
+    fn append_racing(&mut self) {
+        for _ in 0..self.entries_before_record {
+            let i = self.log.size();
+            self.log.append(format!("racing entry {i}").as_bytes());
+        }
+        if let Some(e) = self.entry_before_record.take() {
+            self.log.append(&e);
+        }
+    }
 }
 
 /// What the floor refusal's `rpl-seal-floor` header says.
@@ -248,6 +264,7 @@ impl World {
                 corrupt_receipt: false,
                 record_with_fewer_tokens: None,
                 entries_before_record: 0,
+                entry_before_record: None,
                 corrupt_tiles_after_seal: false,
             }),
             tsa: RefCell::new(tsa),
@@ -462,10 +479,7 @@ impl World {
             };
         }
         st.held = Some((st.published, st.hold_polls));
-        for _ in 0..st.entries_before_record {
-            let i = st.log.size();
-            st.log.append(format!("racing entry {i}").as_bytes());
-        }
+        st.append_racing();
         let entry = st
             .append_instead
             .clone()

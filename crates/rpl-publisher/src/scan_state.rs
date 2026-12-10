@@ -15,19 +15,26 @@
 //!
 //! What the publisher does with it ([`crate::seal_once_with_state`]):
 //!
-//! - **No state, a load failure, bytes that don't decode, or a state for another log or another
-//!   verifier:** a scan from leaf 0, as without a store ([`ScanStateEvent::Discarded`] says why).
+//! - **No state, a load failure, bytes that don't decode, a state for another log, another
+//!   verifier or another policy, or one whose head is above the mirror's head (or with an empty
+//!   mirror):** a scan from leaf 0, as without a store ([`ScanStateEvent::Discarded`] says why).
 //!   The store is the publisher's own, so none of these is evidence of anything.
-//! - **The log's checkpoint doesn't extend the saved head** (a fork or a rollback):
+//! - **The log's checkpoint doesn't extend the saved head** (a fork):
 //!   [`crate::PublishError::ScanStateFork`], a safety stop. The saved head is a checkpoint the
-//!   log signed and an earlier run verified.
+//!   log signed, an earlier run verified and the mirror held, and it is at most the mirror's
+//!   head, which the log's checkpoint must extend anyway: so a stale checkpoint read is a
+//!   rollback against the mirror, as without state, and this stop means the saved head and the
+//!   mirror's are on different branches (or the state was rewritten).
 //! - **A resumed scan** reads only the entries after the saved head. The latest counted seal,
 //!   if it counted before the resume, is re-verified from its entry
 //!   ([`rpl_tlog::SealScanner::reverify_counted`]); if that fails, the state is discarded and the
 //!   run scans from leaf 0.
-//! - **Saving:** at the end of a run that raised no alarm, the newest complete scan (of `M` after
-//!   a seal, else of `S`), whose checkpoint the run opened under the policy and proved
-//!   consistent. Never after a safety stop. A failed save is reported
+//! - **Saving: only for a checkpoint the mirror holds**, from a complete scan of it with no
+//!   alarm: at the mirror's head `H` once the scan of `S` has reached it clean (before any token
+//!   is fetched), at `S` once a catch-up has mirrored it, at `M` once it is mirrored. Never
+//!   anything past the part of a run that hit an error or an alarm: a token failure, a refused
+//!   seal, an alarm in the scan of `M` or a mirror failure leaves the state at `H`. With an empty
+//!   mirror nothing is saved until the first checkpoint is mirrored. A failed save is reported
 //!   ([`ScanStateEvent::SaveFailed`]), not fatal: the next run scans from wherever the store is.
 
 use core::fmt;
@@ -64,8 +71,9 @@ pub trait ScanStateStore {
 pub enum ScanStateEvent {
     /// The saved state wasn't used: the run scanned from leaf 0.
     Discarded {
-        /// Why: nothing saved, a load failure, undecodable bytes, another log or verifier, or a
-        /// failed re-verification of the latest counted seal.
+        /// Why: nothing saved, a load failure, undecodable bytes, another log, verifier or
+        /// policy, a head the mirror doesn't hold, or a failed re-verification of the latest
+        /// counted seal.
         reason: String,
     },
     /// The scan resumed from the saved head and read only the entries after it.

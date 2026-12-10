@@ -45,6 +45,8 @@ tokio = { version = "1", features = ["rt", "time"], optional = true }
 toml = { version = "0.8", optional = true }
 
 [dev-dependencies]
+# Rewriting a saved scan state's policy line in tests/scan_state.rs.
+base64.workspace = true
 # TEST-ONLY RFC 3161 tokens signed with rpl-tlog's fixture authorities (rpl-tlog's
 # tests/common/tsa.rs, included by path; nothing of it ships).
 der = { version = "0.8.3", default-features = false, features = ["alloc", "oid"] }

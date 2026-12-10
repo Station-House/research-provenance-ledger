@@ -18,7 +18,12 @@
 //! - the verifier is the same: a stricter `rpl-tsa` can turn a record that counted into one that
 //!   doesn't, which a scan from leaf 0 would see. The state records the verifier
 //!   ([`scan_state_verifier`]: this crate's and `rpl-tsa`'s versions) and
-//!   [`SealScanner::resume`](crate::SealScanner::resume) refuses another's ([`SealError::ScanStateMismatch`]).
+//!   [`SealScanner::resume`](crate::SealScanner::resume) refuses another's ([`SealError::ScanStateMismatch`]);
+//! - the policy is the same: another set of log keys, timestamp authorities or pins (a pin
+//!   distrusted locally, say), or another `k_tsa` can change a verdict just as well. The state
+//!   records [`WitnessPolicy::policy_digest`](crate::WitnessPolicy::policy_digest) and
+//!   [`SealScanner::resume`](crate::SealScanner::resume) refuses a policy with another
+//!   ([`SealError::ScanStatePolicyMismatch`]).
 //!
 //! The state carries no attestation and nothing secret. It is **trusted input**, like the
 //! verifier's configuration: whoever can rewrite it can make a resumed scan count what a full
@@ -30,6 +35,7 @@
 //! ```text
 //! rpl-seal-scan-state/v1
 //! <verifier>
+//! <base64 policy digest>
 //! <base64 context prefix>
 //! <base64 key-ID domain>
 //! <origin>
@@ -44,9 +50,11 @@
 //!
 //! Every line ends with a newline, and nothing follows the last. The verifier is 1 to
 //! [`MAX_VERIFIER_LEN`] printable ASCII characters (`0x20` to `0x7e`), neither starting nor
-//! ending with a space. Lines 3 to 6 are the [`LogBinding`] (the context prefix and key-ID
+//! ending with a space. Line 3 is the policy's digest
+//! ([`WitnessPolicy::policy_digest`](crate::WitnessPolicy::policy_digest)) in canonical base64 of
+//! 32 bytes. Lines 4 to 7 are the [`LogBinding`] (the context prefix and key-ID
 //! domain in standard base64 with padding, canonical, at most [`MAX_BINDING_FIELD_LEN`] bytes
-//! each; the origin as is; the pin in canonical base64 of 32 bytes), which must be a valid
+//! each; the origin as is, at most [`MAX_BINDING_FIELD_LEN`] bytes; the pin in canonical base64 of 32 bytes), which must be a valid
 //! binding ([`LogBinding::new`]). The head is the checkpoint the scan completed: its origin is
 //! the binding's, then its size and root (an empty tree's root is [`tlog_core::EMPTY_HASH`]).
 //! Numbers are unsigned decimal without leading zeros. Then `n` lines, one per counted seal in
@@ -75,8 +83,10 @@ pub const SCAN_STATE_MAGIC: &[u8] = b"rpl-seal-scan-state/v1\n";
 /// The longest verifier line.
 pub const MAX_VERIFIER_LEN: usize = 128;
 
-/// The longest context prefix or key-ID domain a state carries (a context string is at most
-/// 255 bytes, [`LogBinding::new`]).
+/// The longest context prefix, key-ID domain or origin a state carries (a context string is at
+/// most 255 bytes, [`LogBinding::new`]). [`SealScanner::state`](crate::SealScanner::state)
+/// refuses a binding with a longer field ([`SealError::UnencodableScanState`]), so every state it
+/// exports decodes.
 pub const MAX_BINDING_FIELD_LEN: usize = 255;
 
 /// The shortest counted-seal line: `"1 1\n"`.
@@ -101,6 +111,7 @@ pub fn scan_state_verifier() -> String {
 pub struct SealScanState {
     pub(crate) binding: LogBinding,
     pub(crate) verifier: String,
+    pub(crate) policy: [u8; 32],
     pub(crate) head: Checkpoint,
     pub(crate) floor: u64,
     pub(crate) counted_at: BTreeMap<u64, LeafIndex>,
@@ -118,6 +129,13 @@ impl SealScanState {
     #[must_use]
     pub fn verifier(&self) -> &str {
         &self.verifier
+    }
+
+    /// The digest of the policy the scan ran under
+    /// ([`WitnessPolicy::policy_digest`](crate::WitnessPolicy::policy_digest)).
+    #[must_use]
+    pub fn policy(&self) -> Hash {
+        Hash(self.policy)
     }
 
     /// The checkpoint the scan completed: every entry of its tree was read.
@@ -147,6 +165,7 @@ impl SealScanState {
             out.push(b'\n');
         };
         line(&self.verifier);
+        line(&BASE64_STANDARD.encode(self.policy));
         line(&BASE64_STANDARD.encode(self.binding.ctx_prefix()));
         line(&BASE64_STANDARD.encode(self.binding.key_id_domain()));
         line(self.binding.origin());
@@ -184,12 +203,19 @@ impl SealScanState {
         }
         // Printable ASCII, so UTF-8.
         let verifier = String::from_utf8(verifier.to_vec()).map_err(|_| bad("verifier"))?;
+        let policy =
+            parse_b64_32(line(&mut lines, "policy digest")?).ok_or(bad("policy digest"))?;
 
         let ctx_prefix =
             parse_b64_field(line(&mut lines, "context prefix")?).ok_or(bad("context prefix"))?;
         let key_id_domain =
             parse_b64_field(line(&mut lines, "key-ID domain")?).ok_or(bad("key-ID domain"))?;
-        let origin = std::str::from_utf8(line(&mut lines, "origin")?).map_err(|_| bad("origin"))?;
+        let origin = line(&mut lines, "origin")?;
+        // Capped before `LogBinding::new` copies it.
+        if origin.len() > MAX_BINDING_FIELD_LEN {
+            return Err(bad("origin"));
+        }
+        let origin = std::str::from_utf8(origin).map_err(|_| bad("origin"))?;
         let pin = parse_b64_32(line(&mut lines, "genesis pin")?).ok_or(bad("genesis pin"))?;
         let binding = LogBinding::new(&ctx_prefix, &key_id_domain, origin, Hash(pin))
             .map_err(|_| bad("binding"))?;
@@ -249,6 +275,7 @@ impl SealScanState {
         Ok(Self {
             binding,
             verifier,
+            policy,
             head,
             floor,
             counted_at,

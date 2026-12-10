@@ -57,10 +57,12 @@
 //! run's complete scan of `S` (with the consistency proof from `S` to `M`), and with a
 //! [`ScanStateStore`] ([`seal_once_with_state`]) the scan of `S` resumes the last run's saved
 //! scan. `rpl-tlog`'s [`rpl_tlog::SealScanner::resume`] gives exactly the verdicts of a scan from
-//! leaf 0: they depend only on the floor and the counted sizes, which the state carries; a scan
-//! that raised an alarm saves nothing; a state of another log or verifier, or one that doesn't
+//! leaf 0: they depend only on the floor and the counted sizes, which the state carries. A state
+//! is saved only for a checkpoint the mirror holds (its head `H` once the scan has reached it
+//! clean, a caught-up `S`, a mirrored `M`), so nothing past an error or an alarm is ever saved; a
+//! state of another log, verifier or policy, one above the mirror's head, or one that doesn't
 //! decode, means a scan from leaf 0; and a log that doesn't extend the saved head (a checkpoint it
-//! signed, which an earlier run verified) is a safety stop, never a fallback. The saved state is
+//! signed, which an earlier run verified and mirrored) is a safety stop, never a fallback. The saved state is
 //! trusted like the configuration (see [`scan_state`]); [`check_mirror`] never reads it and
 //! always scans from leaf 0.
 //!

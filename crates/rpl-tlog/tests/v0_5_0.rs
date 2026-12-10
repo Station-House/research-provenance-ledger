@@ -19,8 +19,8 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rpl_tlog::{
     BootstrapPhase, Checkpoint, CosignedCheckpoint, EMPTY_HASH, Genesis, GenesisParams, Hash,
-    LogSigner, SealAlarm, SealError, SealRecord, SealRequest, SealScanState, SealScanner,
-    SealVerdict, SignatureKind, TileError, WitnessPolicy,
+    LogBinding, LogSigner, SealAlarm, SealError, SealRecord, SealRequest, SealScanState,
+    SealScanner, SealVerdict, SignatureKind, TileError, TimestampAuthority, WitnessPolicy,
     memlog::MemLog,
     rpl_sig::SigningKey,
     scan_state::{SCAN_STATE_MAGIC, scan_state_verifier},
@@ -954,8 +954,9 @@ fn the_encoding() {
     let state = full.scan.state().unwrap();
     let b = w.policy.binding();
     let mut expected = format!(
-        "rpl-seal-scan-state/v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        "rpl-seal-scan-state/v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
         scan_state_verifier(),
+        BASE64_STANDARD.encode(w.policy.policy_digest().0),
         BASE64_STANDARD.encode(b.ctx_prefix()),
         BASE64_STANDARD.encode(b.key_id_domain()),
         ORIGIN,
@@ -971,6 +972,7 @@ fn the_encoding() {
     assert_eq!(String::from_utf8(state.to_bytes()).unwrap(), expected);
     assert!(state.to_bytes().starts_with(SCAN_STATE_MAGIC));
     assert_eq!(state.binding(), w.policy.binding());
+    assert_eq!(state.policy().0, w.policy.policy_digest().0);
     assert_eq!(
         scan_state_verifier(),
         format!(
@@ -1014,13 +1016,13 @@ fn inconsistent_states_are_refused() {
     w.entry("cover");
     let state = full_scan(&w).scan.state().unwrap();
     let lines = lines_of(&state);
-    // Lines: 0 magic, 1 verifier, 2 ctx, 3 domain, 4 origin, 5 pin, 6 size, 7 root, 8 floor,
-    // 9 count, 10.. counted.
-    assert_eq!(lines[6], "9\n");
-    assert_eq!(lines[8], "6\n");
-    assert_eq!(lines[9], "2\n");
-    assert_eq!(lines[10], "3 4\n");
-    assert_eq!(lines[11], "6 7\n");
+    // Lines: 0 magic, 1 verifier, 2 policy, 3 ctx, 4 domain, 5 origin, 6 pin, 7 size, 8 root,
+    // 9 floor, 10 count, 11.. counted.
+    assert_eq!(lines[7], "9\n");
+    assert_eq!(lines[9], "6\n");
+    assert_eq!(lines[10], "2\n");
+    assert_eq!(lines[11], "3 4\n");
+    assert_eq!(lines[12], "6 7\n");
     assert_eq!(
         SealScanState::from_bytes(&lines.concat().into_bytes()).unwrap(),
         state
@@ -1030,60 +1032,60 @@ fn inconsistent_states_are_refused() {
     for (bytes, why) in [
         // Counted sizes not strictly increasing.
         (
-            edited(&lines, set(11, "3 7\n")),
+            edited(&lines, set(12, "3 7\n")),
             "counted sizes not strictly increasing",
         ),
         (
-            edited(&lines, set(11, "2 7\n")),
+            edited(&lines, set(12, "2 7\n")),
             "counted sizes not strictly increasing",
         ),
         // Leaf indices not strictly increasing.
         (
-            edited(&lines, set(11, "4 4\n")),
+            edited(&lines, set(12, "4 4\n")),
             "counted leaf indices not strictly increasing",
         ),
         (
-            edited(&lines, set(11, "6 3\n")),
+            edited(&lines, set(12, "6 3\n")),
             "a counted seal outside 1 <= size <= leaf index < head size",
         ),
         // Out of 1 ≤ size ≤ leaf index < head size.
         (
-            edited(&lines, set(10, "0 4\n")),
+            edited(&lines, set(11, "0 4\n")),
             "a counted seal outside 1 <= size <= leaf index < head size",
         ),
         (
-            edited(&lines, set(10, "5 4\n")),
+            edited(&lines, set(11, "5 4\n")),
             "a counted seal outside 1 <= size <= leaf index < head size",
         ),
         (
-            edited(&lines, set(11, "6 9\n")),
+            edited(&lines, set(12, "6 9\n")),
             "a counted seal outside 1 <= size <= leaf index < head size",
         ),
         (
-            edited(&lines, set(6, "7\n")),
+            edited(&lines, set(7, "7\n")),
             "a counted seal outside 1 <= size <= leaf index < head size",
         ),
         // The floor isn't the largest counted size.
         (
-            edited(&lines, set(8, "5\n")),
+            edited(&lines, set(9, "5\n")),
             "the floor isn't the largest counted size",
         ),
         (
-            edited(&lines, set(8, "7\n")),
+            edited(&lines, set(9, "7\n")),
             "the floor isn't the largest counted size",
         ),
         (
             edited(&lines, |l| {
-                l[9] = "0\n".into();
-                l.truncate(10);
+                l[10] = "0\n".into();
+                l.truncate(11);
             }),
             "the floor isn't the largest counted size",
         ),
         (
             edited(&lines, |l| {
-                l[8] = "0\n".into();
                 l[9] = "0\n".into();
-                l.truncate(10);
+                l[10] = "0\n".into();
+                l.truncate(11);
             }),
             "ok",
         ),
@@ -1094,10 +1096,10 @@ fn inconsistent_states_are_refused() {
         // An empty head must have the empty tree's root.
         (
             edited(&lines, |l| {
-                l[6] = "0\n".into();
-                l[8] = "0\n".into();
+                l[7] = "0\n".into();
                 l[9] = "0\n".into();
-                l.truncate(10);
+                l[10] = "0\n".into();
+                l.truncate(11);
             }),
             "an empty head with a root other than the empty tree's",
         ),
@@ -1119,11 +1121,11 @@ fn inconsistent_states_are_refused() {
 fn an_empty_head_with_the_empty_root_parses() {
     let (lines, _) = clean_lines();
     let empty = edited(&lines, |l| {
-        l[6] = "0\n".into();
-        l[7] = format!("{}\n", BASE64_STANDARD.encode(EMPTY_HASH.0));
-        l[8] = "0\n".into();
+        l[7] = "0\n".into();
+        l[8] = format!("{}\n", BASE64_STANDARD.encode(EMPTY_HASH.0));
         l[9] = "0\n".into();
-        l.truncate(10);
+        l[10] = "0\n".into();
+        l.truncate(11);
     });
     assert_eq!(SealScanState::from_bytes(&empty).unwrap().head().size, 0);
 }
@@ -1149,7 +1151,7 @@ fn check_refused(cases: Vec<(Vec<u8>, &str)>) {
 #[test]
 fn non_canonical_headers_are_refused() {
     let (lines, bytes) = clean_lines();
-    let ctx = lines[2].trim_end();
+    let ctx = lines[3].trim_end();
     let b64 = |b: &[u8]| format!("{}\n", BASE64_STANDARD.encode(b));
     check_refused(vec![
         (Vec::new(), "magic"),
@@ -1167,16 +1169,16 @@ fn non_canonical_headers_are_refused() {
             edited(&lines, |l| l[1] = format!("{}\n", "x".repeat(129))),
             "verifier",
         ),
-        (edited(&lines, |l| l[2] = "\n".into()), "context prefix"),
+        (edited(&lines, |l| l[3] = "\n".into()), "context prefix"),
         (
-            edited(&lines, |l| l[2] = format!("{}\n", &ctx[..ctx.len() - 1])),
+            edited(&lines, |l| l[3] = format!("{}\n", &ctx[..ctx.len() - 1])),
             "context prefix",
         ),
-        (edited(&lines, |l| l[2] = b64(b"no-slash")), "binding"),
-        (edited(&lines, |l| l[3] = b64(b"a\0b")), "binding"),
-        (edited(&lines, |l| l[4] = "bad origin\n".into()), "binding"),
-        (edited(&lines, |l| l[4] = "\n".into()), "binding"),
-        (edited(&lines, |l| l[5] = "AAAA\n".into()), "genesis pin"),
+        (edited(&lines, |l| l[3] = b64(b"no-slash")), "binding"),
+        (edited(&lines, |l| l[4] = b64(b"a\0b")), "binding"),
+        (edited(&lines, |l| l[5] = "bad origin\n".into()), "binding"),
+        (edited(&lines, |l| l[5] = "\n".into()), "binding"),
+        (edited(&lines, |l| l[6] = "AAAA\n".into()), "genesis pin"),
     ]);
 }
 
@@ -1186,74 +1188,74 @@ fn non_canonical_numbers_are_refused() {
     let n = lines.len();
     // A non-canonical base64 of the same root: an unused bit of the last character flipped.
     let noncanonical_root = {
-        let mut r = lines[7].trim_end().to_owned().into_bytes();
+        let mut r = lines[8].trim_end().to_owned().into_bytes();
         let last = r.len() - 2; // before the padding '='
         let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let pos = alphabet.iter().position(|&c| c == r[last]).unwrap();
         r[last] = alphabet[pos ^ 1];
         format!("{}\n", String::from_utf8(r).unwrap())
     };
-    let cap = 1 + lines[10..].concat().len() / 4;
+    let cap = 1 + lines[11..].concat().len() / 4;
     check_refused(vec![
-        (edited(&lines, |l| l[6] = format!("0{}", l[6])), "head size"),
-        (edited(&lines, |l| l[6] = format!("+{}", l[6])), "head size"),
+        (edited(&lines, |l| l[7] = format!("0{}", l[7])), "head size"),
+        (edited(&lines, |l| l[7] = format!("+{}", l[7])), "head size"),
         (
-            edited(&lines, |l| l[6] = l[6].replace('\n', "\r\n")),
+            edited(&lines, |l| l[7] = l[7].replace('\n', "\r\n")),
             "head size",
         ),
         (
-            edited(&lines, |l| l[7].clone_from(&noncanonical_root)),
+            edited(&lines, |l| l[8].clone_from(&noncanonical_root)),
             "head root",
         ),
-        (edited(&lines, |l| l[8] = format!("0{}", l[8])), "floor"),
-        (edited(&lines, |l| l[8] = " 0\n".into()), "floor"),
-        (edited(&lines, |l| l[9] = format!("0{}", l[9])), "count"),
+        (edited(&lines, |l| l[9] = format!("0{}", l[9])), "floor"),
+        (edited(&lines, |l| l[9] = " 0\n".into()), "floor"),
+        (edited(&lines, |l| l[10] = format!("0{}", l[10])), "count"),
         (
-            edited(&lines, |l| l[9] = "18446744073709551615\n".into()),
+            edited(&lines, |l| l[10] = "18446744073709551615\n".into()),
             "count",
         ),
         (
-            edited(&lines, |l| l[9] = "99999999999999999999\n".into()),
+            edited(&lines, |l| l[10] = "99999999999999999999\n".into()),
             "count",
         ),
         // More than the rest can hold.
-        (edited(&lines, |l| l[9] = format!("{cap}\n")), "count"),
+        (edited(&lines, |l| l[10] = format!("{cap}\n")), "count"),
         // One more than there are lines: refused by the cap here.
         (
-            edited(&lines, |l| l[9] = format!("{}\n", n - 10 + 1)),
+            edited(&lines, |l| l[10] = format!("{}\n", n - 11 + 1)),
             "count",
         ),
         // A line missing with a count the rest could hold.
         (
             edited(&lines, |l| {
-                l[9] = "1\n".into();
-                l[10] = "13 4".into();
-                l.truncate(11);
+                l[10] = "1\n".into();
+                l[11] = "13 4".into();
+                l.truncate(12);
             }),
             "counted seal",
         ),
         (
-            edited(&lines, |l| l[10] = l[10].replace(' ', "  ")),
+            edited(&lines, |l| l[11] = l[11].replace(' ', "  ")),
             "counted seal",
         ),
         (
-            edited(&lines, |l| l[10] = l[10].replace(' ', "\t")),
+            edited(&lines, |l| l[11] = l[11].replace(' ', "\t")),
             "counted seal",
         ),
         (
-            edited(&lines, |l| l[10] = format!("0{}", l[10])),
+            edited(&lines, |l| l[11] = format!("0{}", l[11])),
             "counted seal",
         ),
         (
-            edited(&lines, |l| l[10] = l[10].replace(' ', " 0")),
+            edited(&lines, |l| l[11] = l[11].replace(' ', " 0")),
             "counted seal",
         ),
         (
-            edited(&lines, |l| l[10] = l[10].replace('\n', " \n")),
+            edited(&lines, |l| l[11] = l[11].replace('\n', " \n")),
             "counted seal",
         ),
         (
-            edited(&lines, |l| l[10] = l[10].replace('\n', "\r\n")),
+            edited(&lines, |l| l[11] = l[11].replace('\n', "\r\n")),
             "counted seal",
         ),
         // The last line without its newline.
@@ -1267,8 +1269,525 @@ fn a_count_is_capped_by_the_input_before_anything_is_allocated() {
     let state = full_scan(&w).scan.state().unwrap();
     let lines = lines_of(&state);
     // A huge count with a short input: refused at the count, not after allocating.
-    let mut huge = lines[..9].concat();
+    let mut huge = lines[..10].concat();
     huge.push_str("4611686018427387903\n");
     huge.push_str("1 1\n");
     assert_eq!(refused(huge.as_bytes()), "count");
+}
+
+// =========================================================================
+// Review fixes: chained resumes, every refusal of `resume`, the policy digest, `scan_tiles_to`
+// and `state_at`, and the export refusals
+// =========================================================================
+
+/// The state of a scan of `w`'s log from leaf 0 to `n`.
+fn state_at_size(w: &World, n: u64) -> SealScanState {
+    SealScanner::scan_tiles(&w.policy, &w.mirror_at(n), &w.tiles(n))
+        .unwrap()
+        .state()
+        .unwrap()
+}
+
+/// `w`'s policy rebuilt from its parts with `authorities` and `k_tsa` (the same binding and
+/// log key).
+fn policy_with(w: &World, authorities: &[TimestampAuthority], k_tsa: u16) -> WitnessPolicy {
+    WitnessPolicy::from_parts(
+        w.policy.binding().clone(),
+        &[composite_key(CODE3, 71).public_key().clone()],
+        &[],
+        0,
+        authorities,
+        k_tsa,
+        BootstrapPhase::TimestampAuthority,
+    )
+    .unwrap()
+}
+
+/// The fixture authorities with `tsa-d`'s second pin (`d2`) distrusted.
+fn without_d2() -> Vec<TimestampAuthority> {
+    let mut a = tsa::authorities();
+    a[3].pins.truncate(1);
+    a
+}
+
+/// A state's encoding with line `i` replaced by `with`.
+fn with_state_line(state: &SealScanState, i: usize, with: &str) -> SealScanState {
+    let lines = lines_of(state);
+    SealScanState::from_bytes(&edited(&lines, |l| l[i] = format!("{with}\n"))).unwrap()
+}
+
+#[test]
+fn chained_resumes_are_equivalent_to_a_full_scan() {
+    let mut w = World::new();
+    w.entries(2);
+    w.seal(3);
+    w.entries(3);
+    let n1 = w.size();
+    w.seal(5);
+    w.weak_seal(6);
+    w.entries(2);
+    let n2 = w.size();
+    w.nudge(5);
+    let s = w.size();
+    w.seal(s);
+    w.entry("cover");
+    let full = full_scan(&w);
+    let size = w.size();
+    assert_eq!(full.scan.counted().len(), 3);
+    // 0 -> N1 -> N2 -> M, each hop by tiles against its own head, every state round-tripped.
+    let mut state = state_at_size(&w, n1);
+    for (from, to) in [(n1, n2), (n2, size)] {
+        let bytes = state.to_bytes();
+        state = SealScanState::from_bytes(&bytes).unwrap();
+        assert_eq!(state.to_bytes(), bytes);
+        let hop = SealScanner::scan_tiles_from(
+            &w.policy,
+            &state,
+            &w.mirror_at(to),
+            &w.consistency(from, to),
+            &w.tiles(to),
+        )
+        .unwrap();
+        assert_eq!(hop.started_at(), from);
+        assert_eq!(hop.alarms(), []);
+        state = hop.state().unwrap();
+        assert_eq!(state.to_bytes(), state_at_size(&w, to).to_bytes());
+    }
+    assert_eq!(state.to_bytes(), full.scan.state().unwrap().to_bytes());
+    // And by observe, hop by hop: the full scan's verdict on every entry.
+    let mut state = state_at_size(&w, n1);
+    for (from, to) in [(n1, n2), (n2, size)] {
+        let m = w.mirror_at(to);
+        let mut hop = SealScanner::resume(&w.policy, &state, &m, &w.consistency(from, to)).unwrap();
+        for i in from..to {
+            let v = w.observe(&mut hop, to, i).unwrap();
+            // A record's verdict reads only roots at sizes up to its index: the same under
+            // any head that covers it.
+            assert_eq!(v, full.verdicts[usize::try_from(i).unwrap()], "entry {i}");
+        }
+        state = hop.state().unwrap();
+    }
+    assert_eq!(state.to_bytes(), full.scan.state().unwrap().to_bytes());
+}
+
+#[test]
+fn resume_refuses_another_phase_or_another_logs_checkpoint() {
+    let w = clean_log();
+    let n = 5;
+    let state = state_at_size(&w, n);
+    let size = w.size();
+    let proof = w.consistency(n, size);
+    // The same binding and key in the unattested phase: no seal scan there.
+    let unattested = WitnessPolicy::from_parts(
+        w.policy.binding().clone(),
+        &[composite_key(CODE3, 71).public_key().clone()],
+        &[],
+        0,
+        &[],
+        0,
+        BootstrapPhase::Unattested,
+    )
+    .unwrap();
+    let note = w.signer.sign_checkpoint(&w.cp(size)).unwrap();
+    let m = unattested.open(&note).unwrap();
+    assert_eq!(
+        SealScanner::resume(&unattested, &state, &m, &proof).unwrap_err(),
+        SealError::NotTimestampAuthorityPhase
+    );
+    // Another log's checkpoint under this log's policy.
+    let mut other = World::with("other.example/log", 71);
+    other.entries(10);
+    assert_eq!(
+        SealScanner::resume(&w.policy, &state, &other.mirror_at(other.size()), &proof).unwrap_err(),
+        SealError::BindingMismatch
+    );
+}
+
+#[test]
+fn resume_refuses_a_state_of_another_context_prefix_or_key_id_domain() {
+    let w = clean_log();
+    let n = 5;
+    let state = state_at_size(&w, n);
+    let size = w.size();
+    let m = w.mirror_at(size);
+    let proof = w.consistency(n, size);
+    let b64 = |b: &[u8]| BASE64_STANDARD.encode(b);
+    for (line, value) in [(3, b64(b"other-tenant/")), (4, b64(b"other-key-id-domain"))] {
+        let other = with_state_line(&state, line, &value);
+        assert_ne!(other.binding(), w.policy.binding());
+        assert_eq!(
+            SealScanner::resume(&w.policy, &other, &m, &proof).unwrap_err(),
+            SealError::ScanStateMismatch("log"),
+            "line {line}"
+        );
+    }
+    // The untouched state resumes.
+    SealScanner::resume(&w.policy, &state, &m, &proof).unwrap();
+}
+
+#[test]
+fn resume_refuses_a_non_empty_proof_where_there_is_nothing_to_prove() {
+    let w = clean_log();
+    let size = w.size();
+    let m = w.mirror_at(size);
+    let extra = w.consistency(5, size);
+    assert_ne!(extra, []);
+    // Equal sizes: only the empty proof.
+    let state = state_at_size(&w, size);
+    let inconsistent = |saved: Checkpoint| SealError::ResumeInconsistent {
+        saved: Box::new(saved),
+        new: Box::new(w.cp(size)),
+    };
+    assert_eq!(
+        SealScanner::resume(&w.policy, &state, &m, &extra[..1]).unwrap_err(),
+        inconsistent(w.cp(size))
+    );
+    SealScanner::resume(&w.policy, &state, &m, &[]).unwrap();
+    // From an empty tree: only the empty proof.
+    let (lines, _) = clean_lines();
+    let empty = SealScanState::from_bytes(&edited(&lines, |l| {
+        l[7] = "0\n".into();
+        l[8] = format!("{}\n", BASE64_STANDARD.encode(EMPTY_HASH.0));
+        l[9] = "0\n".into();
+        l[10] = "0\n".into();
+        l.truncate(11);
+    }))
+    .unwrap();
+    assert_eq!(
+        SealScanner::resume(&w.policy, &empty, &m, &extra[..1]).unwrap_err(),
+        inconsistent(empty.head().clone())
+    );
+    SealScanner::resume(&w.policy, &empty, &m, &[]).unwrap();
+}
+
+#[test]
+fn the_policy_digest_binds_every_verdict_parameter() {
+    let w = World::new();
+    let d = w.policy.policy_digest().0;
+    // The same parameters, from the parts: the same digest.
+    assert_eq!(policy_with(&w, &tsa::authorities(), 3).policy_digest().0, d);
+    let mut reordered_pins = tsa::authorities();
+    reordered_pins[3].pins.reverse();
+    let mut reordered = tsa::authorities();
+    reordered.swap(0, 1);
+    let mut renamed = tsa::authorities();
+    renamed[0].name = "tsa-z".into();
+    let other_key = WitnessPolicy::from_parts(
+        w.policy.binding().clone(),
+        &[composite_key(CODE3, 72).public_key().clone()],
+        &[],
+        0,
+        &tsa::authorities(),
+        3,
+        BootstrapPhase::TimestampAuthority,
+    )
+    .unwrap();
+    let two_keys = WitnessPolicy::from_parts(
+        w.policy.binding().clone(),
+        &[
+            composite_key(CODE3, 71).public_key().clone(),
+            composite_key(CODE3, 72).public_key().clone(),
+        ],
+        &[],
+        0,
+        &tsa::authorities(),
+        3,
+        BootstrapPhase::TimestampAuthority,
+    )
+    .unwrap();
+    let digests = [
+        ("a pin distrusted", policy_with(&w, &without_d2(), 3)),
+        ("k_tsa", policy_with(&w, &tsa::authorities(), 4)),
+        (
+            "an authority dropped",
+            policy_with(&w, &tsa::authorities()[..3], 3),
+        ),
+        ("pins reordered", policy_with(&w, &reordered_pins, 3)),
+        ("authorities reordered", policy_with(&w, &reordered, 3)),
+        ("an authority renamed", policy_with(&w, &renamed, 3)),
+        ("another log key", other_key),
+        ("a second log key", two_keys),
+        ("another log", World::with("other.example/log", 71).policy),
+    ];
+    for (what, p) in &digests {
+        assert_ne!(p.policy_digest().0, d, "{what}");
+    }
+}
+
+/// Distrusting one pin locally (a policy built from its parts): the saved state is refused, and
+/// a full scan under the new policy gives its own verdicts.
+#[test]
+fn a_state_under_another_policy_is_refused_and_a_full_scan_decides() {
+    let mut w = World::new();
+    w.entries(2);
+    // Counted under the genesis policy through `d2`, a pin the stricter policy distrusts.
+    let r = w.record(3, &[("a", 1), ("b", 2), ("d2", 3)]);
+    let leaf = w.push(r.as_bytes());
+    w.entry("cover");
+    let n = w.size();
+    w.entries(2);
+    let size = w.size();
+    let state = state_at_size(&w, n);
+    assert_eq!(state.counted_at(), &BTreeMap::from([(3, leaf)]));
+    let stricter = policy_with(&w, &without_d2(), 3);
+    let note = w.signer.sign_checkpoint(&w.cp(size)).unwrap();
+    let m = stricter.open(&note).unwrap();
+    let proof = w.consistency(n, size);
+    assert_eq!(
+        SealScanner::resume(&stricter, &state, &m, &proof).unwrap_err(),
+        SealError::ScanStatePolicyMismatch
+    );
+    assert!(matches!(
+        SealScanner::scan_tiles_from(&stricter, &state, &m, &proof, &w.tiles(size)).unwrap_err(),
+        ScanError::Seal(SealError::ScanStatePolicyMismatch)
+    ));
+    // The full scan under the stricter policy counts nothing.
+    let full = SealScanner::scan_tiles(&stricter, &m, &w.tiles(size)).unwrap();
+    assert_eq!(full.counted_at(), &BTreeMap::new());
+    assert_eq!(full.alarms(), []);
+}
+
+/// A state whose policy line claims the stricter policy (a tampered state, the only way to
+/// resume across it): re-verifying the record counted under the old one is an error, never an
+/// alarm.
+#[test]
+fn reverify_counted_under_a_stricter_policy_is_an_error_not_an_alarm() {
+    let mut w = World::new();
+    w.entries(2);
+    let r = w.record(3, &[("a", 1), ("b", 2), ("d2", 3)]);
+    let leaf = w.push(r.as_bytes());
+    w.entry("cover");
+    let n = w.size();
+    w.entries(1);
+    let size = w.size();
+    let stricter = policy_with(&w, &without_d2(), 3);
+    let state = with_state_line(
+        &state_at_size(&w, n),
+        2,
+        &BASE64_STANDARD.encode(stricter.policy_digest().0),
+    );
+    let note = w.signer.sign_checkpoint(&w.cp(size)).unwrap();
+    let m = stricter.open(&note).unwrap();
+    let scan = SealScanner::scan_tiles_from(
+        &stricter,
+        &state,
+        &m,
+        &w.consistency(n, size),
+        &w.tiles(size),
+    )
+    .unwrap();
+    assert_eq!(scan.latest_counted(), Some((3, leaf)));
+    let entry = &w.entries[usize::try_from(leaf).unwrap()];
+    let err = scan
+        .reverify_counted(
+            leaf,
+            entry,
+            &w.log.inclusion_proof(leaf, size).unwrap(),
+            &w.consistency(3, size),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, SealError::InsufficientAuthorities { have: 2, need: 3 }),
+        "{err:?}"
+    );
+    assert_eq!(scan.alarms(), []);
+    // Under the genesis policy it re-verifies.
+    let scan = SealScanner::scan_tiles(&w.policy, &w.mirror_at(size), &w.tiles(size)).unwrap();
+    scan.reverify_counted(
+        leaf,
+        entry,
+        &w.log.inclusion_proof(leaf, size).unwrap(),
+        &w.consistency(3, size),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_partially_observed_resumed_scanner_exports_nothing() {
+    // Incomplete: ScanIncomplete.
+    let w = clean_log();
+    let n = 5;
+    let state = state_at_size(&w, n);
+    let size = w.size();
+    let m = w.mirror_at(size);
+    let mut scan = SealScanner::resume(&w.policy, &state, &m, &w.consistency(n, size)).unwrap();
+    assert_eq!(
+        scan.state().unwrap_err(),
+        SealError::ScanIncomplete { observed: n, size }
+    );
+    w.observe(&mut scan, size, n).unwrap();
+    assert_eq!(
+        scan.state().unwrap_err(),
+        SealError::ScanIncomplete {
+            observed: n + 1,
+            size
+        }
+    );
+    // An alarm on a resumed scanner, before the scan is complete: ScanAlarmed comes first.
+    let mut w = World::new();
+    w.entries(3);
+    w.seal(3);
+    w.entry("x");
+    let n = w.size();
+    let dup = w.seal(3);
+    w.entries(3);
+    let size = w.size();
+    let state = state_at_size(&w, n);
+    let m = w.mirror_at(size);
+    let mut scan = SealScanner::resume(&w.policy, &state, &m, &w.consistency(n, size)).unwrap();
+    for i in n..=dup {
+        w.observe(&mut scan, size, i).unwrap();
+    }
+    assert_eq!(scan.alarms().len(), 1);
+    assert!(scan.observed() < size);
+    assert_eq!(
+        scan.state().unwrap_err(),
+        SealError::ScanAlarmed { alarms: 1 }
+    );
+}
+
+#[test]
+fn a_binding_that_cannot_round_trip_is_not_exported() {
+    for (len, refused) in [(255, false), (256, true)] {
+        let key = composite_key(CODE3, 81);
+        let genesis = b"a tenant's leaf 0".to_vec();
+        let binding = LogBinding::new(
+            b"tenant/",
+            &vec![b'k'; len],
+            "tenant.example/log",
+            rpl_tlog::record_hash(&genesis),
+        )
+        .unwrap();
+        let policy = WitnessPolicy::from_parts(
+            binding.clone(),
+            &[key.public_key().clone()],
+            &[],
+            0,
+            &tsa::authorities(),
+            3,
+            BootstrapPhase::TimestampAuthority,
+        )
+        .unwrap();
+        let signer = LogSigner::with_binding(binding, key, rng(81));
+        let mut log = MemLog::new("tenant.example/log");
+        log.append(&genesis);
+        log.append(b"entry 1");
+        let m = policy
+            .open(&signer.sign_checkpoint(&log.checkpoint()).unwrap())
+            .unwrap();
+        let mut set = TileSet::default();
+        for (p, b) in log.tiles_for(log.size()) {
+            set.insert(p, b);
+        }
+        let scan = SealScanner::scan_tiles(&policy, &m, &set).unwrap();
+        if refused {
+            assert_eq!(
+                scan.state().unwrap_err(),
+                SealError::UnencodableScanState("key-ID domain")
+            );
+            assert_eq!(
+                scan.state_at(m.checkpoint(), &[]).unwrap_err(),
+                SealError::UnencodableScanState("key-ID domain")
+            );
+        } else {
+            let state = scan.state().unwrap();
+            assert_eq!(SealScanState::from_bytes(&state.to_bytes()).unwrap(), state);
+        }
+    }
+}
+
+#[test]
+fn an_overlong_origin_is_refused_before_the_binding_is_built() {
+    let (lines, _) = clean_lines();
+    assert_eq!(
+        refused(&edited(&lines, |l| l[5] = format!("{}\n", "o".repeat(256)))),
+        "origin"
+    );
+    assert_eq!(
+        refused(&edited(&lines, |l| l[5] = format!("{}\n", "o".repeat(1 << 20)))),
+        "origin"
+    );
+}
+
+#[test]
+fn a_state_line_that_is_not_a_digest_is_refused() {
+    let (lines, _) = clean_lines();
+    check_refused(vec![
+        (edited(&lines, |l| l[2] = "\n".into()), "policy digest"),
+        (edited(&lines, |l| l[2] = "AAAA\n".into()), "policy digest"),
+    ]);
+}
+
+/// `scan_tiles_to` and `state_at`: one scanner against `M`'s tiles stops at an earlier
+/// checkpoint `N`, exports exactly the state of a full scan of `N`, and goes on to `M` with the
+/// full scan's results; a missing tile mid-way is fetched and the scan goes on from the entry
+/// that asked.
+#[test]
+fn a_scan_against_m_exports_the_state_of_an_earlier_checkpoint() {
+    let w = clean_log();
+    let full = full_scan(&w);
+    let size = w.size();
+    let m = w.mirror_at(size);
+    let all = w.tile_map(size);
+    for n in 1..=size {
+        let mut scan = SealScanner::new(&w.policy, &m).unwrap();
+        // Only the entry bundles: every root tile is fetched when asked for.
+        let mut set = TileSet::default();
+        for p in entry_tiles(0..size, size).unwrap() {
+            set.insert(p.clone(), all[&p].clone());
+        }
+        for end in [n, size] {
+            loop {
+                match scan.scan_tiles_to(&set, end) {
+                    Ok(()) => break,
+                    Err(ScanError::Tile(TileError::MissingTile(p))) => {
+                        assert!(!set.contains(&p));
+                        let before = scan.observed();
+                        set.insert(p.clone(), all[&p].clone());
+                        assert!(before < end);
+                    }
+                    Err(e) => panic!("{e:?}"),
+                }
+            }
+            assert_eq!(scan.observed(), end);
+            if end == n {
+                let proof = w.consistency(n, size);
+                let at_n = scan.state_at(&w.cp(n), &proof).unwrap();
+                assert_eq!(at_n.to_bytes(), state_at_size(&w, n).to_bytes(), "n {n}");
+                // The caller's errors.
+                if n < size {
+                    let wrong = w.cp(n - 1);
+                    assert_eq!(
+                        scan.state_at(&wrong, &w.consistency(n - 1, size))
+                            .unwrap_err(),
+                        SealError::ScanIncomplete {
+                            observed: n,
+                            size: n - 1
+                        }
+                    );
+                    assert!(matches!(
+                        scan.state_at(&w.cp(n), &[]).unwrap_err(),
+                        SealError::ResumeInconsistent { .. }
+                    ));
+                }
+            }
+        }
+        assert_eq!(scan.counted(), full.scan.counted());
+        assert_eq!(
+            scan.state().unwrap().to_bytes(),
+            full.scan.state().unwrap().to_bytes()
+        );
+        // Out of range.
+        assert!(matches!(
+            scan.scan_tiles_to(&set, size + 1).unwrap_err(),
+            ScanError::Seal(SealError::NotCovered { .. })
+        ));
+        if size > 1 {
+            assert!(matches!(
+                scan.scan_tiles_to(&set, size - 1).unwrap_err(),
+                ScanError::Seal(SealError::OutOfOrder { .. })
+            ));
+        }
+        scan.scan_tiles_to(&set, size).unwrap();
+    }
 }

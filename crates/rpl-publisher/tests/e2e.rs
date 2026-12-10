@@ -568,7 +568,8 @@ fn state_with_line(bytes: &[u8], i: usize, with: &str) -> Vec<u8> {
     lines.concat().into_bytes()
 }
 
-/// `seal-once --state`: the first run scans from leaf 0 and saves; the second resumes, reading
+/// `seal-once --state`: the first run scans from leaf 0 and saves at the mirror's head, then at
+/// `M`; the second resumes, reading
 /// only the entries after the saved head; a state of another log is discarded (a full scan); a
 /// tampered saved root is a safety stop (exit 4) that leaves the file as it was.
 async fn resume_from_saved_state(
@@ -597,6 +598,13 @@ async fn resume_from_saved_state(
         "{text}"
     );
     assert_eq!(first.binding(), policy.binding());
+    // Decision (a): saved only for checkpoints the mirror holds, first its head `H` (once the
+    // scan reached it clean), then `M` once mirrored.
+    assert_eq!(
+        text.matches("scan state: saved at size").count(),
+        2,
+        "{text}"
+    );
 
     add_entry(client, base, policy, "state 2").await;
     let log_size = checkpoint(client, base, policy).await.checkpoint().size;
@@ -618,7 +626,7 @@ async fn resume_from_saved_state(
 
     // Another log's state (its origin line changed): a full scan, then this log's state saved.
     let good = std::fs::read(&path).unwrap();
-    std::fs::write(&path, state_with_line(&good, 4, "other.example/log")).unwrap();
+    std::fs::write(&path, state_with_line(&good, 5, "other.example/log")).unwrap();
     let out = cli(&["seal-once", "--config", config, "--state", state]).await;
     let text = show("seal-once --state (another log's)", &out);
     assert_eq!(out.status.code(), Some(0), "{text}");
@@ -637,7 +645,7 @@ async fn resume_from_saved_state(
     );
 
     // A tampered saved root: a safety stop, the file left as it was.
-    let tampered = state_with_line(&good, 7, "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=");
+    let tampered = state_with_line(&good, 8, "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=");
     std::fs::write(&path, &tampered).unwrap();
     let out = cli(&["seal-once", "--config", config, "--state", state]).await;
     let text = show("seal-once --state (tampered root)", &out);
