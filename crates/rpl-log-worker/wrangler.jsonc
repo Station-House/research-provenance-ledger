@@ -1,6 +1,11 @@
 // The RPL sequencer Worker. Only a local `dev` environment is defined: no account, no routes,
 // nothing deployable. Run it with `npx wrangler -e dev dev` (see README.md); `wrangler dev`
 // simulates the Durable Objects, R2 bucket and KV namespace locally (Miniflare).
+//
+// Secrets (dev only: `rpl-ops dev-setup` writes them to the gitignored `.dev.vars`, which
+// `wrangler dev` loads): LOG_SIGNING_KEY (the log's composite key, read by the Sequencer only),
+// SUBMIT_TOKEN (bearer token for POST /add-entry) and SEAL_TOKEN (the operator's bearer token for
+// POST /seal, separate from SUBMIT_TOKEN). Every gate fails closed when its secret is unset.
 {
     "name": "rpl-log",
     "main": "build/worker/shim.mjs",

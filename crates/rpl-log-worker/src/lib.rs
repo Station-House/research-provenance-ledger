@@ -12,8 +12,15 @@ mod config;
 mod entry;
 mod frontend;
 mod metadata;
+mod seal;
 mod sequencer_do;
 mod signer;
+
+/// TEST-ONLY: RFC 3161 tokens by the fixture authorities of `rpl-tlog`'s tests, for the unit
+/// tests of `/seal`.
+#[cfg(test)]
+#[path = "../../rpl-tlog/tests/common/tsa.rs"]
+mod test_only_tsa;
 
 pub(crate) use entry::RplLogEntry;
 pub(crate) use metadata::RplSequenceMetadata;

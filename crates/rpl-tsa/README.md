@@ -23,8 +23,8 @@ pass on 1.88.0).
   (`validate_authorities`). When an authority rotates to a certificate that isn't pinned, its
   tokens stop verifying until a pin is added, which in the ledger is a `ParamChange` to
   `P_tsa_list` (SPEC §7.5). Public authorities rotate often (see the fixtures table: one public
-  signing certificate is valid for six weeks). `rpl-tlog`'s genesis currently lists one pin per
-  authority; whether it may list several is a SPEC question this crate leaves open.
+  signing certificate is valid for six weeks). `rpl-tlog`'s genesis (format 2, D56) lists one
+  to four pins per authority, so a rotation can be pinned ahead of time.
 - **Algorithms (D51):** RSA with a modulus of at least 3072 bits (PKCS#1 v1.5 or PSS) with
   SHA-256, SHA-384 or SHA-512, or ECDSA P-384 with SHA-384 or SHA-512. Everything else
   (RSA-2048, P-256, SHA-1, Ed25519, …) is a `Disallowed` error naming what was found. RSA keys

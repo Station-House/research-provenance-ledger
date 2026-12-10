@@ -24,7 +24,7 @@
 //! once by name, and no pin may appear under two names ([`validate_authorities`]). When an
 //! authority rotates to a certificate that isn't pinned, its tokens stop verifying until a pin is
 //! added (in the ledger, by a `ParamChange` to `P_tsa_list`, SPEC §7.5). `rpl-tlog`'s genesis
-//! currently lists one pin per authority.
+//! (format 2, D56) lists one to four pins per authority.
 //!
 //! Tokens are classical signatures. D51 allows only RSA with a modulus of at least 3072 bits
 //! (PKCS#1 v1.5 or PSS) with SHA-256, SHA-384 or SHA-512, and ECDSA on P-384 with SHA-384 or
@@ -83,7 +83,9 @@
 //! tokens supplied out of band must never decide `T_ckpt`, `T_late` or O9a. The `k_tsa` threshold, the median
 //! `T_ckpt` and the latest `T_late` belong to `rpl-tlog`.
 //!
-//! **Status: v0.1.0.** Not yet wired into `rpl-tlog`'s checkpoint verification.
+//! **Status: v0.1.0.** `rpl-tlog` (0.4.1) counts a seal's tokens with [`attestations`], over the
+//! tokens of the seal's seal record in their logged order (D57), and its sequencer checks every
+//! token with [`verify_token`] before appending one.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

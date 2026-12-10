@@ -1,20 +1,21 @@
 //! What an attested seal proves about time (SPEC §7.2, O3, O23, D47, D54).
 //!
 //! A seal's **attestations** are its witnesses' cosignature timestamps ([`CosignedCheckpoint`])
-//! or, in the timestamp-authority phase, the `genTime`s of the RFC 3161 tokens counted for it
-//! (D57; the TSA-attested seal type comes in a later release). Both are whole seconds, held as
-//! Unix milliseconds. Every function here takes any implementor of the sealed trait
-//! [`AttestedTimes`], so a TSA-attested seal plugs in by implementing it inside this crate.
+//! or, in the timestamp-authority phase, the `genTime`s of the RFC 3161 tokens of its counted
+//! seal record, one per authority ([`crate::seal::SealAttestedCheckpoint`], D57). Both are whole
+//! seconds, held as Unix milliseconds. Every function here takes any implementor of the sealed
+//! trait [`AttestedTimes`].
 //!
 //! - **`T_late`** ([`latest_time`]) is the latest attestation time. With fewer than `k` faulty
 //!   attesters at least one attestation is honest, so everything in the seal existed strictly
 //!   before `T_late + 1 s` on that honest attester's clock. A faulty attester can only push
 //!   `T_late` later, which makes [`committed_before`] fail: a liveness cost, never a safety one.
 //! - **`T_ckpt`** ([`checkpoint_time`]) is the median: the **lower middle** element
-//!   `t_{⌊(m−1)/2⌋}` of the sorted times `t_0 ≤ … ≤ t_{m−1}` (SPEC §7.2; to be pinned by O23's Lean
-//!   proof, which follows). With `f` faulty attesters and `2f < k ≤ m`, it
-//!   lies between the smallest and largest honest time ([`lower_median`] says why; the tests check
-//!   it exhaustively for small `m`). O9a judges overdue receipts on it
+//!   `t_{⌊(m−1)/2⌋}` of the sorted times `t_0 ≤ … ≤ t_{m−1}` (SPEC §7.2). With `f` faulty
+//!   attesters and `2f < k ≤ m`, it lies between the smallest and largest honest time: O23,
+//!   proved in Lean (`lean/ProvenanceLedger/Time.lean`: `O23_ckpt`, with `O23_late` for
+//!   `T_late`, and `tCkpt_eq_lowerMedian`, which shows the proof's `T_ckpt` is this lower median).
+//!   [`lower_median`] says why, and the tests check it exhaustively for small `m`. O9a judges overdue receipts on it
 //!   ([`crate::receipt_status`], D54).
 //!
 //! Every function returns `None` for a checkpoint with no attestations (for example one opened
@@ -28,10 +29,13 @@ mod sealed {
     /// The seal: only this crate can implement [`super::AttestedTimes`].
     pub trait Sealed {}
     impl Sealed for crate::witness::CosignedCheckpoint {}
+    impl Sealed for crate::seal::SealAttestedCheckpoint {}
 }
 
-/// A verified checkpoint with time attestations: today a witnessed [`CosignedCheckpoint`]; the
-/// TSA-attested seal type (D57) will implement it too. Sealed: only this crate's verified types
+/// A verified checkpoint with time attestations: a witnessed [`CosignedCheckpoint`], or a seal
+/// counted by the log-order scan of seal records ([`crate::seal::SealAttestedCheckpoint`], D57;
+/// a merely valid record, [`crate::seal::VerifiedSealRecord`], has no times). Sealed: only
+/// this crate's verified types
 /// implement it, so no caller can pass arbitrary times to [`checkpoint_time`],
 /// [`committed_before`] or [`crate::receipt_status`].
 pub trait AttestedTimes: sealed::Sealed {

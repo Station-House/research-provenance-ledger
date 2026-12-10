@@ -1,5 +1,83 @@
 # Changelog
 
+## 0.4.1 (2026-12-10)
+
+Seal records (SPEC v0.3.4, D57, the CTO's A′): in the timestamp-authority phase a seal's time
+comes only from its **seal record**, one log entry holding the seal's checkpoint and its RFC 3161
+tokens, signed by the log key under the new signature kind 3. **Additive:** every 0.4.0 signature
+is unchanged, so code written against `tlog-api-v0.4.0` builds unchanged (`SignatureKind` was
+already `#[non_exhaustive]`, so its new variant isn't a breaking change).
+
+### Added
+
+- **`seal`** ([`seal`](src/seal.rs), normative module documentation and the vector
+  `tests/vectors/seal-record-v1.txt`):
+  - the formats `rpl-seal-request/v1` (the operator's `POST /seal` body, `SealRequest`),
+    `rpl-seal-record/v1` (the log entry, `SealRecord`, starting with the magic line
+    `SEAL_RECORD_MAGIC`) and the kind-3 note `rpl-seal/v1` (the checkpoint text the tokens
+    attest, the token count and each token's SHA-256), with strict parsing and the 65 535-byte
+    entry budget (`SealRequest::record_len` is exact; `SealRequest::sign` refuses an oversize
+    record before signing with `SealError::TooLarge`);
+  - `SealRequest::check_for_append`: the sequencer's checks before appending (every token
+    valid, no authority twice, at least `P_k_tsa`, the root the log's own at `size(S)`);
+  - `SealRecord::verify`: validity at a leaf index (the kind-3 signature, `0 < size(S) ≤ i`, the
+    root consistent with the log, at most `|P_tsa_list|` distinct tokens matching their signed
+    hashes, at least `P_k_tsa` authorities taking the first valid token per authority) and
+    finality (a trusted checkpoint `M` covering the record, with the record's inclusion proof
+    and the consistency proof from `S` to `M`; no full tree). It returns a
+    `VerifiedSealRecord`, which deliberately does **not** implement `AttestedTimes` and exposes
+    no token times (only the names of the authorities that met the rule, `authorities()`): `S`
+    is a seal only when its record counts, which only the log-order scan can decide;
+  - `SealScanner` (with `scan_tiles`): the log-order scan deciding which records count (the
+    first valid record per size, sizes strictly increasing). It reads **every** entry of a
+    trusted checkpoint `M`'s tree from leaf 0, contiguously, each authenticated against `M`
+    (`observe` takes every entry's inclusion proof, refuses a gap or a repeat with
+    `SealError::OutOfOrder`, and `observed()` says how far it has read), and leaf 0 must be the
+    log's genesis (`SealError::GenesisMismatch`, also from `scan_tiles`). Its counted seals,
+    `SealAttestedCheckpoint` (made only by the scan), implement `AttestedTimes` with the counted
+    tokens' `genTime`s (one per authority), so `checkpoint_time`, `latest_time`,
+    `committed_before` and `receipt_status` work on them unchanged. Relying parties scan seal
+    records in log order and take times only from the scan;
+  - `SealAlarm`, raised for every structural defect in a record whose kind-3 signature
+    verifies: malformed (record framing or note), another origin, `size(S)` 0 or past its own
+    index, a root that isn't the log's (judged only on a root proven to be the log's), more
+    tokens than `|P_tsa_list|`, duplicate tokens, a carried token that isn't the one its note
+    lists, and a size not above an earlier valid record's. A structurally sound record whose
+    tokens don't reach `P_k_tsa` is ignored without an alarm (`SealVerdict::Ignored` with
+    `SealError::InsufficientAuthorities`): tokens can stop verifying with no fault by the
+    operator. `SealVerdict`, `ScanError`;
+  - `is_reserved_entry` and `SEAL_RECORD_PREFIX` (`"rpl-seal-record/"`): what the sequencer's
+    `add-entry` refuses, so only `/seal` appends seal records.
+- `SignatureKind::SealRecord` (kind 3); `WitnessPolicy` verifies kind-3 notes.
+- `tiles::root_tiles(size, tree_size)` and `TileSet::root_at(cp, size)`: the log's root at an
+  earlier size, from hash tiles authenticated against a checkpoint (an empty checkpoint must
+  have the empty root).
+- `api::SEAL_PATH` (`"seal"`).
+- TEST-ONLY: the fixture authorities `tests/fixtures/tsa` (P-384 certificates and their committed
+  private keys, with `gen.sh`), the token builder `tests/common/tsa.rs`, and the example
+  `test_only_seal_request` that mints a seal request for a local dev sequencer. Dev-dependencies
+  `der`, `p384` and `x509-cert` sign the TEST-ONLY tokens; no runtime dependency changes.
+
+### Migration
+
+None needed. To use seal records: a verifier in the timestamp-authority phase scans the log
+with `SealScanner`, every entry from leaf 0 (or verifies one with `SealRecord::verify` and a covering
+checkpoint, which shows validity and finality only), and passes the scan's counted
+`SealAttestedCheckpoint` wherever a witnessed `CosignedCheckpoint` went before
+(`checkpoint_time`, `receipt_status`, …). A sequencer refuses
+`add-entry` bodies for which `seal::is_reserved_entry` holds.
+
+### Documentation
+
+- `time`: `T_ckpt`'s bound (O23) is now proved in Lean (`lean/ProvenanceLedger/Time.lean`:
+  `O23_ckpt`, `O23_late`, and `tCkpt_eq_lowerMedian`, which ties the proof's `T_ckpt` to
+  `lower_median`).
+
+### Not in this release
+
+`ParamChange` after genesis (so seals verify under the genesis's `P_tsa_list` and `P_k_tsa`), the
+cutover out of the timestamp-authority phase, and the reserved composite witness cosignature.
+
 ## 0.4.0 (2026-12-10)
 
 The median `T_ckpt` and genesis format 2 (SPEC v0.3.4: D54, D55, D56). **Breaking:** every

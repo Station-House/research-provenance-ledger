@@ -7,6 +7,8 @@
 
 #![allow(dead_code)]
 
+pub mod tsa;
+
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use ml_dsa::{B32, ExpandedSigningKey, MlDsa44};

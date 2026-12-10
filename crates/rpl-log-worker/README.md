@@ -14,6 +14,7 @@ deployment.
 
 ```text
  client ── POST /add-entry (Bearer SUBMIT_TOKEN) ──┐
+ operator ─ POST /seal (Bearer SEAL_TOKEN) ────────┤ (seal: straight to the Sequencer DO)
         ── GET /receipt/<i>, /checkpoint,          │
            /tile/..., /receipt-batch/... ───────┐  │
                                                 ▼  ▼
@@ -30,6 +31,9 @@ deployment.
                                          ▼             │
                 ┌────────────────────────────────────────────────────────┐
                 │ Sequencer DO (GenericSequencer, one per log)           │
+                │  /seal: one at a time (and one record in the pool);    │
+                │   checks, signs kind 3, writes the seal floor, then    │
+                │   adds the record to the pool (a detached task)        │
                 │  initialize: empty log → genesis is the pool's first   │
                 │  alarm every P_batch (p_batch_millis):                 │
                 │   1. retry a pending receipt-batch callback            │
@@ -46,6 +50,7 @@ deployment.
                                            ▼
      R2 public_<name>: checkpoint, tile/<L>/..., tile/entries/..., receipt-batch/<20 digits>
      KV cache_<name>: lookup key (SHA-256 of the entry) → metadata
+     Sequencer DO storage: Azul's state, and the seal floor (rpl_seal_floor)
      Cleaner DO: deletes partial tiles superseded by full ones (verifies the checkpoint with
                  the genesis's log key; never reads the signing secret)
 ```
@@ -77,6 +82,45 @@ Workers CPUs), which must fit in a round with margin; and each idle round's stor
 R2 upload cost about 17 000 rounds a day at 5 s, against 86 400 at 1 s. The dev value (1 s) is
 for a quick local loop only. The CTO sets `P_batch` within `0 < P_batch ≤ P_seal_min`.
 
+## Seal records (`POST /seal`, SPEC §7.2, D57)
+
+In the timestamp-authority phase a seal's time comes only from its **seal record**: one log entry
+holding the seal `S`'s checkpoint and its RFC 3161 tokens, signed with the log key under
+signature kind 3. The operator takes a seal (a batch checkpoint served at `GET /checkpoint`),
+fetches tokens over its canonical checkpoint text from at least `P_k_tsa` authorities, and posts
+them as an `rpl-seal-request/v1` body. `rpl-tlog`'s `seal` module documentation is normative for
+the three formats (`rpl-seal-request/v1`, `rpl-seal-record/v1`, the kind-3 note `rpl-seal/v1`)
+and the verifier's rules; `src/seal.rs` documents the Worker's side.
+
+The request goes straight to the Sequencer Durable Object (never through a batcher), which
+admits **one seal at a time** and, before anything is appended or signed, checks that the genesis
+is in the timestamp-authority phase; the body parses; `size(S)` is above the **seal floor**;
+`S` names the log's origin with `0 < size(S) ≤` the current tree size; `S`'s root is the log's
+root at `size(S)`, computed from the hash tiles the log has written and authenticated against
+its current checkpoint (never from the request); every token is valid over `S` under the
+genesis's authorities, with no authority twice, at most `|P_tsa_list|` tokens and at least
+`P_k_tsa` authorities; and the record fits `max_entry_size` (computed exactly before signing).
+It then signs the record (kind 3, with the log signer; the idle-checkpoint cache isn't used),
+**writes the floor `size(S)` to Durable Object storage, and only then adds the record to the
+pool**, and answers with the record's receipt once its round is sequenced.
+
+**Monotonicity.** The log never holds two seal records whose sizes don't strictly increase: one
+seal request runs at a time (a concurrent one is `409`, not queued), the floor is durable before
+the record can be sequenced, and any later request with `size(S) ≤ floor` is `409`. The append
+runs as a task detached from the HTTP request and holds a **pool latch** until the record has
+left Azul's pool (sequenced, or dropped by a failed round): if the operator's request times out
+or disconnects while the record waits for its round, every `/seal` stays `409` until that round
+has run, so two seal records are never in one pool. If the
+isolate dies between the floor write and sequencing, or the append fails, that seal is lost and
+the operator takes a later, larger one: a missing seal only delays, while a duplicate would be
+self-verifying evidence of misbehaviour. **`POST /add-entry` refuses any entry that starts with
+`rpl-seal-record/`**, so nobody can append a copy of a valid record.
+
+**Size budget.** A record must fit one entry (65 535 bytes). With the code-1 log key the
+signature line is about 16.7 KB, leaving about 48.7 KB for the tokens: six to eleven real public
+tokens (4.2 to 7.6 KiB each with certificates), above `P_k_tsa ≥ 3`. One token from each of six
+public authorities (37.1 KB measured) makes a record of about 54.4 KB, with 11 KB to spare.
+
 ## HTTP API
 
 | Request | Response |
@@ -88,6 +132,15 @@ for a quick local loop only. The CTO sets `P_batch` within `0 < P_batch ≤ P_se
 | | `503` with `rpl-leaf-index` and `Retry-After`: sequenced, but the receipt batch can't be read yet; retry `GET /receipt/<index>` |
 | | `503` without `rpl-leaf-index`: the sequencer or batcher failed (with batchers, a full pool also surfaces here); retry |
 | | `500`: an existing batch doesn't hold this entry at the index the sequencer returned (logged with `error!`; never answered with another entry's receipt) |
+| | `400` also for an entry starting with `rpl-seal-record/`: only `/seal` appends seal records |
+| `POST /seal` (timestamp-authority phase only), body an `rpl-seal-request/v1`, header `Authorization: Bearer <SEAL_TOKEN>` | `200`, body the seal record's receipt (`rpl-entry-receipt/v1`), header `rpl-leaf-index`, as `add-entry`; `503` with `rpl-leaf-index` if its receipt batch isn't readable yet |
+| | `401`: missing or wrong token (`SUBMIT_TOKEN` doesn't open it), or `SEAL_TOKEN` unset (fails closed) |
+| | `404`: the genesis isn't in the timestamp-authority phase |
+| | `400`: not a well-formed `rpl-seal-request/v1` of 1 to 65 535 bytes |
+| | `409`: another seal is in progress, the last seal record is still waiting for its sequencing round, `size(S)` is not above the seal floor (a duplicate or smaller seal), or the log has no checkpoint yet |
+| | `413`: the record would exceed `max_entry_size` |
+| | `422`: another origin, `size(S)` 0 or beyond the tree, `S`'s root isn't the log's, an invalid token, an authority twice, more tokens than authorities, or fewer than `P_k_tsa` |
+| | `503` without `rpl-leaf-index`: the floor couldn't be written (nothing appended), or the append failed after the floor moved (take a later seal); `500`: internal error |
 | `GET /receipt/<index>` (decimal, no leading zeros) | `200` with the same receipt bytes `add-entry` returned, `Cache-Control: public, max-age=604800, immutable` and `Access-Control-Allow-Origin: *`; `400` for a malformed index; `404` if the index isn't sequenced (checked against the checkpoint first); `503` if it is but the tail batch isn't written yet (the callback is being retried); `500` with `error!` if its batch is missing while a later batch exists (it will never be written). `404`, `503` and `500` are `no-store` |
 | `GET /checkpoint` | the signed checkpoint note, `Cache-Control: no-store` |
 | `GET /tile/<path>` | a C2SP `tlog-tiles` hash tile or entry bundle (`tile/entries/...`), `Cache-Control: public, max-age=604800, immutable` (full and partial tiles never change); only canonical tile paths are looked up, anything else is `404` |
@@ -100,7 +153,9 @@ bytes: the batch object is written once and never re-signed.
 The `add-entry` response is `no-store`.
 
 `SUBMIT_TOKEN` is an **interim operator gate**, not the ledger's authentication: record-level
-authentication comes with SPEC §9's records.
+authentication comes with SPEC §9's records. `SEAL_TOKEN` is the operator's own credential for
+`/seal`, separate from `SUBMIT_TOKEN` so a submitter can never append a seal record; both are
+compared the same way and fail closed.
 
 ## Receipts
 
@@ -218,6 +273,9 @@ wrangler build command if missing, as in Azul.
 
 ```sh
 cargo run -p rpl-ops -- dev-setup --dir crates/rpl-log-worker   # dev key, genesis, .dev.vars
+# or, to try POST /seal with TEST-ONLY tokens (see below):
+#   cargo run -p rpl-ops -- dev-setup --dir crates/rpl-log-worker --force \
+#     --test-only-tsa-dir crates/rpl-tlog/tests/fixtures/tsa
 cd crates/rpl-log-worker
 npm ci
 RPL_GENESIS_FILE=.dev/genesis.bin npx wrangler -e dev dev       # local only (Miniflare)
@@ -230,26 +288,38 @@ RPL_GENESIS_FILE=.dev/genesis.bin npx wrangler -e dev dev       # local only (Mi
   exists so the workspace builds and lints without a local setup. `rpl-ops dev-setup` writes a
   fresh key and matching genesis to `.dev/` and `.dev.vars`, all gitignored. The dev genesis is in
   the timestamp-authority phase with three **placeholder** authorities (`dev-placeholder-1` to
-  `-3`, one pin each, zero but for the last byte, since a genesis needs distinct pins). Genesis
+  `-3`, one pin each, zero but for the last byte, since a genesis needs distinct pins), so
+  `/seal` refuses every token; with `--test-only-tsa-dir` it pins the **TEST-ONLY** fixture
+  authorities of `rpl-tlog`'s tests instead, whose private keys are committed, and
+  `cargo run -p rpl-tlog --example test_only_seal_request -- <checkpoint file> a,b,c` mints a
+  TEST-ONLY seal request over a checkpoint fetched from `GET /checkpoint` (post it with
+  `Authorization: Bearer $SEAL_TOKEN`). Never use either for a real log. `.dev.vars` holds
+  `LOG_SIGNING_KEY`, `SUBMIT_TOKEN` and `SEAL_TOKEN`. Genesis
   format 2 (`rpl-tlog` 0.4.0); regenerate `genesis.dev.bin` with
   `cargo run -p rpl-ops -- genesis --params crates/rpl-log-worker/genesis.dev.json --out
   crates/rpl-log-worker/genesis.dev.bin --force`.
-- **Transitive dependencies.** Since `rpl-tlog` 0.4.0 depends on `rpl-tsa` (for the genesis's
-  timestamp-authority pins), the Worker's build includes the `RustCrypto` crates `rsa`, `p384`, `x509-cert`
-  and `der`, which it doesn't use; they could be put behind an `rpl-tlog` feature later if the
-  bundle size matters.
+- **Transitive dependencies.** `rpl-tlog` depends on `rpl-tsa`, so the Worker's build includes
+  the `RustCrypto` crates `rsa`, `p384`, `x509-cert` and `der`. `POST /seal` uses them in the
+  timestamp-authority phase: the Sequencer verifies every token of a seal request
+  (`rpl_tlog::SealRequest::check_for_append`, through `rpl_tsa::verify_token`). Only a build
+  for a witnessed-phase-only log could do without them (behind an `rpl-tlog` feature, if the
+  bundle size ever matters).
 - **Stable Rust, `panic = abort`.** Azul builds with `--panic-unwind` and legacy exception
   handling, which need nightly. This crate builds on stable without them: a panic aborts the
   isolate, and the Durable Objects recover from their storage (Azul's sequencer is built to
   reload its state).
-- `scripts/e2e.sh` regenerates the dev key and genesis, starts `wrangler dev` with fresh state in
-  a temporary directory, runs `cargo test -p rpl-log-worker --test e2e -- --ignored`, and stops
-  wrangler.
+- `scripts/e2e.sh` regenerates the dev key and genesis (pinning the TEST-ONLY authorities),
+  starts `wrangler dev` with fresh state in a temporary directory, runs
+  `cargo test -p rpl-log-worker --test e2e -- --ignored` (with `SUBMIT_TOKEN` and `SEAL_TOKEN`
+  from `.dev.vars`), and stops wrangler. The seal part posts TEST-ONLY seals (auth, refusals,
+  two concurrent requests for one size giving one record, the floor, `add-entry`'s refusal of
+  the record's bytes) and verifies the records through `rpl-tlog` once a later checkpoint covers
+  them.
 
 ## Security notes
 
 - **What the sequencer trusts.** The Workers runtime and its isolation of secrets; its Durable
-  Object storage (checkpoint, staging, dedup ring, callback record) and the R2 bucket it writes;
+  Object storage (checkpoint, staging, dedup ring, callback record, seal floor) and the R2 bucket it writes;
   the embedded config and genesis (fixed at build time); the runtime's `crypto.getRandomValues`
   for hedged signing (a failing random source panics rather than sign without randomness); and
   Azul's `generic_log_worker` at the pinned rev. It doesn't trust what it reads back from R2 to

@@ -34,8 +34,7 @@ use crate::time::{parse_generalized_time, secs_to_ms};
 /// by name** however many of its pins appear ([`attestations`]). Adding a pin is, in the ledger, a
 /// `ParamChange` to `P_tsa_list` (SPEC §7.2 and §7.5).
 ///
-/// `rpl-tlog`'s genesis currently lists one pin per authority; whether a genesis entry may carry
-/// several is a SPEC question this crate leaves open.
+/// `rpl-tlog`'s genesis (format 2, D56) lists one to four pins per authority.
 ///
 /// Implemented for `(name, cert_sha256)` and `(name, Vec<cert_sha256>)` pairs; a caller with its
 /// own authority type (such as `rpl-tlog`'s genesis `TimestampAuthority`) can implement it

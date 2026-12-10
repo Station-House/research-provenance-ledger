@@ -1429,14 +1429,16 @@ dependencies = [
 
 [[package]]
 name = "rpl-log-worker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "der",
  "futures-util",
  "generic_log_worker",
  "getrandom 0.4.4",
  "log",
+ "p384",
  "reqwest",
  "rpl-tlog",
  "serde",
@@ -1451,12 +1453,13 @@ dependencies = [
  "tokio",
  "tower-service",
  "worker",
+ "x509-cert",
  "zeroize",
 ]
 
 [[package]]
 name = "rpl-ops"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.4",
@@ -1486,12 +1489,14 @@ dependencies = [
 
 [[package]]
 name = "rpl-tlog"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.22.1",
+ "der",
  "ed25519-dalek",
  "getrandom 0.4.4",
  "ml-dsa",
+ "p384",
  "rand 0.10.5",
  "rpl-sig",
  "rpl-tsa",
@@ -1504,6 +1509,7 @@ dependencies = [
  "tlog_core",
  "tlog_cosignature",
  "tlog_tiles",
+ "x509-cert",
 ]
 
 [[package]]
