@@ -1,9 +1,9 @@
 // The entrypoint follows the shape of Azul's `ct_worker` frontend (Copyright (c) 2025
 // Cloudflare, Inc.; BSD-3-Clause, https://opensource.org/licenses/BSD-3-Clause).
 
-//! The Worker's HTTP API (the crate README documents it): `POST /add-entry`,
-//! `GET /receipt/<index>`, and the public objects `GET /checkpoint`, `GET /tile/...` and
-//! `GET /receipt-batch/...`.
+//! The Worker's HTTP API (the crate README documents it): `POST /add-entry`, the operator's
+//! `POST /seal` (timestamp-authority phase), `GET /receipt/<index>`, and the public objects
+//! `GET /checkpoint`, `GET /tile/...` and `GET /receipt-batch/...`.
 
 use axum::{
     Router,
@@ -18,7 +18,11 @@ use generic_log_worker::{
     get_durable_object_stub, init_logging, load_cache_kv, load_public_bucket,
     put_cache_entry_metadata, serialize,
 };
-use rpl_tlog::{Checkpoint, LeafIndex, Note};
+use rpl_tlog::{
+    Checkpoint, LeafIndex, Note,
+    genesis::BootstrapPhase,
+    seal::{MAX_SEAL_RECORD_LEN, is_reserved_entry},
+};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
 use tlog_checkpoint::CheckpointText;
@@ -30,15 +34,20 @@ use worker::*;
 use zeroize::Zeroizing;
 
 use crate::{
-    CONFIG, RplSequenceMetadata,
+    CONFIG, GENESIS, RplSequenceMetadata,
     batch::{
         BATCH_KEY_PREFIX, BatchObject, ListFrom, ListPage, batch_key, find_batch_start,
         parse_batch_key,
     },
+    seal::{SEAL_ENDPOINT, SealOutcome},
 };
 
 /// The Worker secret holding the interim submission token.
 pub const SUBMIT_TOKEN_SECRET: &str = "SUBMIT_TOKEN";
+
+/// The Worker secret holding the operator's seal token (`POST /seal`), separate from
+/// [`SUBMIT_TOKEN_SECRET`].
+pub const SEAL_TOKEN_SECRET: &str = "SEAL_TOKEN";
 
 /// The response header naming an accepted entry's leaf index (on `200` and `503` from
 /// `add-entry`, and on `GET /receipt/<index>`).
@@ -68,6 +77,7 @@ async fn main(req: HttpRequest, env: Env, _ctx: Context) -> Result<axum::http::R
     }
     let response = Router::new()
         .route("/add-entry", post(add_entry))
+        .route("/seal", post(seal))
         .route("/receipt/{index}", get(get_receipt))
         .route("/checkpoint", get(get_checkpoint))
         .route("/tile/{*path}", get(get_tile))
@@ -210,20 +220,33 @@ async fn read_batch(bucket: &Bucket, first_index: LeafIndex) -> Result<Option<Ba
         .map_err(Error::RustError)
 }
 
-/// `POST /add-entry`.
-#[worker::send]
-async fn add_entry(State(env): State<Env>, headers: HeaderMap, body: Body) -> AxumResponse {
-    let token = env
-        .secret(SUBMIT_TOKEN_SECRET)
-        .ok()
-        .map(|s| Zeroizing::new(s.to_string()));
+/// Whether `headers` carry the secret `name` as a bearer token ([`authorized`]); logs an unset
+/// secret, which fails closed.
+fn authorized_by(env: &Env, headers: &HeaderMap, name: &str) -> bool {
+    let token = env.secret(name).ok().map(|s| Zeroizing::new(s.to_string()));
     if token.as_deref().is_none_or(String::is_empty) {
         log::error!(
-            "{}: {SUBMIT_TOKEN_SECRET} is unset: refusing every submission",
+            "{}: {name} is unset: refusing every request it gates",
             CONFIG.name
         );
     }
-    if !authorized(&headers, token.as_ref().map(|t| t.as_str())) {
+    authorized(headers, token.as_ref().map(|t| t.as_str()))
+}
+
+/// The `add-entry` refusal for a body that starts with the seal-record prefix: only `/seal`
+/// appends seal records, so nobody can resubmit a copy of one (which would read as a duplicate
+/// seal, operator misbehaviour; D57).
+fn reserved_entry() -> AxumResponse {
+    plain(
+        StatusCode::BAD_REQUEST,
+        "entries starting with rpl-seal-record/ are reserved for seal records\n",
+    )
+}
+
+/// `POST /add-entry`.
+#[worker::send]
+async fn add_entry(State(env): State<Env>, headers: HeaderMap, body: Body) -> AxumResponse {
+    if !authorized_by(&env, &headers, SUBMIT_TOKEN_SECRET) {
         return unauthorized();
     }
     let max = usize::try_from(CONFIG.max_entry_size).unwrap_or(usize::MAX);
@@ -233,10 +256,82 @@ async fn add_entry(State(env): State<Env>, headers: HeaderMap, body: Body) -> Ax
             "the entry must be 1 to max_entry_size bytes\n",
         );
     };
+    if is_reserved_entry(&data) {
+        return reserved_entry();
+    }
     match sequence_and_receipt(&env, data.to_vec()).await {
         Ok(resp) => resp,
         Err(e) => internal(e),
     }
+}
+
+/// `POST /seal`: the operator's seal request, handled by the Sequencer Durable Object
+/// (`crate::seal`); answers with the seal record's receipt, as `add-entry` does.
+#[worker::send]
+async fn seal(State(env): State<Env>, headers: HeaderMap, body: Body) -> AxumResponse {
+    if GENESIS.bootstrap() != BootstrapPhase::TimestampAuthority {
+        return plain(
+            StatusCode::NOT_FOUND,
+            "no seal records outside the timestamp-authority phase\n",
+        );
+    }
+    if !authorized_by(&env, &headers, SEAL_TOKEN_SECRET) {
+        return unauthorized();
+    }
+    let Some(data) = read_entry(body, MAX_SEAL_RECORD_LEN).await else {
+        return plain(
+            StatusCode::BAD_REQUEST,
+            "the seal request must be 1 to 65535 bytes\n",
+        );
+    };
+    match seal_and_receipt(&env, data.to_vec()).await {
+        Ok(resp) => resp,
+        Err(e) => internal(e),
+    }
+}
+
+async fn seal_and_receipt(env: &Env, request: Vec<u8>) -> Result<AxumResponse> {
+    let stub = get_durable_object_stub(
+        env,
+        &CONFIG.name,
+        None,
+        generic_log_worker::SEQUENCER_BINDING,
+        CONFIG.location_hint.as_deref(),
+    )?;
+    let req = Request::new_with_init(
+        &format!("http://fake_url.com{SEAL_ENDPOINT}"),
+        &RequestInit {
+            method: Method::Post,
+            body: Some(request.into()),
+            ..Default::default()
+        },
+    )?;
+    let mut resp = match stub.fetch_with_request(req).await {
+        Ok(r) => r,
+        Err(e) => {
+            log::error!("{}: sequencer request failed: {e}", CONFIG.name);
+            return Ok(plain(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sequencer unavailable; retry\n",
+            ));
+        }
+    };
+    if resp.status_code() != 200 {
+        let status =
+            StatusCode::from_u16(resp.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let text = resp.text().await.unwrap_or_default();
+        return Ok((
+            status,
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            text,
+        )
+            .into_response());
+    }
+    let outcome: SealOutcome = deserialize(&resp.bytes().await?)?;
+    receipt_after_sequencing(env, &outcome.metadata, &outcome.record).await
 }
 
 /// Submits the entry to the sequencer (through a batcher if configured) unless the long-term
@@ -318,12 +413,21 @@ async fn sequence_and_receipt(env: &Env, data: Vec<u8>) -> Result<AxumResponse> 
         Ok(m) => m,
         Err(resp) => return Ok(resp),
     };
-    // The receipt, from the batch the sequencer wrote before releasing the metadata.
+    receipt_after_sequencing(env, &metadata, &pending.data).await
+}
+
+/// The receipt of `data`, sequenced with `metadata`, from the batch the sequencer wrote before
+/// releasing the metadata.
+async fn receipt_after_sequencing(
+    env: &Env,
+    metadata: &RplSequenceMetadata,
+    data: &[u8],
+) -> Result<AxumResponse> {
     let bucket = load_public_bucket(env, &CONFIG.name)?;
     let Some(batch) = read_batch(&bucket, metadata.old_tree_size).await? else {
         return Ok(receipt_pending(metadata.leaf_index));
     };
-    let Some(wire) = batch.receipt(metadata.leaf_index, Some(&pending.data)) else {
+    let Some(wire) = batch.receipt(metadata.leaf_index, Some(data)) else {
         // The metadata (from the cache or the sequencer) disagrees with the batch already
         // written: never point the client at another entry's receipt.
         return Ok(internal(format!(
@@ -527,6 +631,16 @@ mod tests {
         let resp = unauthorized();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(resp.headers()[header::WWW_AUTHENTICATE], "Bearer");
+    }
+
+    #[test]
+    fn seal_records_are_refused_by_add_entry() {
+        let resp = reserved_entry();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(is_reserved_entry(b"rpl-seal-record/v1\n1\n"));
+        assert!(!is_reserved_entry(b"an ordinary entry"));
+        assert_ne!(SEAL_TOKEN_SECRET, SUBMIT_TOKEN_SECRET);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 [package]
 name = "rpl-log-worker"
 description = "The Research Provenance Ledger's sequencer: a C2SP tlog-tiles log with composite post-quantum checkpoints and per-batch receipts, on Cloudflare Workers (Azul's generic log Durable Objects)"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -15,7 +15,7 @@ crate-type = ["cdylib"]
 
 [build-dependencies]
 # build.rs validates the per-environment config and genesis it embeds.
-rpl-tlog = { path = "../rpl-tlog", version = "0.4.0" }
+rpl-tlog = { path = "../rpl-tlog", version = "0.4.1" }
 serde.workspace = true
 serde_json = "1.0"
 
@@ -28,7 +28,7 @@ generic_log_worker.workspace = true
 # `crypto.getRandomValues` on wasm32 (`wasm_js`).
 getrandom = { version = "0.4", features = ["sys_rng", "wasm_js"] }
 log = "0.4"
-rpl-tlog = { path = "../rpl-tlog", version = "0.4.0" }
+rpl-tlog = { path = "../rpl-tlog", version = "0.4.1" }
 serde.workspace = true
 serde_json = "1.0"
 sha2.workspace = true
@@ -46,6 +46,11 @@ zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 reqwest = { version = "0.12", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+# TEST-ONLY RFC 3161 tokens signed with rpl-tlog's fixture authorities (rpl-tlog's
+# tests/common/tsa.rs), for the `/seal` unit tests and the end-to-end test.
+der = { version = "0.8.3", default-features = false, features = ["alloc", "oid"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8"] }
+x509-cert = { version = "0.3.1", default-features = false }
 
 [lints]
 workspace = true

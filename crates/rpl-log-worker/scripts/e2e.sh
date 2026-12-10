@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # End-to-end test of the sequencer Worker under `wrangler dev` (local only; nothing deploys).
 #
-# 1. `rpl-ops dev-setup --force`: a fresh dev key, dev genesis and .dev.vars (gitignored);
+# 1. `rpl-ops dev-setup --force`: a fresh dev key, dev genesis and .dev.vars (gitignored); the
+#    dev genesis pins the TEST-ONLY fixture authorities of rpl-tlog's tests
+#    (--test-only-tsa-dir), so the test can mint its own TEST-ONLY tokens for `POST /seal`;
 # 2. `wrangler -e dev dev` with local state in a new temporary directory, built against the
 #    dev genesis (RPL_GENESIS_FILE=.dev/genesis.bin);
 # 3. waits until it answers, runs `cargo test -p rpl-log-worker --test e2e -- --ignored`;
@@ -21,7 +23,9 @@ if [ ! -x node_modules/.bin/wrangler ]; then
     npm ci --no-fund --no-audit
 fi
 
-cargo run --quiet -p rpl-ops -- dev-setup --dir "$here" --force
+# TEST-ONLY authorities: their private keys are committed for tests; never for a real log.
+cargo run --quiet -p rpl-ops -- dev-setup --dir "$here" --force \
+    --test-only-tsa-dir "$here/../rpl-tlog/tests/fixtures/tsa"
 
 state="$(mktemp -d "${TMPDIR:-/tmp}/rpl-e2e.XXXXXX")"
 log="$state/wrangler.log"
@@ -69,5 +73,6 @@ if [ "${code:-}" != "200" ] && [ "${code:-}" != "404" ]; then
 fi
 
 token="$(sed -n 's/^SUBMIT_TOKEN=//p' .dev.vars)"
-BASE_URL="$base" SUBMIT_TOKEN="$token" \
+seal_token="$(sed -n 's/^SEAL_TOKEN=//p' .dev.vars)"
+BASE_URL="$base" SUBMIT_TOKEN="$token" SEAL_TOKEN="$seal_token" \
     cargo test -p rpl-log-worker --test e2e -- --ignored --nocapture

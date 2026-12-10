@@ -4,9 +4,15 @@
 //! local state, and runs
 //!
 //! ```sh
-//! BASE_URL=http://localhost:8787 SUBMIT_TOKEN=... RPL_GENESIS_FILE=.dev/genesis.bin \
+//! BASE_URL=http://localhost:8787 SUBMIT_TOKEN=... SEAL_TOKEN=... \
+//!   RPL_GENESIS_FILE=.dev/genesis.bin \
 //!   cargo test -p rpl-log-worker --test e2e -- --ignored --nocapture
 //! ```
+//!
+//! The seal checks (`check_seals`) need a dev genesis that pins the TEST-ONLY fixture
+//! authorities (`rpl-ops dev-setup --test-only-tsa-dir ../rpl-tlog/tests/fixtures/tsa`, as
+//! `scripts/e2e.sh` runs it): the test mints its own TEST-ONLY tokens with their committed
+//! keys.
 //!
 //! `RPL_GENESIS_FILE` is relative to this crate (as in `build.rs`); `P_mmd` and the size limit
 //! come from `config.dev.json`. The log must be fresh only in that the test's own entries are
@@ -14,13 +20,20 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
+/// TEST-ONLY RFC 3161 tokens by `rpl-tlog`'s fixture authorities.
+#[path = "../../rpl-tlog/tests/common/tsa.rs"]
+mod tsa;
+
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use reqwest::{Client, StatusCode};
 use rpl_tlog::{
-    BatchTree, Checkpoint, Genesis, Hash, Note, Receipt, ReceiptBatch, WitnessPolicy, record_hash,
-    tiles::{TileSet, entry_tiles, inclusion_tiles},
+    BatchTree, Checkpoint, CosignedCheckpoint, Genesis, Hash, Note, Receipt, ReceiptBatch,
+    SealRecord, SealRequest, SealScanner, TileError, WitnessPolicy, checkpoint_time, latest_time,
+    record_hash,
+    seal::ScanError,
+    tiles::{TileSet, consistency_tiles, entry_tiles, inclusion_tiles, root_tiles},
 };
 use tlog_core::verify_inclusion_proof;
 
@@ -31,6 +44,7 @@ fn crate_dir() -> PathBuf {
 struct Ctx {
     base: String,
     token: String,
+    seal_token: String,
     client: Client,
     genesis: Genesis,
     policy: WitnessPolicy,
@@ -42,6 +56,7 @@ impl Ctx {
     fn new() -> Self {
         let base = std::env::var("BASE_URL").unwrap_or_else(|_| "http://localhost:8787".into());
         let token = std::env::var("SUBMIT_TOKEN").expect("SUBMIT_TOKEN must be set");
+        let seal_token = std::env::var("SEAL_TOKEN").expect("SEAL_TOKEN must be set");
         let genesis_file =
             std::env::var("RPL_GENESIS_FILE").unwrap_or_else(|_| ".dev/genesis.bin".into());
         let genesis = Genesis::from_bytes(&std::fs::read(crate_dir().join(genesis_file)).unwrap())
@@ -53,6 +68,7 @@ impl Ctx {
         Self {
             base: base.trim_end_matches('/').to_owned(),
             token,
+            seal_token,
             client: Client::builder()
                 .timeout(Duration::from_secs(120))
                 .build()
@@ -73,9 +89,13 @@ impl Ctx {
     }
 
     async fn post(&self, body: Vec<u8>, token: Option<&str>) -> reqwest::Response {
+        self.post_to("add-entry", body, token).await
+    }
+
+    async fn post_to(&self, path: &str, body: Vec<u8>, token: Option<&str>) -> reqwest::Response {
         let mut req = self
             .client
-            .post(format!("{}/add-entry", self.base))
+            .post(format!("{}/{path}", self.base))
             .header("content-type", "application/octet-stream")
             .body(body);
         if let Some(t) = token {
@@ -178,6 +198,7 @@ async fn sequencer_end_to_end() {
     receipts.extend(later_batches(&ctx, salt, &receipts).await);
     let cp = check_checkpoint_and_tiles(&ctx, &receipts).await;
     check_batch_object_and_errors(&ctx, &receipts, &cp).await;
+    check_seals(&ctx, salt).await;
 }
 
 /// Three more entries, one at a time: each lands in a later batch than the first wave's, and
@@ -442,4 +463,266 @@ async fn check_batch_object_and_errors(ctx: &Ctx, receipts: &Receipts, cp: &Chec
         StatusCode::NOT_FOUND
     );
     println!("unsequenced index -> 404; malformed index -> 400");
+}
+
+// =========================================================================
+// Seal records (D57)
+// =========================================================================
+
+impl Ctx {
+    /// The current checkpoint, opened under the genesis.
+    async fn checkpoint(&self) -> CosignedCheckpoint {
+        let note = self.get("/checkpoint").await.bytes().await.unwrap();
+        self.policy.open(&note).expect("checkpoint opens")
+    }
+
+    /// A checkpoint covering `index` (`size > index`), submitting an entry to close a round.
+    async fn covering(&self, index: u64, salt: u64) -> CosignedCheckpoint {
+        self.submit(format!("e2e {salt} cover {index}").into_bytes())
+            .await;
+        for _ in 0..60 {
+            let cp = self.checkpoint().await;
+            if cp.checkpoint().size > index {
+                return cp;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        panic!("no checkpoint covers {index}");
+    }
+
+    async fn fetch_tiles(&self, set: &mut TileSet, paths: Vec<String>) {
+        for p in paths {
+            if !set.contains(&p) {
+                let resp = self.get(&format!("/{p}")).await;
+                assert_eq!(resp.status(), StatusCode::OK, "{p}");
+                set.insert(p, resp.bytes().await.unwrap().to_vec());
+            }
+        }
+    }
+
+    /// A seal request over `cp` with TEST-ONLY tokens by `certs`, `genTime` now.
+    fn seal_request(cp: &Checkpoint, certs: &[&str]) -> SealRequest {
+        let imprint = rpl_tlog::rpl_tsa::checkpoint_imprint(&cp.origin, cp.size, &cp.root.0);
+        let now = now_millis() / 1000;
+        SealRequest {
+            checkpoint: cp.clone(),
+            tokens: certs.iter().map(|c| tsa::token(c, &imprint, now)).collect(),
+        }
+    }
+
+    async fn seal(&self, body: Vec<u8>, token: Option<&str>) -> reqwest::Response {
+        self.post_to("seal", body, token).await
+    }
+}
+
+/// `POST /seal` end to end: auth, refusals, one record per size under concurrency, the floor,
+/// the `add-entry` refusal of seal records, and the records verifying and counting through
+/// `rpl-tlog` once a later checkpoint covers them.
+async fn check_seals(ctx: &Ctx, salt: u64) {
+    let sealed = ctx.checkpoint().await.checkpoint().clone();
+    let body = Ctx::seal_request(&sealed, &["a", "b", "c"])
+        .to_bytes()
+        .unwrap();
+    seal_refusals(ctx, &sealed, &body).await;
+    let (index, receipt) = seal_once_under_concurrency(ctx, &sealed, &body).await;
+    let mut set = TileSet::default();
+    let entry = verify_seal(ctx, &mut set, &sealed, index, &receipt, salt).await;
+    // add-entry refuses the record's bytes, and anything with the seal-record prefix.
+    assert_eq!(
+        ctx.post(entry, Some(&ctx.token)).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        ctx.post(b"rpl-seal-record/v2\nanything".to_vec(), Some(&ctx.token))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    println!("add-entry refuses the seal record's bytes and the rpl-seal-record/ prefix (400)");
+    later_seal_and_scan(ctx, &mut set, &sealed, index, salt).await;
+}
+
+/// Auth fails closed and needs `SEAL_TOKEN`; malformed, weak and inconsistent requests are
+/// refused (nothing appended, the floor unmoved).
+async fn seal_refusals(ctx: &Ctx, sealed: &Checkpoint, body: &[u8]) {
+    assert_eq!(
+        ctx.seal(body.to_vec(), None).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        ctx.seal(body.to_vec(), Some(&ctx.token)).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        ctx.seal(b"rpl-seal-request/v1\n".to_vec(), Some(&ctx.seal_token))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let weak = Ctx::seal_request(sealed, &["a", "b"]).to_bytes().unwrap();
+    assert_eq!(
+        ctx.seal(weak, Some(&ctx.seal_token)).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let forged = Checkpoint {
+        root: Hash([1; 32]),
+        ..sealed.clone()
+    };
+    let bad_root = Ctx::seal_request(&forged, &["a", "b", "c"])
+        .to_bytes()
+        .unwrap();
+    assert_eq!(
+        ctx.seal(bad_root, Some(&ctx.seal_token)).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    println!(
+        "seal: auth fails closed (401, SUBMIT_TOKEN doesn't open it), malformed 400, too few \
+         authorities and a bad root 422"
+    );
+}
+
+/// Two simultaneous requests for one size: exactly one record; a repeat is refused.
+async fn seal_once_under_concurrency(
+    ctx: &Ctx,
+    sealed: &Checkpoint,
+    body: &[u8],
+) -> (u64, Receipt) {
+    let (first, second) = tokio::join!(
+        ctx.seal(body.to_vec(), Some(&ctx.seal_token)),
+        ctx.seal(body.to_vec(), Some(&ctx.seal_token))
+    );
+    let mut statuses = [first.status(), second.status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    let ok = if first.status() == StatusCode::OK {
+        first
+    } else {
+        second
+    };
+    let receipt = Receipt::from_wire(&ok.bytes().await.unwrap(), &ctx.policy)
+        .expect("the seal's receipt opens");
+    let index = receipt.leaf_index();
+    assert!(index >= sealed.size);
+    assert_eq!(
+        ctx.seal(body.to_vec(), Some(&ctx.seal_token))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    println!(
+        "seal: two concurrent requests for size {} gave one record, at {index}; a repeat is 409",
+        sealed.size
+    );
+    (index, receipt)
+}
+
+/// Once a later checkpoint covers it, the record verifies (O27 proofs, no full tree) with
+/// three authorities and `T_ckpt` now; returns the record's bytes.
+async fn verify_seal(
+    ctx: &Ctx,
+    set: &mut TileSet,
+    sealed: &Checkpoint,
+    index: u64,
+    receipt: &Receipt,
+    salt: u64,
+) -> Vec<u8> {
+    let mirrored = ctx.covering(index, salt).await;
+    let head = mirrored.checkpoint();
+    ctx.fetch_tiles(set, entry_tiles(index..index + 1, head.size).unwrap())
+        .await;
+    ctx.fetch_tiles(set, inclusion_tiles(index, head.size).unwrap())
+        .await;
+    ctx.fetch_tiles(set, consistency_tiles(sealed.size, head.size).unwrap())
+        .await;
+    let entry = set.entries(head, index..index + 1).unwrap().remove(0);
+    assert_eq!(record_hash(&entry), receipt.entry_hash());
+    let record = SealRecord::from_bytes(&entry).unwrap();
+    assert_eq!(record.checkpoint(), sealed);
+    let inclusion = set.inclusion_proof(head, index).unwrap();
+    let consistency = set.consistency_proof(sealed, head).unwrap();
+    let seal = record
+        .verify(index, &ctx.policy, &mirrored, &inclusion, &consistency)
+        .expect("the seal record verifies");
+    assert_eq!(seal.attestations().len(), 3);
+    let t_ckpt = checkpoint_time(&seal).unwrap();
+    assert_eq!(
+        latest_time(&seal),
+        Some(t_ckpt),
+        "three tokens minted in one second"
+    );
+    assert!(t_ckpt.abs_diff(now_millis()) < 120_000);
+    println!(
+        "seal record {index} verifies against a checkpoint of size {}: T_ckpt {t_ckpt} ms, 3 \
+         authorities",
+        head.size
+    );
+    entry
+}
+
+/// A smaller size than the floor is refused; a later, larger seal is accepted; scanning the
+/// whole log, both records count, in order, and nothing alarms.
+async fn later_seal_and_scan(
+    ctx: &Ctx,
+    set: &mut TileSet,
+    sealed: &Checkpoint,
+    index: u64,
+    salt: u64,
+) {
+    let mirrored = ctx.checkpoint().await;
+    let head = mirrored.checkpoint();
+    ctx.fetch_tiles(set, root_tiles(sealed.size - 1, head.size).unwrap())
+        .await;
+    let below = Checkpoint {
+        origin: sealed.origin.clone(),
+        size: sealed.size - 1,
+        root: set.root_at(head, sealed.size - 1).unwrap(),
+    };
+    assert_eq!(
+        ctx.seal(
+            Ctx::seal_request(&below, &["a", "b", "c"])
+                .to_bytes()
+                .unwrap(),
+            Some(&ctx.seal_token)
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    let later = head.clone();
+    assert!(later.size > sealed.size);
+    let resp = ctx
+        .seal(
+            Ctx::seal_request(&later, &["b", "c", "d2"])
+                .to_bytes()
+                .unwrap(),
+            Some(&ctx.seal_token),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let later_index = Receipt::from_wire(&resp.bytes().await.unwrap(), &ctx.policy)
+        .unwrap()
+        .leaf_index();
+    println!("seal: a smaller size than the floor is 409; a later seal at {later_index}");
+
+    let mirrored = ctx.covering(later_index, salt).await;
+    let size = mirrored.checkpoint().size;
+    ctx.fetch_tiles(set, entry_tiles(0..size, size).unwrap())
+        .await;
+    let scan = loop {
+        match SealScanner::scan_tiles(&ctx.policy, &mirrored, set) {
+            Ok(scan) => break scan,
+            Err(ScanError::Tile(TileError::MissingTile(p))) => {
+                ctx.fetch_tiles(set, vec![p]).await;
+            }
+            Err(e) => panic!("scan: {e}"),
+        }
+    };
+    let counted: Vec<(u64, u64)> = scan
+        .counted()
+        .iter()
+        .map(|c| (c.checkpoint().size, c.leaf_index()))
+        .collect();
+    assert_eq!(counted, [(sealed.size, index), (later.size, later_index)]);
+    assert_eq!(scan.alarms(), []);
+    println!("the log's scan: seals (size, index) {counted:?} count, no alarms");
 }
