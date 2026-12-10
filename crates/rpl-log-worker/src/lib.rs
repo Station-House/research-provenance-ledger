@@ -39,8 +39,8 @@ pub(crate) static GENESIS_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"),
 pub(crate) static GENESIS: LazyLock<Genesis> =
     LazyLock::new(|| Genesis::from_bytes(GENESIS_BYTES).expect("build.rs validated the genesis"));
 
-/// The startup check every component runs: the configuration is valid and its origin is the
-/// genesis's.
+/// The startup check every component runs: the configuration is valid, asks for the TEST-ONLY
+/// hooks only in a build that has them, and its origin is the genesis's.
 ///
 /// # Errors
 ///
@@ -48,6 +48,7 @@ pub(crate) static GENESIS: LazyLock<Genesis> =
 pub(crate) fn check_config() -> Result<(), String> {
     CONFIG
         .validate()
+        .and_then(|()| CONFIG.check_hooks(cfg!(feature = "test-only-hooks")))
         .map_err(|e| format!("refusing to start: config: {e}"))?;
     if CONFIG.origin == GENESIS.origin() {
         Ok(())
@@ -60,9 +61,85 @@ pub(crate) fn check_config() -> Result<(), String> {
     }
 }
 
+/// The prefix `rpl-ops dev-setup --test-only-tsa-dir` gives the TEST-ONLY authorities' names.
+#[cfg(any(test, feature = "test-only-hooks"))]
+const TEST_ONLY_AUTHORITY_PREFIX: &str = "test-only-tsa-";
+
+/// Whether the TEST-ONLY hooks are on. Three gates, all required:
+///
+/// 1. **compile time**: the hooks exist only in a build with the `test-only-hooks` feature (or
+///    in unit tests); a release build has no hook code at all;
+/// 2. the configuration asks for them (`test_only_hooks`; `build.rs` refuses a configuration
+///    that asks without the feature; `scripts/e2e.sh` builds with one that asks);
+/// 3. the embedded genesis is a TEST-ONLY one (timestamp-authority phase, every authority named
+///    `test-only-tsa-…`), as defence in depth: a genesis for a real log names real authorities,
+///    so the hooks stay off whatever the configuration says.
+#[cfg(any(test, feature = "test-only-hooks"))]
+pub(crate) fn test_only_hooks() -> bool {
+    hooks_allowed(CONFIG.test_only_hooks, &GENESIS)
+}
+
+#[cfg(any(test, feature = "test-only-hooks"))]
+fn hooks_allowed(configured: bool, genesis: &Genesis) -> bool {
+    let authorities = genesis.timestamp_authorities();
+    configured
+        && genesis.bootstrap() == rpl_tlog::BootstrapPhase::TimestampAuthority
+        && !authorities.is_empty()
+        && authorities
+            .iter()
+            .all(|t| t.name.starts_with(TEST_ONLY_AUTHORITY_PREFIX))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_only_hooks_need_the_flag_and_a_test_only_genesis() {
+        use rpl_tlog::{BootstrapPhase, GenesisParams, TimestampAuthority};
+        let named = |names: &[&str]| {
+            let mut params: GenesisParams = GENESIS.params().clone();
+            params.timestamp_authorities = names
+                .iter()
+                .zip(test_only_tsa::authorities())
+                .map(|(n, t)| TimestampAuthority {
+                    name: (*n).to_owned(),
+                    ..t
+                })
+                .collect();
+            params.k_tsa = 3;
+            params.bootstrap = BootstrapPhase::TimestampAuthority;
+            Genesis::new(params).unwrap()
+        };
+        let test_only = named(&["test-only-tsa-a", "test-only-tsa-b", "test-only-tsa-c"]);
+        assert!(hooks_allowed(true, &test_only));
+        assert!(!hooks_allowed(false, &test_only));
+        let mixed = named(&["test-only-tsa-a", "test-only-tsa-b", "digicert"]);
+        assert!(!hooks_allowed(true, &mixed));
+        let real = named(&["digicert", "sectigo", "globalsign"]);
+        assert!(!hooks_allowed(true, &real));
+        // The committed build-only dev genesis names placeholders: no hooks.
+        assert!(!hooks_allowed(
+            true,
+            &Genesis::from_bytes(include_bytes!("../genesis.dev.bin")).unwrap()
+        ));
+    }
+
+    /// `build.rs` refuses a configuration asking for the TEST-ONLY hooks without the
+    /// `test-only-hooks` feature; the committed dev configuration doesn't ask (so the release
+    /// build, without the feature, builds).
+    #[test]
+    fn a_config_asking_for_the_hooks_needs_the_feature() {
+        let mut c: config::Config =
+            serde_json::from_str(include_str!("../config.dev.json")).unwrap();
+        assert!(!c.test_only_hooks, "config.dev.json leaves the hooks off");
+        c.check_hooks(false).unwrap();
+        c.check_hooks(true).unwrap();
+        c.test_only_hooks = true;
+        let e = c.check_hooks(false).unwrap_err();
+        assert!(e.contains("test-only-hooks feature"), "{e}");
+        c.check_hooks(true).unwrap();
+    }
 
     #[test]
     fn the_embedded_config_and_genesis_agree() {

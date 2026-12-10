@@ -1,0 +1,62 @@
+[package]
+name = "rpl-publisher"
+description = "The Research Provenance Ledger's host-agnostic seal publisher: fetches RFC 3161 tokens for a checkpoint, appends the seal record through the sequencer's POST /seal, verifies that the record counts and that the new checkpoint is consistent, and only then mirrors it"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+readme = "README.md"
+
+[features]
+default = []
+# The native host: `reqwest` HTTP, a `tokio` clock, the directory-backed mirror (`DirMirror`) and
+# the `rpl-publisher` CLI. The library without it has no runtime, network or filesystem
+# dependency, so it builds for wasm32 (a Worker host supplies its own `Http`, `Clock` and
+# `Mirror`).
+native = ["dep:fs4", "dep:reqwest", "dep:serde", "dep:tokio", "dep:toml"]
+
+[[bin]]
+name = "rpl-publisher"
+path = "src/bin/rpl-publisher.rs"
+required-features = ["native"]
+
+[dependencies]
+# `join_all` and `select` only: no executor, so any host's runtime drives the futures.
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+# Fresh RFC 3161 request nonces from the OS (or the Workers runtime on wasm32).
+getrandom = "0.4"
+rpl-tlog = { path = "../rpl-tlog", version = "0.4.2" }
+signed_note.workspace = true
+thiserror.workspace = true
+tlog_checkpoint.workspace = true
+# Wipes the seal token (and the `Authorization` value built from it) from memory on drop.
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
+
+# Native host only (the `native` feature).
+# `DirMirror`'s writers' lock: `flock`/`LockFileEx` without `unsafe` or libc (rustix), MSRV 1.75
+# (`std::fs::File::try_lock` needs Rust 1.89, above the workspace's 1.88).
+fs4 = { version = "1.1", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
+serde = { workspace = true, optional = true }
+tokio = { version = "1", features = ["rt", "time"], optional = true }
+toml = { version = "0.8", optional = true }
+
+[dev-dependencies]
+# TEST-ONLY RFC 3161 tokens signed with rpl-tlog's fixture authorities (rpl-tlog's
+# tests/common/tsa.rs, included by path; nothing of it ships).
+der = { version = "0.8.3", default-features = false, features = ["alloc", "oid"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8"] }
+rand = "0.10"
+sha2.workspace = true
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
+x509-cert = { version = "0.3.1", default-features = false }
+
+[lints]
+workspace = true
+
+# Workers builds: getrandom's JS backend on wasm32-unknown-unknown (as in rpl-tlog).
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }

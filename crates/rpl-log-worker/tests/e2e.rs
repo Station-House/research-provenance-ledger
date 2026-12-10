@@ -14,8 +14,13 @@
 //! `scripts/e2e.sh` runs it): the test mints its own TEST-ONLY tokens with their committed
 //! keys.
 //!
+//! The lost-seal checks need the **TEST-ONLY** hooks: a Worker built with the `test-only-hooks`
+//! feature (the `dev` environment's build) from a config that asks for them (`scripts/e2e.sh`
+//! builds it with `RPL_CONFIG_FILE=.dev/config.json`, a copy of `config.dev.json` with
+//! `test_only_hooks` on).
+//!
 //! `RPL_GENESIS_FILE` is relative to this crate (as in `build.rs`); `P_mmd` and the size limit
-//! come from `config.dev.json`. The log must be fresh only in that the test's own entries are
+//! come from `config.dev.json` (the same in `.dev/config.json`). The log must be fresh only in that the test's own entries are
 //! new (it submits random-salted entries), so reruns against the same state also pass.
 
 #![cfg(not(target_arch = "wasm32"))]
@@ -199,6 +204,7 @@ async fn sequencer_end_to_end() {
     let cp = check_checkpoint_and_tiles(&ctx, &receipts).await;
     check_batch_object_and_errors(&ctx, &receipts, &cp).await;
     check_seals(&ctx, salt).await;
+    check_nudge(&ctx).await;
 }
 
 /// Three more entries, one at a time: each lands in a later batch than the first wave's, and
@@ -513,6 +519,31 @@ impl Ctx {
     async fn seal(&self, body: Vec<u8>, token: Option<&str>) -> reqwest::Response {
         self.post_to("seal", body, token).await
     }
+
+    async fn nudge(&self, token: Option<&str>) -> reqwest::Response {
+        self.post_to("seal/nudge", Vec::new(), token).await
+    }
+
+    /// **TEST-ONLY** (the `test-only-hooks` feature, `.dev/config.json`'s `test_only_hooks` and
+    /// the TEST-ONLY dev genesis): a seal whose record the Sequencer drops after the floor write.
+    async fn lose_seal(&self, body: Vec<u8>) -> reqwest::Response {
+        self.client
+            .post(format!("{}/seal", self.base))
+            .header("content-type", "application/octet-stream")
+            .header("authorization", format!("Bearer {}", self.seal_token))
+            .header("rpl-test-only-drop-seal-record", "1")
+            .body(body)
+            .send()
+            .await
+            .unwrap()
+    }
+}
+
+/// The floor header on a `409`, if any.
+fn floor_header(resp: &reqwest::Response) -> Option<u64> {
+    resp.headers()
+        .get("rpl-seal-floor")
+        .map(|v| v.to_str().unwrap().parse().unwrap())
 }
 
 /// `POST /seal` end to end: auth, refusals, one record per size under concurrency, the floor,
@@ -538,7 +569,19 @@ async fn check_seals(ctx: &Ctx, salt: u64) {
             .status(),
         StatusCode::BAD_REQUEST
     );
-    println!("add-entry refuses the seal record's bytes and the rpl-seal-record/ prefix (400)");
+    assert_eq!(
+        ctx.post(
+            rpl_tlog::seal::seal_nudge_entry(sealed.size),
+            Some(&ctx.token)
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    println!(
+        "add-entry refuses the seal record's bytes, the rpl-seal-record/ prefix and the \
+         rpl-seal-nudge/ prefix (400)"
+    );
     later_seal_and_scan(ctx, &mut set, &sealed, index, salt).await;
 }
 
@@ -603,15 +646,17 @@ async fn seal_once_under_concurrency(
         .expect("the seal's receipt opens");
     let index = receipt.leaf_index();
     assert!(index >= sealed.size);
+    let repeat = ctx.seal(body.to_vec(), Some(&ctx.seal_token)).await;
+    assert_eq!(repeat.status(), StatusCode::CONFLICT);
     assert_eq!(
-        ctx.seal(body.to_vec(), Some(&ctx.seal_token))
-            .await
-            .status(),
-        StatusCode::CONFLICT
+        floor_header(&repeat),
+        Some(sealed.size),
+        "the floor refusal names it"
     );
     println!(
-        "seal: two concurrent requests for size {} gave one record, at {index}; a repeat is 409",
-        sealed.size
+        "seal: two concurrent requests for size {} gave one record, at {index}; a repeat is 409 \
+         with rpl-seal-floor: {}",
+        sealed.size, sealed.size
     );
     (index, receipt)
 }
@@ -730,5 +775,74 @@ async fn later_seal_and_scan(
     println!(
         "the log's scan: seals (size, index) {counted:?} count, no alarms; the first's T_ckpt is \
          {t_ckpt} ms"
+    );
+}
+
+/// `POST /seal/nudge`: auth fails closed; refused (`409`, nothing appended) on a log that isn't
+/// stuck; and, after a seal lost on an idle log (the TEST-ONLY hook: the floor moves, the record
+/// is dropped), every seal of that size is refused at the floor, one nudge appends exactly the
+/// canonical entry, a second is refused, and a seal of the larger tree succeeds.
+async fn check_nudge(ctx: &Ctx) {
+    assert_eq!(ctx.nudge(None).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        ctx.nudge(Some(&ctx.token)).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    // The log is past the floor (the last seal's record follows it): nothing to unstick.
+    let stuck = ctx.checkpoint().await.checkpoint().clone();
+    let resp = ctx.nudge(Some(&ctx.seal_token)).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(floor_header(&resp), None);
+    assert_eq!(ctx.checkpoint().await.checkpoint().size, stuck.size);
+    println!("nudge: auth fails closed (401); refused on a log that isn't stuck (409)");
+
+    // Lose a seal of the whole (idle) log: the floor moves to its size, nothing is appended.
+    let body = Ctx::seal_request(&stuck, &["a", "b", "c"])
+        .to_bytes()
+        .unwrap();
+    let lost = ctx.lose_seal(body.clone()).await;
+    assert_eq!(
+        lost.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "TEST-ONLY hook"
+    );
+    let again = ctx.seal(body, Some(&ctx.seal_token)).await;
+    assert_eq!(again.status(), StatusCode::CONFLICT);
+    assert_eq!(floor_header(&again), Some(stuck.size));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        ctx.checkpoint().await.checkpoint().size,
+        stuck.size,
+        "the record was dropped: the log is idle at the floor"
+    );
+
+    // The nudge.
+    let resp = ctx.nudge(Some(&ctx.seal_token)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let receipt = Receipt::from_wire(&resp.bytes().await.unwrap(), &ctx.policy).unwrap();
+    assert_eq!(receipt.leaf_index(), stuck.size);
+    assert_eq!(
+        receipt.entry_hash(),
+        record_hash(&rpl_tlog::seal::seal_nudge_entry(stuck.size))
+    );
+    let resp = ctx.nudge(Some(&ctx.seal_token)).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "one nudge only");
+
+    // A seal of the larger tree passes the floor.
+    let past = ctx.checkpoint().await.checkpoint().clone();
+    assert_eq!(past.size, stuck.size + 1);
+    let resp = ctx
+        .seal(
+            Ctx::seal_request(&past, &["a", "b", "c"])
+                .to_bytes()
+                .unwrap(),
+            Some(&ctx.seal_token),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    println!(
+        "nudge: a seal of size {} lost on the idle log is refused at the floor (409, \
+         rpl-seal-floor); one nudge appends rpl-seal-nudge/v1 at {}; a seal of size {} follows",
+        stuck.size, stuck.size, past.size
     );
 }

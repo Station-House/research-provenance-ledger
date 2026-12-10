@@ -14,7 +14,7 @@ deployment.
 
 ```text
  client ── POST /add-entry (Bearer SUBMIT_TOKEN) ──┐
- operator ─ POST /seal (Bearer SEAL_TOKEN) ────────┤ (seal: straight to the Sequencer DO)
+ operator ─ POST /seal, /seal/nudge (SEAL_TOKEN) ──┤ (straight to the Sequencer DO)
         ── GET /receipt/<i>, /checkpoint,          │
            /tile/..., /receipt-batch/... ───────┐  │
                                                 ▼  ▼
@@ -34,6 +34,8 @@ deployment.
                 │  /seal: one at a time (and one record in the pool);    │
                 │   checks, signs kind 3, writes the seal floor, then    │
                 │   adds the record to the pool (a detached task)        │
+                │  /seal/nudge: same gate; only if size ≤ seal floor,    │
+                │   adds rpl-seal-nudge/v1 <floor> to the pool           │
                 │  initialize: empty log → genesis is the pool's first   │
                 │  alarm every P_batch (p_batch_millis):                 │
                 │   1. retry a pending receipt-batch callback            │
@@ -116,6 +118,29 @@ the operator takes a later, larger one: a missing seal only delays, while a dupl
 self-verifying evidence of misbehaviour. **`POST /add-entry` refuses any entry that starts with
 `rpl-seal-record/`**, so nobody can append a copy of a valid record.
 
+**A lost seal on an idle log (the seal nudge).** After a lost record the floor is `size(S)`; if
+nothing else is appended, the log's size stays at the floor and every seal is refused with `409`,
+while the entries `S` covered already have receipts and would go unsealed past `P_mmd`. The floor
+rule is not relaxed. Instead:
+
+- the `409` for `size(S) ≤ floor` carries the header **`rpl-seal-floor: <floor>`**; the gate's
+  `409` (a seal or nudge in progress, or still in the pool) carries none, so the operator can tell
+  them apart;
+- **`POST /seal/nudge`** (the operator's `SEAL_TOKEN`, the same constant-time, fail-closed check
+  as `/seal`) runs in the Sequencer under the same gate, reads the floor and the log's checkpoint
+  exactly as `/seal` does, refuses with `409` unless the log's size is at most the floor (so it
+  never adds entries to a log that isn't stuck), and otherwise appends one ordinary entry,
+  `rpl-seal-nudge/v1\n<floor>\n` (`rpl_tlog::seal::seal_nudge_entry`), holding the pool latch
+  like a seal record. It answers with the nudge's receipt. A seal of the larger tree then passes
+  the floor.
+
+A nudge isn't a seal record (it doesn't start with `rpl-seal-record/` and carries no signature):
+it can't count, alarm or move the floor. If the "lost" record was in fact sequenced but the
+checkpoint read was stale, a nudge only appends one harmless entry after it, and the next seal is
+for a larger size. **`POST /add-entry` also refuses entries starting with `rpl-seal-nudge/`**, so
+only the operator appends one. `rpl-publisher` uses the header and the nudge to recover in the
+same run (its README).
+
 **Size budget.** A record must fit one entry (65 535 bytes). With the code-1 log key the
 signature line is about 16.7 KB, leaving about 48.7 KB for the tokens: six to eleven real public
 tokens (4.2 to 7.6 KiB each with certificates), above `P_k_tsa ≥ 3`. One token from each of six
@@ -132,15 +157,20 @@ public authorities (37.1 KB measured) makes a record of about 54.4 KB, with 11 K
 | | `503` with `rpl-leaf-index` and `Retry-After`: sequenced, but the receipt batch can't be read yet; retry `GET /receipt/<index>` |
 | | `503` without `rpl-leaf-index`: the sequencer or batcher failed (with batchers, a full pool also surfaces here); retry |
 | | `500`: an existing batch doesn't hold this entry at the index the sequencer returned (logged with `error!`; never answered with another entry's receipt) |
-| | `400` also for an entry starting with `rpl-seal-record/`: only `/seal` appends seal records |
+| | `400` also for an entry starting with `rpl-seal-record/` (only `/seal` appends seal records) or `rpl-seal-nudge/` (only `/seal/nudge` appends a nudge) |
 | `POST /seal` (timestamp-authority phase only), body an `rpl-seal-request/v1`, header `Authorization: Bearer <SEAL_TOKEN>` | `200`, body the seal record's receipt (`rpl-entry-receipt/v1`), header `rpl-leaf-index`, as `add-entry`; `503` with `rpl-leaf-index` if its receipt batch isn't readable yet |
 | | `401`: missing or wrong token (`SUBMIT_TOKEN` doesn't open it), or `SEAL_TOKEN` unset (fails closed) |
 | | `404`: the genesis isn't in the timestamp-authority phase |
 | | `400`: not a well-formed `rpl-seal-request/v1` of 1 to 65 535 bytes |
-| | `409`: another seal is in progress, the last seal record is still waiting for its sequencing round, `size(S)` is not above the seal floor (a duplicate or smaller seal), or the log has no checkpoint yet |
+| | `409` with **`rpl-seal-floor: <floor>`**: `size(S)` is not above the seal floor (a duplicate or smaller seal; on an idle log after a lost record, see `/seal/nudge`) |
+| | `409` without it: another seal or nudge is in progress, the last seal record or nudge is still waiting for its sequencing round, or the log has no checkpoint yet |
 | | `413`: the record would exceed `max_entry_size` |
 | | `422`: another origin, `size(S)` 0 or beyond the tree, `S`'s root isn't the log's, an invalid token, an authority twice, more tokens than authorities, or fewer than `P_k_tsa` |
 | | `503` without `rpl-leaf-index`: the floor couldn't be written (nothing appended), or the append failed after the floor moved (take a later seal); `500`: internal error |
+| `POST /seal/nudge` (timestamp-authority phase only), empty body, header `Authorization: Bearer <SEAL_TOKEN>` | `200`, body the nudge's receipt (`rpl-entry-receipt/v1`), header `rpl-leaf-index`, as `add-entry`; `503` with `rpl-leaf-index` if its receipt batch isn't readable yet |
+| | `401`: missing or wrong token, or `SEAL_TOKEN` unset (fails closed); `404`: not the timestamp-authority phase |
+| | `409`: the log's size is above the seal floor (nothing to unstick), a seal or nudge is in progress or still in the pool, or the log has no checkpoint yet |
+| | `413`: the nudge would exceed `max_entry_size`; `503` without `rpl-leaf-index`: the append failed (retry); `500`: internal error |
 | `GET /receipt/<index>` (decimal, no leading zeros) | `200` with the same receipt bytes `add-entry` returned, `Cache-Control: public, max-age=604800, immutable` and `Access-Control-Allow-Origin: *`; `400` for a malformed index; `404` if the index isn't sequenced (checked against the checkpoint first); `503` if it is but the tail batch isn't written yet (the callback is being retried); `500` with `error!` if its batch is missing while a later batch exists (it will never be written). `404`, `503` and `500` are `no-store` |
 | `GET /checkpoint` | the signed checkpoint note, `Cache-Control: no-store` |
 | `GET /tile/<path>` | a C2SP `tlog-tiles` hash tile or entry bundle (`tile/entries/...`), `Cache-Control: public, max-age=604800, immutable` (full and partial tiles never change); only canonical tile paths are looked up, anything else is `404` |
@@ -154,8 +184,8 @@ The `add-entry` response is `no-store`.
 
 `SUBMIT_TOKEN` is an **interim operator gate**, not the ledger's authentication: record-level
 authentication comes with SPEC §9's records. `SEAL_TOKEN` is the operator's own credential for
-`/seal`, separate from `SUBMIT_TOKEN` so a submitter can never append a seal record; both are
-compared the same way and fail closed.
+`/seal` and `/seal/nudge`, separate from `SUBMIT_TOKEN` so a submitter can never append a seal
+record or a nudge; both are compared the same way and fail closed.
 
 ## Receipts
 
@@ -257,6 +287,7 @@ field). The values in `config.dev.json` are **development values only**:
 | `batch_timeout_millis` | Azul's batcher timeout | `100` |
 | `clean_interval_secs` | Cleaner period | `60` |
 | `location_hint` | DO location hint | `null` |
+| `test_only_hooks` | **TEST-ONLY** hooks for `scripts/e2e.sh` (default `false`). The hook code exists only in a build with the `test-only-hooks` cargo feature (only the `dev` wrangler environment's build enables it), and `build.rs` refuses a config that sets this without it. They take effect only if the embedded genesis also pins nothing but TEST-ONLY authorities (`test-only-tsa-…`, as `rpl-ops dev-setup --test-only-tsa-dir` writes): `POST /seal` with `rpl-test-only-drop-seal-record: 1` then moves the floor and drops the record, as a crash before its round would. A real log's genesis names real authorities, so they stay off. `scripts/e2e.sh` builds with `.dev/config.json`, a copy of this file with the hooks on | `false` |
 
 Not configurable: deduplication is always on; Azul's pool limit (2500 entries per round) is a
 constant of `generic_log_worker`.
@@ -282,8 +313,9 @@ RPL_GENESIS_FILE=.dev/genesis.bin npx wrangler -e dev dev       # local only (Mi
 ./scripts/e2e.sh                                                # the end-to-end test
 ```
 
-- **Genesis selection.** `build.rs` embeds `RPL_GENESIS_FILE` if set (relative to this crate),
-  else `genesis.<DEPLOY_ENV>.bin`. The committed `genesis.dev.bin` (from `genesis.dev.json`) is a
+- **Config and genesis selection.** `build.rs` embeds `RPL_CONFIG_FILE` if set (relative to
+  this crate), else `config.<DEPLOY_ENV>.json`, and `RPL_GENESIS_FILE` if set, else
+  `genesis.<DEPLOY_ENV>.bin`. The committed `genesis.dev.bin` (from `genesis.dev.json`) is a
   **build-only** genesis: nobody holds its log key, so a Worker built from it refuses to sign; it
   exists so the workspace builds and lints without a local setup. `rpl-ops dev-setup` writes a
   fresh key and matching genesis to `.dev/` and `.dev.vars`, all gitignored. The dev genesis is in
@@ -312,9 +344,15 @@ RPL_GENESIS_FILE=.dev/genesis.bin npx wrangler -e dev dev       # local only (Mi
   starts `wrangler dev` with fresh state in a temporary directory, runs
   `cargo test -p rpl-log-worker --test e2e -- --ignored` (with `SUBMIT_TOKEN` and `SEAL_TOKEN`
   from `.dev.vars`), and stops wrangler. The seal part posts TEST-ONLY seals (auth, refusals,
-  two concurrent requests for one size giving one record, the floor, `add-entry`'s refusal of
-  the record's bytes) and verifies the records through `rpl-tlog` once a later checkpoint covers
-  them.
+  two concurrent requests for one size giving one record, the floor and its `rpl-seal-floor`
+  header, `add-entry`'s refusal of the record's bytes and of the nudge prefix) and verifies the
+  records through `rpl-tlog` once a later checkpoint covers them; it checks `/seal/nudge`'s auth
+  and its refusal on a log that isn't stuck. Then the seal publisher's end-to-end test
+  (`crates/rpl-publisher`, `tests/e2e.rs`) runs against the same Worker: its CLI takes a real
+  seal with TEST-ONLY authorities served by the test on loopback, mirrors it to a temporary
+  directory, re-verifies the mirror, and checks that a second run is a no-op; then, with the
+  TEST-ONLY hook, it loses a seal on the idle log and checks that one `seal-once` run recovers
+  with a nudge and completes the seal and the mirror.
 
 ## Security notes
 

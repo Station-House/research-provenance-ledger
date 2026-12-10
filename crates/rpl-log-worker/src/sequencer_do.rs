@@ -3,8 +3,8 @@
 
 //! The Sequencer Durable Object: Azul's `GenericSequencer`, signing checkpoints with the
 //! composite key and writing one signed receipt batch per sequencing round from its checkpoint
-//! callback; and the operator's seal requests (`/seal`, D57), serialised here so the seal floor
-//! holds ([`crate::seal`]).
+//! callback; and the operator's seal requests (`/seal`, D57) and seal nudges (`/seal/nudge`),
+//! serialised here so the seal floor holds ([`crate::seal`]).
 
 use std::{rc::Rc, time::Duration};
 
@@ -19,12 +19,14 @@ use tlog_entry::{PendingLogEntry as _, PendingLogEntryBlob, TlogTilesPendingLogE
 #[allow(clippy::wildcard_imports)]
 use worker::*;
 
+#[cfg(any(test, feature = "test-only-hooks"))]
+use crate::seal::TEST_ONLY_DROP_RECORD_HEADER;
 use crate::{
     CONFIG, RplLogEntry, RplSequenceMetadata,
     batch_writer::{BatchStore, Round, write_receipt_batch},
     seal::{
-        Appender, Detach, FloorStore, SEAL_ENDPOINT, SEAL_FLOOR_KEY, SealGate, Sealer, Task,
-        parse_floor,
+        Appender, Detach, FloorStore, Refusal, SEAL_ENDPOINT, SEAL_FLOOR_KEY, SEAL_NUDGE_ENDPOINT,
+        SealGate, SealOutcome, Sealer, Task, parse_floor,
     },
     signer::{RplCheckpointSource, RplSigner, build_signer},
 };
@@ -102,6 +104,7 @@ impl DurableObject for Sequencer {
     async fn fetch(&self, req: Request) -> Result<Response> {
         match &self.0 {
             Ok(running) if req.path() == SEAL_ENDPOINT => running.seal(req).await,
+            Ok(running) if req.path() == SEAL_NUDGE_ENDPOINT => running.nudge().await,
             Ok(running) => running.seq.fetch(req).await,
             Err(e) => Err(Error::RustError(format!("sequencer refused to start: {e}"))),
         }
@@ -116,44 +119,90 @@ impl DurableObject for Sequencer {
 }
 
 impl Running {
-    /// `/seal`, inside the Durable Object: one at a time, floor first ([`crate::seal`]).
-    async fn seal(&self, mut req: Request) -> Result<Response> {
-        let body = req.bytes().await?;
-        let sealer = Sealer {
+    /// The seal handler over this object's gate, bucket, floor, pool and signer.
+    fn sealer<'a>(
+        &'a self,
+        floor: &'a DoFloor<'a>,
+        appender: &'a PoolAppender,
+    ) -> Sealer<'a, R2Store, DoFloor<'a>, PoolAppender, SpawnLocal, crate::signer::Rng> {
+        Sealer {
             gate: &self.gate,
             store: &self.store,
-            floor: &DoFloor(&self.storage),
-            appender: &PoolAppender(Rc::clone(&self.seq)),
+            floor,
+            appender,
             detach: &SpawnLocal,
             signer: &self.signer,
             policy: &self.policy,
             max_entry_size: usize::try_from(CONFIG.max_entry_size).unwrap_or(usize::MAX),
+            #[cfg(any(test, feature = "test-only-hooks"))]
+            test_only_drop_record: false,
+        }
+    }
+
+    /// `/seal`, inside the Durable Object: one at a time, floor first ([`crate::seal`]).
+    async fn seal(&self, mut req: Request) -> Result<Response> {
+        // TEST-ONLY (compiled only with the `test-only-hooks` feature): honoured only when
+        // `crate::test_only_hooks` holds (the configuration's flag and a genesis pinning only
+        // TEST-ONLY authorities); the frontend forwards the header only then, and it is checked
+        // again here.
+        #[cfg(any(test, feature = "test-only-hooks"))]
+        let test_only_drop_record = crate::test_only_hooks()
+            && req.headers().get(TEST_ONLY_DROP_RECORD_HEADER)?.as_deref() == Some("1");
+        let body = req.bytes().await?;
+        let floor = DoFloor(&self.storage);
+        let appender = PoolAppender(Rc::clone(&self.seq));
+        let sealer = self.sealer(&floor, &appender);
+        #[cfg(any(test, feature = "test-only-hooks"))]
+        let sealer = Sealer {
+            test_only_drop_record,
+            ..sealer
         };
-        match sealer.seal(&body).await {
-            Ok(outcome) => {
-                log::info!(
-                    "{}: seal record appended at {}",
+        let result = sealer.seal(&body).await;
+        respond("seal record", result)
+    }
+
+    /// `/seal/nudge`, inside the Durable Object, under the same gate ([`crate::seal`]).
+    async fn nudge(&self) -> Result<Response> {
+        let floor = DoFloor(&self.storage);
+        let appender = PoolAppender(Rc::clone(&self.seq));
+        let result = self.sealer(&floor, &appender).nudge().await;
+        respond("seal nudge", result)
+    }
+}
+
+/// The Durable Object's answer to `/seal` or `/seal/nudge`: the serialised outcome, or the
+/// refusal's status and message, with the floor as the `rpl-seal-floor` header on a floor
+/// refusal.
+fn respond(what: &str, result: std::result::Result<SealOutcome, Refusal>) -> Result<Response> {
+    match result {
+        Ok(outcome) => {
+            log::info!(
+                "{}: {what} appended at {}",
+                CONFIG.name,
+                outcome.metadata.leaf_index
+            );
+            Response::from_bytes(serialize(&outcome)?)
+        }
+        Err(refusal) => {
+            if refusal.status >= 500 {
+                log::error!(
+                    "{}: {what} refused: {}",
                     CONFIG.name,
-                    outcome.metadata.leaf_index
+                    refusal.message.trim_end()
                 );
-                Response::from_bytes(serialize(&outcome)?)
+            } else {
+                log::warn!(
+                    "{}: {what} refused: {}",
+                    CONFIG.name,
+                    refusal.message.trim_end()
+                );
             }
-            Err(refusal) => {
-                if refusal.status >= 500 {
-                    log::error!(
-                        "{}: seal refused: {}",
-                        CONFIG.name,
-                        refusal.message.trim_end()
-                    );
-                } else {
-                    log::warn!(
-                        "{}: seal refused: {}",
-                        CONFIG.name,
-                        refusal.message.trim_end()
-                    );
-                }
-                Response::error(refusal.message, refusal.status)
+            let mut resp = Response::error(refusal.message, refusal.status)?;
+            if let Some(floor) = refusal.floor {
+                resp.headers_mut()
+                    .set(rpl_tlog::api::SEAL_FLOOR_HEADER, &floor.to_string())?;
             }
+            Ok(resp)
         }
     }
 }

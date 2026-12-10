@@ -65,9 +65,39 @@ pub struct Config {
     /// A Durable Object location hint, or `null`.
     #[serde(default)]
     pub location_hint: Option<String>,
+    /// **TEST-ONLY** hooks for the local end-to-end test (default `false`; `config.dev.json`
+    /// leaves it off, and `scripts/e2e.sh` builds with a copy that turns it on). A build without
+    /// the `test-only-hooks` feature has no hook code, and `build.rs` refuses a configuration that
+    /// sets this without the feature ([`Config::check_hooks`]). They take effect only if, in
+    /// addition, the embedded genesis pins nothing but TEST-ONLY authorities
+    /// (`crate::test_only_hooks`). Today there is one:
+    /// `POST /seal` with the header `rpl-test-only-drop-seal-record: 1` moves the seal floor and
+    /// then drops the record, as a crash before its sequencing round would, so the test can
+    /// reach the stuck-floor state that `POST /seal/nudge` resolves.
+    #[serde(default)]
+    pub test_only_hooks: bool,
 }
 
 impl Config {
+    /// `build.rs`'s check that a configuration asking for the **TEST-ONLY** hooks
+    /// (`test_only_hooks`) is built with them (`hooks_compiled`: the `test-only-hooks` feature).
+    ///
+    /// # Errors
+    ///
+    /// A message if it asks for them in a build without them.
+    pub fn check_hooks(&self, hooks_compiled: bool) -> Result<(), String> {
+        if self.test_only_hooks && !hooks_compiled {
+            Err(
+                "it asks for the TEST-ONLY hooks (test_only_hooks), but this build doesn't \
+                 have the test-only-hooks feature: refusing to build (only the dev \
+                 environment's build enables it)"
+                    .into(),
+            )
+        } else {
+            Ok(())
+        }
+    }
+
     /// Checks the fields' ranges.
     ///
     /// # Errors
