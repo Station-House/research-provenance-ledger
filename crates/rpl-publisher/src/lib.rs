@@ -9,7 +9,8 @@
 //!
 //! **Host-agnostic.** Where the publisher runs (a Cron Worker, a scheduled CI job, a VM) and
 //! where the mirror lives (a Git repository, an R2 bucket) are open, so every effect goes
-//! through a trait: [`Http`], [`Clock`], [`Entropy`] and [`Mirror`]. The library has no
+//! through a trait: [`Http`], [`Clock`], [`Entropy`], [`Mirror`] and, optionally,
+//! [`ScanStateStore`]. The library has no
 //! runtime, network or filesystem dependency and builds for wasm32. The `native` feature adds
 //! `native::ReqwestHttp`, `native::TokioClock`, the directory-backed `DirMirror` (whose
 //! layout is the mirror format) and the `rpl-publisher` CLI (`seal-once`, `check-mirror`; see
@@ -25,7 +26,9 @@
 //!   each with a fresh nonce and `certReq`; a token counts only if it verifies under **that
 //!   authority's** genesis pins with the nonce sent; then [`fit_budget`].
 //! - [`seal_once`]: one run, returning a [`SealOutcome`] (`Idle`, `CaughtUp` or `Sealed`) or a
-//!   [`PublishError`] whose [`ErrorClass`] says how serious it is.
+//!   [`PublishError`] whose [`ErrorClass`] says how serious it is; [`seal_once_with_state`] the
+//!   same, keeping the seal scan's progress between runs in a [`ScanStateStore`] (the `native`
+//!   feature's `FileScanState` is one file, written atomically).
 //! - [`check_mirror`]: re-verifies every mirrored checkpoint against the log, and the mirror's
 //!   readers' copy of its head.
 //!
@@ -43,12 +46,25 @@
 //! it.
 //!
 //! **The mirror never receives a checkpoint whose seal record didn't count.** In a sealing run,
-//! `M` is mirrored only if a scan of **every** entry of `M` from leaf 0 (`rpl-tlog`'s
+//! `M` is mirrored only if a scan of **every** entry of `M` (`rpl-tlog`'s
 //! [`rpl_tlog::SealScanner`], the same scan relying parties run) counts the record at the
 //! receipt's index, that entry hashes to the receipt's entry hash and is a seal record of
 //! exactly `S` with the tokens this run sent, and the scan raised no alarm. In a catch-up
 //! mirror (below), the checkpoint mirrored covers the latest record the scan counted. So every
 //! mirrored checkpoint covers a counted seal record, which [`check_mirror`] re-verifies.
+//!
+//! **Resumed scans.** "Every entry" is read once, not once per run: the scan of `M` resumes the
+//! run's complete scan of `S` (with the consistency proof from `S` to `M`), and with a
+//! [`ScanStateStore`] ([`seal_once_with_state`]) the scan of `S` resumes the last run's saved
+//! scan. `rpl-tlog`'s [`rpl_tlog::SealScanner::resume`] gives exactly the verdicts of a scan from
+//! leaf 0: they depend only on the floor and the counted sizes, which the state carries. A state
+//! is saved only for a checkpoint the mirror holds (its head `H` once the scan has reached it
+//! clean, a caught-up `S`, a mirrored `M`), so nothing past an error or an alarm is ever saved; a
+//! state of another log, verifier or policy, one above the mirror's head, or one that doesn't
+//! decode, means a scan from leaf 0; and a log that doesn't extend the saved head (a checkpoint it
+//! signed, which an earlier run verified and mirrored) is a safety stop, never a fallback. The saved state is
+//! trusted like the configuration (see [`scan_state`]); [`check_mirror`] never reads it and
+//! always scans from leaf 0.
 //!
 //! **Idempotence.** The skip rule reads the floor from the **log's scan**, not from the
 //! mirror: with `C` the latest counted seal (size `s`), a run seals only if some entry at an
@@ -88,11 +104,14 @@ pub mod config;
 #[cfg(feature = "native")]
 pub mod dir_mirror;
 pub mod error;
+#[cfg(feature = "native")]
+pub mod file_state;
 pub mod io;
 mod log;
 pub mod mirror;
 #[cfg(feature = "native")]
 pub mod native;
+pub mod scan_state;
 pub mod seal;
 pub mod tokens;
 
@@ -102,10 +121,16 @@ pub use config::{
 #[cfg(feature = "native")]
 pub use dir_mirror::{DirMirror, DirMirrorError};
 pub use error::{ErrorClass, PublishError};
+#[cfg(feature = "native")]
+pub use file_state::FileScanState;
 pub use io::{Clock, Entropy, Http, HttpError, HttpResponse, OsEntropy};
 pub use log::MAX_CHECKPOINT_NOTE_LEN;
 pub use mirror::{HeadUpdate, Mirror, MirrorRefusal};
-pub use seal::{FloorRecovery, MirrorReport, SealOutcome, SealSummary, check_mirror, seal_once};
+pub use scan_state::{NoScanState, ScanStateEvent, ScanStateStore};
+pub use seal::{
+    FloorRecovery, MirrorReport, SealOutcome, SealSummary, check_mirror, seal_once,
+    seal_once_with_state,
+};
 pub use tokens::{
     AuthorityFailure, DroppedTokens, FetchedToken, TokenError, TokenSet, fetch_tokens, fit_budget,
 };

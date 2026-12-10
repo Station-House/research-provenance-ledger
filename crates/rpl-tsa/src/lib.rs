@@ -83,9 +83,9 @@
 //! tokens supplied out of band must never decide `T_ckpt`, `T_late` or O9a. The `k_tsa` threshold, the median
 //! `T_ckpt` and the latest `T_late` belong to `rpl-tlog`.
 //!
-//! **Status: v0.1.0.** `rpl-tlog` (0.4.1) counts a seal's tokens with [`attestations`], over the
-//! tokens of the seal's seal record in their logged order (D57), and its sequencer checks every
-//! token with [`verify_token`] before appending one.
+//! **Status: v0.1.1** (v0.1.1 adds [`VERSION`]). `rpl-tlog` counts a seal's tokens with
+//! [`attestations`], over the tokens of the seal's seal record in their logged order (D57), and
+//! its sequencer checks every token with [`verify_token`] before appending one.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -106,3 +106,8 @@ pub use verify::{
     Accuracy, PinnedAuthority, TimeAttestation, attestations, token_from_response,
     validate_authorities, verify_response, verify_token, verify_token_with_certificates,
 };
+
+/// This crate's version (`CARGO_PKG_VERSION`). A verdict on a token can change between versions
+/// (a stricter check), so anything that caches verdicts records the version that reached them:
+/// `rpl-tlog`'s saved seal-scan state does, and is not resumed under another.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

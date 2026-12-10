@@ -18,8 +18,8 @@ use std::{
 use rand::{SeedableRng, rngs::StdRng};
 use rpl_publisher::{
     AuthorityEndpoint, Clock, Entropy, HeadUpdate, Http, HttpError, HttpResponse, LogConfig,
-    Mirror, MirrorRefusal, Options, PublisherConfig, SecretToken, mirror::check_update,
-    mirror::note_checkpoint,
+    Mirror, MirrorRefusal, Options, PublisherConfig, ScanStateEvent, ScanStateStore, SecretToken,
+    mirror::check_update, mirror::note_checkpoint,
 };
 use rpl_tlog::{
     BatchTree, BootstrapPhase, Checkpoint, ConsistencyProofs, Genesis, GenesisParams, Hash,
@@ -153,10 +153,26 @@ pub struct LogState {
     /// Append this many ordinary entries before the record (they land between `size(S)` and
     /// the record's index).
     pub entries_before_record: usize,
+    /// Append this entry (once) just before the next seal record, after any racing entries.
+    pub entry_before_record: Option<Vec<u8>>,
     /// After the next seal is appended, corrupt (flip the first byte of) every tile it wrote
     /// that wasn't there before: a party on the path serving bad tiles for `M`. `publish`
     /// restores them.
     pub corrupt_tiles_after_seal: bool,
+}
+
+impl LogState {
+    /// The entries that land between `size(S)` and the seal record
+    /// ([`LogState::entries_before_record`], [`LogState::entry_before_record`]).
+    fn append_racing(&mut self) {
+        for _ in 0..self.entries_before_record {
+            let i = self.log.size();
+            self.log.append(format!("racing entry {i}").as_bytes());
+        }
+        if let Some(e) = self.entry_before_record.take() {
+            self.log.append(&e);
+        }
+    }
 }
 
 /// What the floor refusal's `rpl-seal-floor` header says.
@@ -186,6 +202,8 @@ pub struct World {
     pub oversize_seal_body: Cell<bool>,
     pub tsa_posts: Cell<u32>,
     pub checkpoint_gets: Cell<u32>,
+    /// Every tile path fetched, in order.
+    pub tile_gets: RefCell<Vec<String>>,
     pub now: Cell<u64>,
     nonce_counter: Cell<u64>,
 }
@@ -246,6 +264,7 @@ impl World {
                 corrupt_receipt: false,
                 record_with_fewer_tokens: None,
                 entries_before_record: 0,
+                entry_before_record: None,
                 corrupt_tiles_after_seal: false,
             }),
             tsa: RefCell::new(tsa),
@@ -256,6 +275,7 @@ impl World {
             oversize_seal_body: Cell::new(false),
             tsa_posts: Cell::new(0),
             checkpoint_gets: Cell::new(0),
+            tile_gets: RefCell::new(Vec::new()),
             now: Cell::new(START_MS),
             nonce_counter: Cell::new(0),
         };
@@ -382,6 +402,7 @@ impl World {
     }
 
     fn get_tile(&self, path: &str) -> HttpResponse {
+        self.tile_gets.borrow_mut().push(path.to_owned());
         match self.state.borrow().tiles.get(path) {
             Some(t) => ok(t.clone()),
             None => status(404),
@@ -458,10 +479,7 @@ impl World {
             };
         }
         st.held = Some((st.published, st.hold_polls));
-        for _ in 0..st.entries_before_record {
-            let i = st.log.size();
-            st.log.append(format!("racing entry {i}").as_bytes());
-        }
+        st.append_racing();
         let entry = st
             .append_instead
             .clone()
@@ -955,6 +973,67 @@ pub async fn run<M: Mirror>(
         config,
         &MockHttp(world),
         mirror,
+        &MockClock(world),
+        &CountingEntropy(world),
+    )
+    .await
+}
+
+/// An in-memory scan-state store, with failure knobs and every event kept.
+#[derive(Default)]
+pub struct MemStore {
+    pub bytes: RefCell<Option<Vec<u8>>>,
+    pub saves: Cell<u32>,
+    pub fail_load: Cell<bool>,
+    pub fail_save: Cell<bool>,
+    pub events: RefCell<Vec<ScanStateEvent>>,
+}
+
+impl ScanStateStore for MemStore {
+    type Error = String;
+
+    fn load(&self) -> impl Future<Output = Result<Option<Vec<u8>>, String>> {
+        core::future::ready(if self.fail_load.get() {
+            Err("injected load failure".into())
+        } else {
+            Ok(self.bytes.borrow().clone())
+        })
+    }
+
+    fn save(&self, state: &[u8]) -> impl Future<Output = Result<(), String>> {
+        core::future::ready(if self.fail_save.get() {
+            Err("injected save failure".into())
+        } else {
+            *self.bytes.borrow_mut() = Some(state.to_vec());
+            self.saves.set(self.saves.get() + 1);
+            Ok(())
+        })
+    }
+
+    fn event(&self, event: &ScanStateEvent) {
+        self.events.borrow_mut().push(event.clone());
+    }
+}
+
+impl MemStore {
+    /// The events since the last call.
+    pub fn take_events(&self) -> Vec<ScanStateEvent> {
+        std::mem::take(&mut self.events.borrow_mut())
+    }
+}
+
+/// Runs `seal_once_with_state` against the world with `store`.
+pub async fn run_with_state<M: Mirror, S: ScanStateStore>(
+    world: &World,
+    config: &PublisherConfig,
+    mirror: &M,
+    store: &S,
+) -> Result<rpl_publisher::SealOutcome, rpl_publisher::PublishError> {
+    rpl_publisher::seal_once_with_state(
+        config,
+        &MockHttp(world),
+        mirror,
+        store,
         &MockClock(world),
         &CountingEntropy(world),
     )

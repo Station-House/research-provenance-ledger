@@ -16,8 +16,11 @@
 #    (`cargo test -p rpl-publisher --features native --test e2e -- --ignored --exact
 #    publisher_end_to_end`: the `rpl-publisher` CLI seals the log with TEST-ONLY authorities
 #    served by the test itself on loopback, mirrors to a temporary directory, and checks that a
-#    second run is a no-op), then the failover's first phase (`failover_1_before_the_switch`:
-#    entries, receipts, a checkpoint and a mirrored seal under key A);
+#    second run is a no-op; then, with `seal-once --state`, that a saved seal scan state is
+#    resumed (reading only the new entries), that another log's state means a full scan, and
+#    that a tampered saved root is a safety stop, exit 4), then the failover's first phase
+#    (`failover_1_before_the_switch`: entries, receipts, a checkpoint and a mirrored seal under
+#    key A);
 # 4. **failover**: stops wrangler, makes the standby key B the Worker's `LOG_SIGNING_KEY`
 #    (.dev.vars), restarts wrangler on the same local state, and runs the second phase
 #    (`failover_2_after_the_switch`: the log carries on under B; checkpoints and receipts of

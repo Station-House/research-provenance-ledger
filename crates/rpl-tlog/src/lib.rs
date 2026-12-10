@@ -31,6 +31,8 @@
 //! - [`seal`]: seal records (D57): a seal's RFC 3161 tokens in one log entry signed by the log
 //!   key (kind 3), the operator's seal request, the sequencer's append checks, the verifier's
 //!   validity and finality check, and the log-order scan that decides which records count;
+//! - [`scan_state`]: a seal scan's saved progress (`rpl-seal-scan-state/v1`), from which a scan
+//!   resumes reading only the entries after it, exactly as strictly as a scan from leaf 0;
 //! - [`receipt`]: per-batch signed receipts (`rpl-receipt-batch/v1`), per-entry inclusion proofs
 //!   into the batch root, the per-entry receipt wire format (`rpl-entry-receipt/v1`), term checks, and
 //!   the maximum merge delay;
@@ -40,14 +42,18 @@
 //! - [`memlog`]: an in-memory reference log, kept public as the reference fixture for tests and
 //!   conformance against the model.
 //!
-//! **Status: v0.4.3.** Genesis format 2 (one to four pins per timestamp authority, D56), the
+//! **Status: v0.5.0.** Genesis format 2 (one to four pins per timestamp authority, D56), the
 //! median `T_ckpt` with O9a judged on it (D54), and seal records (D57): in the
-//! timestamp-authority phase a seal's times come from the tokens in its seal record. v0.4.2 adds
+//! timestamp-authority phase a seal's times come from the tokens in its seal record. v0.4.2 added
 //! the seal nudge (`rpl-seal-nudge/v1`, an ordinary entry that moves an idle log past a stuck
-//! seal floor) and its API names. v0.4.3 adds [`tiles::TileSet::prove_consistency`], which
+//! seal floor) and its API names. v0.4.3 added [`tiles::TileSet::prove_consistency`], which
 //! tells a tile that doesn't authenticate against the newer checkpoint's root (a read error, no
 //! verdict) from authenticated tiles that show a fork; `impl ConsistencyProofs for TileSet` uses
-//! it, so a tampered tile is an error, never an alarm. Not yet implemented: the reserved composite witness cosignature, and parameter changes after genesis
+//! it, so a tampered tile is an error, never an alarm. v0.5.0 adds a seal scan's saved progress
+//! ([`SealScanState`], `rpl-seal-scan-state/v1`) and resuming from it, reading only the entries
+//! after it ([`SealScanner::resume`]); `SealScanner::seal_for` and `first_seal_including` now
+//! answer a `Result` (a breaking change). Not yet
+//! implemented: the reserved composite witness cosignature, and parameter changes after genesis
 //! (including the cutover out of the timestamp-authority phase, and `P_tsa_list` changes, so a
 //! seal is verified under the genesis's authorities). The sequencer (`crates/rpl-log-worker`, a
 //! Cloudflare Worker) builds on this crate.
@@ -63,6 +69,7 @@ pub mod genesis;
 pub mod memlog;
 pub mod mirror;
 pub mod receipt;
+pub mod scan_state;
 pub mod seal;
 pub mod tiles;
 pub mod time;
@@ -98,6 +105,7 @@ pub use receipt::{
 };
 pub use rpl_sig;
 pub use rpl_tsa;
+pub use scan_state::SealScanState;
 pub use seal::{
     SealAlarm, SealAttestedCheckpoint, SealError, SealRecord, SealRequest, SealScanner,
     SealVerdict, VerifiedSealRecord,
