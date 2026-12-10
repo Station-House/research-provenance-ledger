@@ -13,7 +13,7 @@ the deployment's genesis.
 
 ```text
  client ── POST /add-entry (Bearer SUBMIT_TOKEN) ──┐
- operator ─ POST /seal, /seal/nudge (SEAL_TOKEN) ──┤ (straight to the Sequencer DO)
+ operator ─ POST /seal, /seal/nudge, /init ────────┤ (SEAL_TOKEN; straight to the Sequencer DO)
         ── GET /receipt/<i>, /checkpoint,          │
            /tile/..., /receipt-batch/... ───────┐  │
                                                 ▼  ▼
@@ -36,6 +36,9 @@ the deployment's genesis.
                 │  /seal/nudge: same gate; only if size ≤ seal floor,    │
                 │   adds rpl-seal-nudge/v1 <floor> to the pool           │
                 │  initialize: empty log → genesis is the pool's first   │
+                │  /init: runs initialize through Azul's own fetch (an   │
+                │   internal path it doesn't route: 404, no append);     │
+                │   reports the checkpoint's size                        │
                 │  alarm every P_batch (p_batch_millis):                 │
                 │   1. retry a pending receipt-batch callback            │
                 │   2. sequence pool [old, new): tiles → staging,        │
@@ -170,6 +173,9 @@ public authorities (37.1 KB measured) makes a record of about 54.4 KB, with 11 K
 | | `401`: missing or wrong token, or `SEAL_TOKEN` unset (fails closed); `404`: not the timestamp-authority phase |
 | | `409`: the log's size is above the seal floor (nothing to unstick), a seal or nudge is in progress or still in the pool, or the log has no checkpoint yet |
 | | `413`: the nudge would exceed `max_entry_size`; `503` without `rpl-leaf-index`: the append failed (retry); `500`: internal error |
+| `POST /init` (any bootstrap phase), empty body (ignored), header `Authorization: Bearer <SEAL_TOKEN>` | `200`, `text/plain`, one line: `initializing: checkpoint size 0` (the log exists and the genesis is queued; the first round hasn't run yet) or `initialized: checkpoint size <n>` (`n ≥ 1`); idempotent: a repeat call changes nothing (below) |
+| | `401` with `WWW-Authenticate: Bearer`: missing or wrong token (`SUBMIT_TOKEN` doesn't open it), more than one `Authorization` header, or `SEAL_TOKEN` unset (fails closed) |
+| | `503`: the sequencer couldn't be reached or couldn't initialize (its error; retry); `500`: the checkpoint couldn't be read or doesn't open under the genesis (logged with `error!`). All `no-store` |
 | `GET /receipt/<index>` (decimal, no leading zeros) | `200` with the same receipt bytes `add-entry` returned, `Cache-Control: public, max-age=604800, immutable` and `Access-Control-Allow-Origin: *`; `400` for a malformed index; `404` if the index isn't sequenced (checked against the checkpoint first); `503` if it is but the tail batch isn't written yet (the callback is being retried); `500` with `error!` if its batch is missing while a later batch exists (it will never be written). `404`, `503` and `500` are `no-store` |
 | `GET /checkpoint` | the signed checkpoint note, `Cache-Control: no-store` |
 | `GET /tile/<path>` | a C2SP `tlog-tiles` hash tile or entry bundle (`tile/entries/...`), `Cache-Control: public, max-age=604800, immutable` (full and partial tiles never change); only canonical tile paths are looked up, anything else is `404` |
@@ -183,8 +189,8 @@ The `add-entry` response is `no-store`.
 
 `SUBMIT_TOKEN` is an **interim operator gate**, not the ledger's authentication: record-level
 authentication comes with SPEC §9's records. `SEAL_TOKEN` is the operator's own credential for
-`/seal` and `/seal/nudge`, separate from `SUBMIT_TOKEN` so a submitter can never append a seal
-record or a nudge; both are compared the same way and fail closed.
+`/seal`, `/seal/nudge` and `/init`, separate from `SUBMIT_TOKEN` so a submitter can never append
+a seal record or a nudge; both are compared the same way and fail closed.
 
 ## Receipts
 
@@ -254,6 +260,46 @@ pool's first entry; and when it sequences index 0 it asserts that the entry is t
 round's assertion fails and the isolate aborts (stable Rust, `panic = abort`); the Durable Object
 restarts, finds the log still empty, and puts the genesis first again. So leaf 0 is the genesis
 or nothing.
+
+## Starting the log (`POST /init`)
+
+Azul's `initialize` (create the log's size-0 checkpoint, queue the genesis on an empty log, set
+the sequencing alarm) runs only from Azul's own `fetch` or `alarm`, and the alarm is first set by
+`initialize`. `add-entry` reaches Azul's `fetch`; `/seal` and `/seal/nudge` don't (the Sequencer
+handles them itself, and both refuse with `409` while the log has no checkpoint). So a log that
+receives no `add-entry` never starts: in a first production deployment with `SUBMIT_TOKEN` unset
+(`add-entry` fails closed), nothing would ever create the log, and nothing could be sealed.
+
+**`POST /init`** (with `SEAL_TOKEN`) starts it. The Sequencer sends Azul's `fetch` an internal
+request for a path Azul doesn't route (`/rpl_init`): Azul runs `initialize` first (once per
+Durable Object instance, under its own mutex; it creates the log only if no checkpoint exists),
+then answers the unknown path with `404`, reading no body and adding nothing to the pool. The
+Sequencer then reads the log's checkpoint from the bucket, opened under the genesis as `/seal`
+reads it, and answers with its size (`src/init.rs`). So `/init`:
+
+- **appends nothing of its own**: the only entry it can cause is the genesis, queued by Azul's
+  `initialize` on an empty log, which the first round sequences as entry 0;
+- **is idempotent**: a repeat call finds the sequencer initialized and only reads the checkpoint
+  (a new Durable Object instance initializes on its first request or alarm anyway, with or
+  without `/init`);
+- **bypasses no gate**: it is gated like `/seal`, never touches the seal floor or the seal gate
+  (it appends no seal record or nudge), and works in every bootstrap phase (a log in any phase
+  must start).
+
+### Runbook: the first start
+
+After the first deployment (secrets set, `SUBMIT_TOKEN` possibly unset):
+
+1. `curl -X POST -H "Authorization: Bearer $SEAL_TOKEN" https://<log>/init` answers
+   `initializing: checkpoint size 0` (or `initialized: checkpoint size 1` if the first round has
+   already run);
+2. within a few `P_batch`, `GET /checkpoint` is size 1 and `POST /init` answers
+   `initialized: checkpoint size 1` (repeating it is always safe);
+3. the seal publisher's next run seals size 1 (a seal record covering the genesis) and makes the
+   mirror's first commit; `rpl-publisher check-mirror` then verifies the mirror against the log.
+
+A `503` means the sequencer couldn't initialize (for example a missing or wrong
+`LOG_SIGNING_KEY`: see "Startup checks"); fix the cause and retry.
 
 ## Startup checks
 
@@ -462,7 +508,15 @@ RPL_GENESIS_FILE=.dev/genesis.bin npx wrangler -e dev dev       # local only (Mi
   `.dev/test-only-standby.vars`, `rpl-ops dev-setup --test-only-standby-key`), starts
   `wrangler dev` with fresh state in a temporary directory, runs
   `cargo test -p rpl-log-worker --test e2e -- --ignored` (with `SUBMIT_TOKEN` and `SEAL_TOKEN`
-  from `.dev.vars`), and stops wrangler. The seal part posts TEST-ONLY seals (auth, refusals,
+  from `.dev.vars`), and stops wrangler. First, though, **the first start**: on separate fresh
+  state with `SUBMIT_TOKEN` removed from `.dev.vars` (a first production deployment), it checks
+  that `add-entry` is `401`, `/seal` and `/seal/nudge` are `409` and nothing starts the log, that
+  `/init` is `401` without `SEAL_TOKEN` (with `SUBMIT_TOKEN`, or two headers), that two
+  concurrent `/init` calls start it, that the first round sequences exactly the genesis (size 1,
+  leaf 0 the genesis with its pin, its receipt opening) and that repeat calls append nothing;
+  then the seal publisher Worker seals size 1 into an empty fake mirror (one commit), the next
+  trigger is idle, and `rpl-publisher check-mirror` verifies that mirror against the log. The
+  main run also checks `/init`'s gate and idempotence on the running log. The seal part posts TEST-ONLY seals (auth, refusals,
   two concurrent requests for one size giving one record, the floor and its `rpl-seal-floor`
   header, `add-entry`'s refusal of the record's bytes and of the nudge prefix) and verifies the
   records through `rpl-tlog` once a later checkpoint covers them; it checks `/seal/nudge`'s auth
