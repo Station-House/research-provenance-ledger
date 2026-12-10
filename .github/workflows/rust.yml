@@ -59,7 +59,7 @@ jobs:
       - name: Freshness check tests
         run: python3 -m unittest discover -s tools/rpl-freshness -p 'test_*.py'
       - name: Install worker-build
-        run: worker-build --version 2>/dev/null | grep -qx '0.8.5' || cargo install worker-build@0.8.5 --locked
+        run: grep -qx '0.8.5' <<<"$(worker-build --version 2>/dev/null)" || cargo install worker-build@0.8.5 --locked
       # The Worker's own build, against the committed build-only dev genesis. Stable Rust, so
       # no --panic-unwind (see crates/rpl-log-worker/README.md).
       - name: Worker build (worker-build, dev environment)
@@ -85,7 +85,7 @@ jobs:
         with:
           node-version: "22"
       - name: Install worker-build
-        run: worker-build --version 2>/dev/null | grep -qx '0.8.5' || cargo install worker-build@0.8.5 --locked
+        run: grep -qx '0.8.5' <<<"$(worker-build --version 2>/dev/null)" || cargo install worker-build@0.8.5 --locked
       - name: Install wrangler (pinned by package-lock.json)
         working-directory: crates/rpl-log-worker
         run: npm ci --no-fund --no-audit
