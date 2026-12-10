@@ -47,5 +47,10 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 rand = "0.10"
 sha2.workspace = true
 
+# A differential test of the ML-DSA-87 backend against AWS-LC. Native only: never in a wasm build,
+# never shipped.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+aws-lc-rs = "1.19"
+
 [lints]
 workspace = true

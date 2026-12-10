@@ -116,6 +116,8 @@ extern crate alloc;
 extern crate std;
 
 mod backend;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod differential_tests;
 #[cfg(test)]
 mod kat_tests;
 
