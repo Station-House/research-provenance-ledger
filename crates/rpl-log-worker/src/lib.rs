@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use rpl_tlog::Genesis;
 
 mod batch;
+mod batch_writer;
 mod batcher_do;
 mod cleaner_do;
 mod config;

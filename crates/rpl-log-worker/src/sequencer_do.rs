@@ -8,18 +8,17 @@
 use std::{rc::Rc, time::Duration};
 
 use generic_log_worker::{
-    CheckpointCallbacker, GenericSequencer, ObjectBackend, ObjectBucket, SequencerConfig,
-    load_public_bucket,
+    CheckpointCallbacker, GenericSequencer, SequencerConfig, load_public_bucket,
 };
-use rpl_tlog::{BatchTree, Checkpoint, tiles};
-use signed_note::{KeyName, Note};
-use tlog_checkpoint::{CheckpointText, UnixTimestampMillis};
+use rpl_tlog::WitnessPolicy;
+use signed_note::KeyName;
+use tlog_checkpoint::UnixTimestampMillis;
 #[allow(clippy::wildcard_imports)]
 use worker::*;
 
 use crate::{
     CONFIG, RplLogEntry, RplSequenceMetadata,
-    batch::{BatchObject, MAX_BATCH_LEN, batch_key},
+    batch_writer::{BatchStore, Round, write_receipt_batch},
     signer::{RplCheckpointSource, RplSigner, build_signer},
 };
 
@@ -42,6 +41,10 @@ impl DurableObject for Sequencer {
                 return Sequencer(Err(e));
             }
         };
+        let policy = match WitnessPolicy::from_genesis(&crate::GENESIS) {
+            Ok(p) => Rc::new(p),
+            Err(e) => return Sequencer(Err(format!("genesis policy: {e}"))),
+        };
         let bucket = match load_public_bucket(&env, &CONFIG.name) {
             Ok(b) => b,
             Err(e) => return Sequencer(Err(format!("public bucket: {e}"))),
@@ -61,7 +64,7 @@ impl DurableObject for Sequencer {
             enable_dedup: true,
             max_tree_size: None,
             location_hint: CONFIG.location_hint.clone(),
-            checkpoint_callback: receipt_batch_callback(signer, bucket),
+            checkpoint_callback: receipt_batch_callback(signer, policy, bucket),
             durable_checkpoint_callback: true,
             checkpoint_callback_on_idle: false,
         };
@@ -84,14 +87,19 @@ impl DurableObject for Sequencer {
 }
 
 /// The checkpoint callback: one signed receipt batch per sequencing round `[old_size,
-/// new_size)`, uploaded to the public bucket.
+/// new_size)`, written to the public bucket by [`write_receipt_batch`] (create-only, verified;
+/// see `batch_writer`).
 ///
 /// Azul runs it after the round's tiles and checkpoint are uploaded and before it releases the
 /// round's metadata to the waiting `add-entry` requests; with `durable_checkpoint_callback` it
-/// records the call first and retries it, before the next round, until it succeeds. So it must
-/// be idempotent: a batch object that already exists is checked against the round and kept,
-/// never re-signed or overwritten.
-fn receipt_batch_callback(signer: Rc<RplSigner>, bucket: Bucket) -> CheckpointCallbacker {
+/// records the call first and retries it, before the next round, until it succeeds. An error
+/// here (including an existing object that isn't exactly this round's batch) is logged with
+/// `error!` and keeps the log from sequencing further: safety over liveness.
+fn receipt_batch_callback(
+    signer: Rc<RplSigner>,
+    policy: Rc<WitnessPolicy>,
+    bucket: Bucket,
+) -> CheckpointCallbacker {
     Box::new(
         move |_old_time: UnixTimestampMillis,
               new_time: UnixTimestampMillis,
@@ -99,113 +107,70 @@ fn receipt_batch_callback(signer: Rc<RplSigner>, bucket: Bucket) -> CheckpointCa
               new_size: u64,
               checkpoint: &[u8]| {
             let signer = Rc::clone(&signer);
-            let bucket = bucket.clone();
+            let policy = Rc::clone(&policy);
+            let store = R2Store(bucket.clone());
             let checkpoint = checkpoint.to_vec();
             Box::pin(async move {
-                write_receipt_batch(&signer, bucket, new_time, old_size, new_size, &checkpoint)
-                    .await
-                    .map_err(|e| {
-                        Error::RustError(format!("receipt batch [{old_size}, {new_size}): {e}"))
-                    })
+                let round = Round {
+                    origin: &CONFIG.origin,
+                    p_mmd_millis: CONFIG.p_mmd_millis,
+                    sequenced_at: new_time,
+                    old_size,
+                    new_size,
+                };
+                match write_receipt_batch(&store, &signer, &policy, round, &checkpoint).await {
+                    Ok(outcome) => {
+                        log::debug!(
+                            "{}: receipt batch [{old_size}, {new_size}): {outcome:?}",
+                            CONFIG.name
+                        );
+                        Ok(())
+                    }
+                    Err(e) => {
+                        log::error!(
+                            "{}: receipt batch [{old_size}, {new_size}) failed; the log stalls \
+                             until it succeeds: {e}",
+                            CONFIG.name
+                        );
+                        Err(Error::RustError(format!(
+                            "receipt batch [{old_size}, {new_size}): {e}"
+                        )))
+                    }
+                }
             })
         },
     )
 }
 
-/// The checkpoint the sequencer just signed, as `rpl_tlog` reads it.
-fn parse_checkpoint(note: &[u8]) -> std::result::Result<Checkpoint, String> {
-    let note = Note::from_bytes(note).map_err(|e| format!("checkpoint note: {e}"))?;
-    let text = CheckpointText::from_bytes(note.text()).map_err(|e| format!("checkpoint: {e}"))?;
-    Ok(Checkpoint::from_text(&text))
-}
+/// The public bucket as a [`BatchStore`]: reads, and create-only writes through an R2
+/// conditional put (`onlyIf: { etagDoesNotMatch: "*" }`).
+struct R2Store(Bucket);
 
-async fn write_receipt_batch(
-    signer: &RplSigner,
-    bucket: Bucket,
-    sequenced_at: UnixTimestampMillis,
-    old_size: u64,
-    new_size: u64,
-    checkpoint: &[u8],
-) -> std::result::Result<(), String> {
-    if new_size <= old_size {
-        // An empty round: no batch.
-        return Ok(());
-    }
-    let count = new_size - old_size;
-    if count > MAX_BATCH_LEN {
-        return Err(format!(
-            "{count} entries exceed MAX_BATCH_LEN = {MAX_BATCH_LEN}; the receipt lookup assumes it"
-        ));
-    }
-    let cp = parse_checkpoint(checkpoint)?;
-    if cp.size != new_size || cp.origin != CONFIG.origin {
-        return Err("the checkpoint doesn't match the round".into());
-    }
-    let merge_deadline = sequenced_at
-        .checked_add(CONFIG.p_mmd_millis)
-        .ok_or("sequenced_at + P_mmd overflows")?;
-
-    let objects = ObjectBucket::new(bucket);
-    let key = batch_key(old_size);
-
-    // The leaf hashes of the round's entries, read back from the hash tiles just written and
-    // checked against the new checkpoint's root.
-    let range = old_size..new_size;
-    let mut set = tiles::TileSet::default();
-    for path in tiles::leaf_hash_tiles(range.clone(), new_size).map_err(|e| e.to_string())? {
-        let bytes = objects
-            .fetch(&path)
-            .await
-            .map_err(|e| format!("reading {path}: {e}"))?
-            .ok_or_else(|| format!("missing tile {path}"))?;
-        set.insert(path, bytes);
-    }
-    let leaf_hashes = set
-        .leaf_hashes(&cp, range)
-        .map_err(|e| format!("leaf hashes: {e}"))?;
-    let tree = BatchTree::new(&leaf_hashes).map_err(|e| e.to_string())?;
-    let batch = tree.batch(&CONFIG.origin, old_size, sequenced_at, merge_deadline);
-
-    // Idempotent: a batch already written for this round is kept if it covers the same entries
-    // (origin, range and root). Its times are those of the round as first delivered; a retry
-    // carries the same `sequenced_at`, so they differ only if `P_mmd` was reconfigured in
-    // between, and then the batch already served stands.
-    if let Some(existing) = objects
-        .fetch(&key)
-        .await
-        .map_err(|e| format!("reading {key}: {e}"))?
-    {
-        let existing = BatchObject::from_bytes(&existing)?;
-        let same = existing.batch.origin == batch.origin
-            && existing.batch.first_index == batch.first_index
-            && existing.batch.count == batch.count
-            && existing.batch.batch_root == batch.batch_root
-            && existing.leaf_hashes == leaf_hashes;
-        return if same {
-            Ok(())
-        } else {
-            Err(format!(
-                "{key} exists and states another batch; refusing to overwrite it"
-            ))
+impl BatchStore for R2Store {
+    async fn get(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, String> {
+        let Some(obj) = self.0.get(key).execute().await.map_err(|e| e.to_string())? else {
+            return Ok(None);
         };
+        let body = obj.body().ok_or_else(|| format!("{key}: no body"))?;
+        body.bytes().await.map(Some).map_err(|e| e.to_string())
     }
 
-    let note = batch.sign(signer).map_err(|e| format!("signing: {e}"))?;
-    let object = BatchObject::new(note, leaf_hashes)?;
-    objects
-        .upload(
-            &key,
-            object.to_bytes(),
-            &generic_log_worker::log_ops::UploadOptions {
+    async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> std::result::Result<bool, String> {
+        let written = self
+            .0
+            .put(key, bytes)
+            .http_metadata(HttpMetadata {
                 content_type: Some("text/plain; charset=utf-8".into()),
-                immutable: true,
-            },
-        )
-        .await
-        .map_err(|e| format!("uploading {key}: {e}"))?;
-    log::debug!(
-        "{}: receipt batch {key}: {count} entries, sequenced_at {sequenced_at}",
-        CONFIG.name
-    );
-    Ok(())
+                cache_control: Some("public, max-age=604800, immutable".into()),
+                ..Default::default()
+            })
+            .only_if(Conditional {
+                etag_does_not_match: Some("*".into()),
+                ..Default::default()
+            })
+            .execute()
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(written.is_some())
+    }
 }
