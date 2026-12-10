@@ -26,7 +26,8 @@
 //! - [`client`]: the verifier's state machine, one-to-one with the model's `serve`, `compare`,
 //!   `relyServe` and `act` actions (plus the compact SHA-256 mirror pin, proof planning, and
 //!   overdue timer);
-//! - [`time`]: what a cosigned checkpoint proves about time (the strict beacon-margin check);
+//! - [`time`]: what an attested seal proves about time: the median `T_ckpt`, `T_late`, and the
+//!   strict beacon-margin check, over the sealed [`AttestedTimes`];
 //! - [`receipt`]: per-batch signed receipts (`rpl-receipt-batch/v1`), per-entry inclusion proofs
 //!   into the batch root, the per-entry receipt wire format (`rpl-entry-receipt/v1`), term checks, and
 //!   the maximum merge delay;
@@ -36,9 +37,11 @@
 //! - [`memlog`]: an in-memory reference log, kept public as the reference fixture for tests and
 //!   conformance against the model.
 //!
-//! **Status: v0.3.1.** Not yet implemented: RFC 3161 timestamp-authority verification, the
-//! median `T_ckpt`, the reserved composite witness cosignature, and parameter changes after
-//! genesis. The sequencer (`crates/rpl-log-worker`, a Cloudflare Worker) builds on this crate.
+//! **Status: v0.4.0.** Genesis format 2 (one to four pins per timestamp authority, D56), and the
+//! median `T_ckpt` with O9a judged on it (D54). Not yet implemented: counting a seal's logged TSA
+//! tokens (D57, being redesigned), the reserved composite witness cosignature, and parameter
+//! changes after genesis (including the cutover out of the timestamp-authority phase). The
+//! sequencer (`crates/rpl-log-worker`, a Cloudflare Worker) builds on this crate.
 //!
 //! Enable the optional `serde` feature for `Serialize` / `Deserialize` on [`ClientSnapshot`],
 //! [`Checkpoint`], [`Alarm`], and [`ReceiptBatch`].
@@ -81,10 +84,13 @@ pub use genesis::{
 };
 pub use receipt::{
     BatchTree, Receipt, ReceiptBatch, ReceiptError, ReceiptStatus, ReceiptWire, receipt_status,
+    receipt_status_with_leaf,
 };
 pub use rpl_sig;
+pub use rpl_tsa;
 pub use signed_note::{KeyName, Note, NoteError, NoteSignature, NoteSigner, NoteVerifier};
 pub use tiles::TileError;
+pub use time::{AttestedTimes, checkpoint_time, latest_time};
 pub use tlog_core::{EMPTY_HASH, Hash, LeafIndex, Proof, TlogError, record_hash};
 pub use witness::{CosignedCheckpoint, WitnessError, WitnessPolicy};
 

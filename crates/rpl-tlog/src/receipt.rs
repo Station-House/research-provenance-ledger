@@ -93,7 +93,8 @@ use crate::{
     UnixMillis,
     composite::{CompositeError, LogBinding, LogSigner, MAX_BODY_LEN, SignatureKind},
     genesis::MAX_PROOF_LEN,
-    witness::{CosignedCheckpoint, WitnessPolicy},
+    time::{AttestedTimes, checkpoint_time},
+    witness::WitnessPolicy,
 };
 
 /// The first line of a receipt-batch note.
@@ -703,73 +704,102 @@ fn canonical_note(note: &[u8]) -> bool {
             .is_ok_and(|n| ReceiptBatch::from_text(n.text()).is_ok() && n.to_bytes() == note)
 }
 
-/// Where a receipted entry stands against a checkpoint.
+/// Where a receipted entry stands against a seal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReceiptStatus {
-    /// The checkpoint includes the entry (the inclusion proof verified).
+    /// The seal includes the entry (the inclusion proof verified).
     Included,
-    /// Not shown included yet, and the deadline hasn't passed.
+    /// Not shown included yet, and the deadline hasn't passed (or the seal doesn't show it).
     Pending,
-    /// Not shown included and the deadline has passed: an attributable fault, if `cp` is the
-    /// latest mirrored checkpoint.
+    /// Not included and overdue, or replaced: an attributable fault (O9a), if the seal is a
+    /// mirrored seal.
     Overdue,
 }
 
-/// Whether `cp`, with `inclusion` (an inclusion proof of the receipt's leaf in `cp`), includes
-/// the receipted entry; if not, whether its deadline has passed.
+/// Whether the seal `cp`, with `inclusion` (an inclusion proof of the receipt's leaf in `cp`),
+/// includes the receipted entry; if not, whether it is overdue (SPEC §7.1, §7.2, O9a, D54).
 ///
-/// [`ReceiptStatus::Overdue`] accuses the operator, so it is judged on a time that colluding
-/// witnesses can't push later: for a witnessed `cp`, only when `cp` doesn't include the entry
-/// **and**
+/// `cp` is any attested seal ([`AttestedTimes`]): today a witnessed [`crate::CosignedCheckpoint`],
+/// later also a TSA-attested seal (D57). [`ReceiptStatus::Overdue`] accuses the operator, so it
+/// is judged on the seal's **median** attestation time `T_ckpt`
+/// ([`crate::time::checkpoint_time`], the lower middle `t_{⌊(m−1)/2⌋}`), only when `cp` doesn't
+/// include the entry **and**
 ///
 /// ```text
-/// cp.earliest_cosign_time() − 1 s > merge_deadline + skew_ms
+/// T_ckpt − 1 s > merge_deadline + skew_ms
 /// ```
 ///
-/// With fewer than `k` colluding witnesses at least one cosigner is honest, and its timestamp is
-/// no earlier than the earliest; the `− 1 s` covers timestamp rounding (floored seconds, or
-/// round-to-nearest authorities), so the left side is a lower bound on when an honest attester
-/// saw `cp` without the entry. A colluder can only pull the earliest time back (a missed
-/// accusation, a liveness cost), never push it forward (a false one). `skew_ms` is the clock skew
-/// allowed between the sequencer and the attesters (`P_clock_skew`; pass the skew used with
-/// [`Receipt::check_terms`]). For an unwitnessed `cp` (no cosignatures), `Overdue` is judged by
-/// the caller's own clock, `now > merge_deadline + skew_ms`; then the caller must ensure `cp` is
-/// the latest mirrored checkpoint.
+/// While `2f < k` (faulty witnesses or authorities), `T_ckpt` lies between honest attestation
+/// times (O23), so faulty attesters can cause neither a false accusation nor a suppressed one; the
+/// `− 1 s` covers timestamp rounding (floored seconds, or round-to-nearest authorities), making
+/// the left side a lower bound on when an honest attester saw `cp` without the entry. `skew_ms` is
+/// `P_clock_skew` (pass the skew used with [`Receipt::check_terms`]). Use
+/// [`receipt_status_with_leaf`] to also catch a **replaced** entry before the deadline.
 ///
-/// This replaces v0.2's `latest_cosign_time() > merge_deadline`, which a single compromised
-/// witness could trip with a far-future timestamp. A checkpoint of another log (any other
-/// [`LogBinding`]: prefix, key-ID domain, origin or pin) always yields [`ReceiptStatus::Pending`].
-/// An inclusion proof longer than 64 hashes is rejected as invalid, so it never shows inclusion
-/// and can't suppress [`ReceiptStatus::Overdue`].
+/// For a checkpoint with **no attestations** (opened with `k = 0`, not a seal), `Overdue` means
+/// only the caller's own clock is past `merge_deadline + skew_ms`: that is the relying party's
+/// **local stall alarm**, not third-party evidence. Raising it is the caller's job: when no
+/// mirrored seal includes the record and either no seal exists yet or the latest mirrored seal
+/// doesn't cross the deadline (this function returns [`ReceiptStatus::Pending`] for it), alarm
+/// once `now > merge_deadline + skew_ms`.
+///
+/// v0.3 judged on the earliest attestation time, which one backdating attester could use to
+/// suppress every accusation (D54). A checkpoint of another log (any other [`LogBinding`]: prefix,
+/// key-ID domain, origin or pin) always yields [`ReceiptStatus::Pending`]. An inclusion proof
+/// longer than 64 hashes is rejected as invalid, so it never shows inclusion and can't suppress
+/// [`ReceiptStatus::Overdue`].
 #[must_use]
 pub fn receipt_status(
     receipt: &Receipt,
-    cp: &CosignedCheckpoint,
+    cp: &impl AttestedTimes,
     inclusion: Option<&[Hash]>,
     now: UnixMillis,
     skew_ms: u64,
 ) -> ReceiptStatus {
-    let head = cp.checkpoint();
-    if receipt.binding != *cp.binding() || receipt.origin() != head.origin {
+    receipt_status_with_leaf(receipt, cp, inclusion, None, now, skew_ms)
+}
+
+/// [`receipt_status`], and also the **replacement** case: `leaf_at_index` is the leaf hash the
+/// seal actually holds at the receipt's `leaf_index`, with its inclusion proof in `cp`. If it
+/// verifies and differs from the receipted entry's hash, the seal already has `size > leaf_index`
+/// with another entry there, which no consistent extension can undo (O27): the result is
+/// [`ReceiptStatus::Overdue`] immediately, even before `merge_deadline` (SPEC §7.1).
+///
+/// A `leaf_at_index` that doesn't verify (or a proof longer than 64 hashes) is ignored.
+#[must_use]
+pub fn receipt_status_with_leaf(
+    receipt: &Receipt,
+    cp: &impl AttestedTimes,
+    inclusion: Option<&[Hash]>,
+    leaf_at_index: Option<(&Hash, &[Hash])>,
+    now: UnixMillis,
+    skew_ms: u64,
+) -> ReceiptStatus {
+    let head = cp.attested_checkpoint();
+    if receipt.binding != *cp.attested_binding() || receipt.origin() != head.origin {
         return ReceiptStatus::Pending;
     }
-    let included = receipt.leaf_index < head.size
-        && inclusion.is_some_and(|proof| {
-            proof.len() <= MAX_PROOF_LEN
-                && verify_inclusion_proof(
-                    &proof.to_vec(),
-                    head.size,
-                    head.root,
-                    receipt.leaf_index,
-                    receipt.entry_hash,
-                )
-                .is_ok()
-        });
-    if included {
+    let proves = |leaf: &Hash, proof: &[Hash]| {
+        receipt.leaf_index < head.size
+            && proof.len() <= MAX_PROOF_LEN
+            && verify_inclusion_proof(
+                &proof.to_vec(),
+                head.size,
+                head.root,
+                receipt.leaf_index,
+                *leaf,
+            )
+            .is_ok()
+    };
+    if inclusion.is_some_and(|proof| proves(&receipt.entry_hash, proof)) {
         return ReceiptStatus::Included;
     }
+    if leaf_at_index.is_some_and(|(leaf, proof)| *leaf != receipt.entry_hash && proves(leaf, proof))
+    {
+        return ReceiptStatus::Overdue;
+    }
     let bound = u128::from(receipt.merge_deadline()) + u128::from(skew_ms);
-    let past_deadline = match cp.earliest_cosign_time() {
+    let past_deadline = match checkpoint_time(cp) {
         Some(t) => u128::from(t.saturating_sub(1000)) > bound,
         None => u128::from(now) > bound,
     };
