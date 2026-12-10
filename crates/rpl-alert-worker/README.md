@@ -110,7 +110,7 @@ exact handler under `wrangler dev`. (`build.rs` and the `syn` build-dependency o
 
 | Name | Kind | Value |
 |---|---|---|
-| `SLACK_WEBHOOK_URL` | secret | The Slack incoming webhook's URL; the CTO creates the webhook. `wrangler -e <env> secret put SLACK_WEBHOOK_URL` |
+| `SLACK_WEBHOOK_URL` | secret | The environment's own Slack incoming webhook URL: staging's channel for `rpl-alert-staging`, production's for `rpl-alert` (the CTO creates both). `wrangler -e <env> secret put SLACK_WEBHOOK_URL` |
 | `RPL_ENV` | var | `staging`, `production` (`dev` locally): named in every message |
 | `PUBLISHER_SCRIPT` | var | `rpl-publisher-staging`, `rpl-publisher`: whose clean runs clear |
 | `IGNORED_KINDS` | var | `|`-separated kinds that never page: production `SUBMIT_TOKEN is unset`, staging none |
@@ -210,5 +210,7 @@ added and deployed:
   counted as suppressed).
 - A Cloudflare account compromise or outage can silence this Worker along with the producers;
   the freshness check runs outside Cloudflare for that reason.
-- Slack is a single channel for both: a Slack outage, or a revoked webhook, silences both
-  (failed posts are logged here and fail the freshness check's job visibly).
+- Production's paging rests on one Slack webhook (production's channel), shared by `rpl-alert`
+  and the freshness check: a Slack outage, or that webhook revoked, silences both (failed posts
+  are logged here and fail the freshness check's job visibly). Staging has its own webhook and
+  channel.

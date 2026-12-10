@@ -19,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       environment:
-        description: Which deployment to check
+        description: Which deployment to check (staging runs are always dry runs, so only production pages)
         type: choice
         options:
           - production
@@ -82,9 +82,11 @@ jobs:
         env:
           LOG_URL: ${{ steps.endpoints.outputs.log }}
           MIRROR: ${{ steps.endpoints.outputs.mirror }}
-          DRY_RUN: ${{ inputs.dry_run && 'yes' || '' }}
+          # RPL_SLACK_WEBHOOK_URL is production's channel: a staging check only prints its message.
+          DRY_RUN: ${{ (inputs.dry_run || inputs.environment == 'staging') && 'yes' || '' }}
           # The weekly heartbeat proves the schedule runs, so only scheduled runs post it.
           HEARTBEAT: ${{ github.event_name == 'schedule' && 'yes' || '' }}
+          # Production's channel webhook (staging's alert Worker has its own, in Cloudflare).
           # Masked by GitHub in the log; the script never prints it. Absent: nothing is posted
           # and the job fails.
           RPL_SLACK_WEBHOOK_URL: ${{ secrets.RPL_SLACK_WEBHOOK_URL }}
@@ -98,7 +100,7 @@ jobs:
       # Not when the run was cancelled (by hand, or the job's timeout): its state may be the
       # restored, stale one.
       - name: Save the state
-        if: (success() || failure()) && !inputs.dry_run && hashFiles(env.STATE) != ''
+        if: (success() || failure()) && !inputs.dry_run && inputs.environment != 'staging' && hashFiles(env.STATE) != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.STATE }}

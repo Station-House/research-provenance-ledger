@@ -31,7 +31,8 @@ One run:
 5. with --heartbeat (the scheduled runs), adds a weekly "freshness check alive" line to the
    message of the first run at or after HEARTBEAT_WEEKDAY HEARTBEAT_HOUR_UTC:00 UTC, so a
    schedule that stopped running shows up as a missing heartbeat;
-6. posts one Slack message, if any, to the webhook in $RPL_SLACK_WEBHOOK_URL, which must start
+6. posts one Slack message, if any, to the webhook in $RPL_SLACK_WEBHOOK_URL (the workflow's is
+   production's channel, so it runs staging checks as dry runs only), which must start
    with --webhook-prefix. If the variable is absent nothing is posted and the run fails (exit 3).
    Exit 1 while any alarm is active, else 0.
 

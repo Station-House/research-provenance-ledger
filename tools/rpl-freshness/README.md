@@ -6,6 +6,11 @@ GitHub Actions, outside Cloudflare, so an outage of the Workers, of the seal pub
 Trigger, or of the alerting Tail Worker (`crates/rpl-alert-worker`) still pages. See
 `docs/ALERTING.md` for how the two fit together.
 
+It pages **production's** Slack channel (the repository secret `RPL_SLACK_WEBHOOK_URL` is
+production's webhook; staging's alert Worker has a webhook of its own). The workflow checks
+production on its schedule; a manual run for staging is always a dry run, so staging never posts
+to production's channel.
+
 ## The rule
 
 Each run reads the mirror's head copy first (`checkpoint` on the mirror's branch, through the
@@ -88,11 +93,11 @@ Nothing here verifies a signature: this is an operator's liveness signal, not a 
 ## Running it
 
 ```sh
-python3 -I tools/rpl-freshness/test_rpl_freshness.py      # the tests (no network)
+python3 -m unittest discover -s tools/rpl-freshness -p 'test_*.py'   # the tests (no network; CI)
 
-RPL_SLACK_WEBHOOK_URL=... python3 -I tools/rpl-freshness/rpl_freshness.py --env staging \
+python3 -I tools/rpl-freshness/rpl_freshness.py --env staging --dry-run \
   --log-url https://rpl-staging.stationhouse.ai --mirror-repo Station-House/rpl-checkpoints-staging \
-  --state /path/to/state.json [--dry-run] [--now-ms <ms>]
+  --state /path/to/state.json [--now-ms <ms>]
 ```
 
 `--dry-run` prints the message instead of posting it and doesn't write the state. `--now-ms`
