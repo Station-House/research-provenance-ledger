@@ -1,19 +1,31 @@
 /-!
 # O23: time accuracy of a seal's attestation times
 
-SPEC §7.2 and O23. A seal carries `m` attestations from distinct attesters (witness cosignatures,
-or RFC 3161 tokens in the timestamp-authority phase), each with a time in whole seconds. Some
-attesters may be faulty and report any time they like.
+SPEC §7.2 and O23. A seal carries `m` attestations from **distinct** attesters (witness
+cosignatures, or RFC 3161 tokens in the timestamp-authority phase), each with a time in whole
+seconds. Faulty attesters may report any time they like; A-witness and A-tsa bound how many
+attesters are faulty.
 
-* `T_ckpt` is the **lower middle** element `t_{⌊(m−1)/2⌋}` of the sorted times (D54; the
-  orchestrator's reading pinned here). `tCkpt` computes it the way `rpl_tlog::time::lower_median`
-  does: sort by time, then index.
+* `T_ckpt` is the **lower middle** element `t_{⌊(m−1)/2⌋}` of the sorted times (SPEC §7.2; the
+  orchestrator's reading, pinned here; O9a is judged on it under D54). `tCkpt_eq_lowerMedian`
+  shows `tCkpt` equals `lowerMedian` of the bare times, which is what
+  `rpl_tlog::time::lower_median` computes: sort, then index.
 * `T_late` is the latest time.
 
-`ckpt_between_honest`: if `2·f < m` (in particular when `2·f < k ≤ m`), `T_ckpt` lies between two
-honest attestation times. `late_after_honest`: if `f < m` (in particular when `f < k ≤ m`),
-`T_late` is no earlier than some honest attestation time. `ckpt_tight` shows `2·f < m` cannot be
-weakened to `2·f ≤ m`.
+Two layers:
+
+* **Per attestation.** `ckpt_between_honest`: if fewer than half the seal's attestations are
+  faulty, `T_ckpt` lies between the minimum and maximum honest attestation times.
+  `late_after_honest`: if not all are faulty, `T_late` is no earlier than some honest time.
+  `ckpt_tight` shows the first bound fails at exactly half.
+* **Per attester, in the spec's terms.** `O23_ckpt` and `O23_late` take attester identities, the
+  seal's distinctness (`Nodup` ids, SPEC §7.2 "each counted at most once"), and a set of at most
+  `f` faulty attesters, with `2·f < k ≤ m` (resp. `f < k ≤ m`). Distinctness is what reduces "at
+  most `f` faulty attesters" to "at most `f` faulty attestations"; `Witness/Time.lean` shows a
+  repeated faulty attester breaks the bound without it.
+
+Clock skew (`P_clock_skew`) and whole-second truncation are not modelled: O23 is the order-theoretic
+step, and §6 A-clock and §7.2 (Granularity, `T_late`, Overdue receipts) compose it with them.
 
 Stdlib only; the axiom check admits `propext` and `Quot.sound` only.
 -/
@@ -41,8 +53,19 @@ def midIdx (m : Nat) : Nat := (m - 1) / 2
 /-- `T_ckpt`: the lower middle of the sorted times; `none` for an empty seal. -/
 def tCkpt (l : List Att) : Option Nat := ((sorted l)[midIdx l.length]?).map (·.time)
 
+/-- The lower middle of a list of bare times, as `rpl_tlog::time::lower_median` computes it. -/
+def lowerMedian (ts : List Nat) : Option Nat :=
+  (ts.mergeSort (fun a b => decide (a ≤ b)))[midIdx ts.length]?
+
 /-- `T_late`: the latest time; `none` for an empty seal. -/
 def tLate (l : List Att) : Option Nat := (l.map (·.time)).max?
+
+/-- Sorting attestations by time and projecting gives the sorted times, so `tCkpt` is the lower
+median of the bare times, whatever order ties between attestations take. -/
+theorem tCkpt_eq_lowerMedian (l : List Att) : tCkpt l = lowerMedian (l.map (·.time)) := by
+  have h : (sorted l).map (·.time) = (l.map (·.time)).mergeSort (fun a b => decide (a ≤ b)) :=
+    List.map_mergeSort (fun _ _ _ _ => rfl)
+  simp only [tCkpt, lowerMedian, ← h, List.length_map, List.getElem?_map]
 
 theorem byTime_trans (a b c : Att) (h₁ : byTime a b = true) (h₂ : byTime b c = true) :
     byTime a c = true := by
@@ -80,8 +103,8 @@ theorem faulty_append (l₁ l₂ : List Att) : faulty (l₁ ++ l₂) = faulty l�
 
 theorem faulty_le_length (l : List Att) : faulty l ≤ l.length := List.countP_le_length
 
-/-- **O23, `T_ckpt`.** With fewer than half the attestations faulty, the lower median lies between
-two honest attestation times. -/
+/-- **`T_ckpt`, per attestation.** With fewer than half the attestations faulty, the lower median
+lies between the minimum and maximum honest attestation times. -/
 theorem ckpt_between_honest (l : List Att) (h : 2 * faulty l < l.length) :
     ∃ t, tCkpt l = some t ∧
       (∃ a, a ∈ l ∧ a.honest = true ∧ a.time ≤ t) ∧
@@ -136,15 +159,6 @@ theorem ckpt_between_honest (l : List Att) (h : 2 * faulty l < l.length) :
     simp only [s, j, midIdx] at *
     omega
 
-/-- **O23, `T_ckpt`, in the spec's terms.** At most `f` faulty attesters, `2·f < k` and at least
-`k` attestations in the seal. -/
-theorem O23_ckpt (l : List Att) (f k : Nat) (hf : faulty l ≤ f) (hk : 2 * f < k)
-    (hm : k ≤ l.length) :
-    ∃ t, tCkpt l = some t ∧
-      (∃ a, a ∈ l ∧ a.honest = true ∧ a.time ≤ t) ∧
-      (∃ b, b ∈ l ∧ b.honest = true ∧ t ≤ b.time) :=
-  ckpt_between_honest l (by omega)
-
 theorem foldl_max_ge_acc (xs : List Nat) (acc : Nat) : acc ≤ xs.foldl max acc := by
   induction xs generalizing acc with
   | nil => exact Nat.le_refl _
@@ -169,8 +183,8 @@ theorem le_max?_of_mem (xs : List Nat) (b : Nat) (hb : b ∈ xs) :
     | head => exact foldl_max_ge_acc xs b
     | tail _ h => exact foldl_max_ge_mem xs x b h
 
-/-- **O23, `T_late`.** With fewer faulty attestations than attestations, `T_late` is no earlier
-than some honest attestation time. -/
+/-- **`T_late`, per attestation.** Unless every attestation is faulty, `T_late` is no earlier than
+some honest attestation time. -/
 theorem late_after_honest (l : List Att) (h : faulty l < l.length) :
     ∃ t, tLate l = some t ∧ ∃ a, a ∈ l ∧ a.honest = true ∧ a.time ≤ t := by
   have hex : ∃ a, a ∈ l ∧ a.honest = true := by
@@ -185,12 +199,116 @@ theorem late_after_honest (l : List Att) (h : faulty l < l.length) :
   obtain ⟨t, ht, hle⟩ := le_max?_of_mem (l.map (·.time)) a.time (List.mem_map_of_mem ha)
   exact ⟨t, ht, a, ha, hh, hle⟩
 
-/-- **O23, `T_late`, in the spec's terms.** At most `f` faulty attesters, `f < k`, at least `k`
-attestations. -/
-theorem O23_late (l : List Att) (f k : Nat) (hf : faulty l ≤ f) (hk : f < k)
-    (hm : k ≤ l.length) :
-    ∃ t, tLate l = some t ∧ ∃ a, a ∈ l ∧ a.honest = true ∧ a.time ≤ t :=
-  late_after_honest l (by omega)
+/-! ## Per attester: O23 in the spec's terms -/
+
+/-- An attestation with its attester's identity; whether the attester is honest is a property of
+the attester (`honest : Nat → Bool`), not of the attestation. -/
+structure Signed where
+  id : Nat
+  time : Nat
+  deriving DecidableEq, Repr
+
+/-- The per-attestation view of a seal under an honesty assignment. -/
+def view (honest : Nat → Bool) (l : List Signed) : List Att :=
+  l.map (fun a => ⟨a.time, honest a.id⟩)
+
+/-- `b` without any copy of `x` (a constructive stand-in for `List.erase`, whose length lemmas
+use `Classical.choice`). -/
+def dropAll (x : Nat) : List Nat → List Nat
+  | [] => []
+  | y :: ys => if y = x then dropAll x ys else y :: dropAll x ys
+
+theorem dropAll_len_le (x : Nat) : ∀ b : List Nat, (dropAll x b).length ≤ b.length
+  | [] => Nat.le_refl _
+  | y :: ys => by
+    have := dropAll_len_le x ys
+    unfold dropAll; split <;> simp only [List.length_cons] <;> omega
+
+theorem dropAll_len_lt (x : Nat) : ∀ b : List Nat, x ∈ b → (dropAll x b).length < b.length
+  | [], h => nomatch h
+  | y :: ys, h => by
+    unfold dropAll
+    split
+    · have := dropAll_len_le x ys; simp only [List.length_cons]; omega
+    · rename_i hne
+      cases h with
+      | head => exact absurd rfl hne
+      | tail _ h' => have := dropAll_len_lt x ys h'; simp only [List.length_cons]; omega
+
+theorem mem_dropAll (x y : Nat) (hne : y ≠ x) : ∀ b : List Nat, y ∈ b → y ∈ dropAll x b
+  | [], h => nomatch h
+  | z :: zs, h => by
+    unfold dropAll
+    split
+    · rename_i hz
+      cases h with
+      | head => exact absurd hz hne
+      | tail _ h' => exact mem_dropAll x y hne zs h'
+    · cases h with
+      | head => exact List.mem_cons_self ..
+      | tail _ h' => exact List.mem_cons_of_mem _ (mem_dropAll x y hne zs h')
+
+/-- A duplicate-free list contained in `b` is no longer than `b`. -/
+theorem nodup_length_le (l b : List Nat) (hl : l.Nodup) (hs : ∀ x ∈ l, x ∈ b) :
+    l.length ≤ b.length := by
+  induction l generalizing b with
+  | nil => exact Nat.zero_le _
+  | cons x xs ih =>
+    have hx : x ∈ b := hs x (List.mem_cons_self ..)
+    have hnd := List.nodup_cons.mp hl
+    have hsub : ∀ y ∈ xs, y ∈ dropAll x b := fun y hy =>
+      mem_dropAll x y (fun (h : y = x) => hnd.1 (h ▸ hy)) b (hs y (List.mem_cons_of_mem _ hy))
+    have := ih (dropAll x b) hnd.2 hsub
+    have := dropAll_len_lt x b hx
+    simp only [List.length_cons]
+    omega
+
+/-- With distinct attesters, all of whose faulty ones lie in `bad`, the seal holds at most
+`|bad|` faulty attestations. -/
+theorem faulty_view_le (honest : Nat → Bool) (l : List Signed) (bad : List Nat)
+    (hdup : (l.map (·.id)).Nodup) (hbad : ∀ a ∈ l, honest a.id = false → a.id ∈ bad) :
+    faulty (view honest l) ≤ bad.length := by
+  let fl := l.filter (fun a => !honest a.id)
+  have hcount : faulty (view honest l) = fl.length := by
+    simp only [faulty, view, fl, ← List.countP_eq_length_filter, List.countP_map]; rfl
+  have hnd : (fl.map (·.id)).Nodup := hdup.sublist (List.filter_sublist.map _)
+  have hsub : fl.map (·.id) ⊆ bad := by
+    intro x hx
+    obtain ⟨a, ha, rfl⟩ := List.mem_map.mp hx
+    have ⟨hal, hh⟩ := List.mem_filter.mp ha
+    exact hbad a hal (by simpa using hh)
+  have := nodup_length_le _ bad hnd hsub
+  rw [List.length_map] at this
+  omega
+
+/-- **O23, `T_ckpt`.** A seal of `m ≥ k` attestations from distinct attesters, at most `f` of them
+faulty (all faulty ones among `bad`, `|bad| ≤ f`), with `2·f < k`: `T_ckpt` lies between the
+minimum and maximum honest attestation times. -/
+theorem O23_ckpt (honest : Nat → Bool) (l : List Signed) (bad : List Nat) (f k : Nat)
+    (hdup : (l.map (·.id)).Nodup) (hbad : ∀ a ∈ l, honest a.id = false → a.id ∈ bad)
+    (hf : bad.length ≤ f) (hk : 2 * f < k) (hm : k ≤ l.length) :
+    ∃ t, tCkpt (view honest l) = some t ∧
+      (∃ a, a ∈ l ∧ honest a.id = true ∧ a.time ≤ t) ∧
+      (∃ b, b ∈ l ∧ honest b.id = true ∧ t ≤ b.time) := by
+  have hle := faulty_view_le honest l bad hdup hbad
+  have hlen : (view honest l).length = l.length := List.length_map _
+  obtain ⟨t, ht, ⟨a, ha, hh, hat⟩, ⟨b, hb, hh', hbt⟩⟩ :=
+    ckpt_between_honest (view honest l) (by omega)
+  obtain ⟨a', ha', rfl⟩ := List.mem_map.mp ha
+  obtain ⟨b', hb', rfl⟩ := List.mem_map.mp hb
+  exact ⟨t, ht, ⟨a', ha', hh, hat⟩, ⟨b', hb', hh', hbt⟩⟩
+
+/-- **O23, `T_late`.** The same seal with `f < k`: `T_late` is no earlier than some honest
+attestation time. -/
+theorem O23_late (honest : Nat → Bool) (l : List Signed) (bad : List Nat) (f k : Nat)
+    (hdup : (l.map (·.id)).Nodup) (hbad : ∀ a ∈ l, honest a.id = false → a.id ∈ bad)
+    (hf : bad.length ≤ f) (hk : f < k) (hm : k ≤ l.length) :
+    ∃ t, tLate (view honest l) = some t ∧ ∃ a, a ∈ l ∧ honest a.id = true ∧ a.time ≤ t := by
+  have hle := faulty_view_le honest l bad hdup hbad
+  have hlen : (view honest l).length = l.length := List.length_map _
+  obtain ⟨t, ht, a, ha, hh, hat⟩ := late_after_honest (view honest l) (by omega)
+  obtain ⟨a', ha', rfl⟩ := List.mem_map.mp ha
+  exact ⟨t, ht, a', ha', hh, hat⟩
 
 /-- **Tightness.** With `2·f = m` the lower median can fall below every honest time: two
 attestations, one faulty and backdated. -/
