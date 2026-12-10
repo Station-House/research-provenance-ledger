@@ -23,11 +23,21 @@ jobs:
         run: cargo clippy --all-targets --features serde -- -D warnings
       - name: Clippy (rpl-sig, all backend features)
         run: cargo clippy -p rpl-sig --all-targets --all-features -- -D warnings
+      # The workspace-wide Clippy, Test and Docs steps cover every member, rpl-tsa included; this
+      # step names it so a failure points at the crate.
+      - name: Clippy (rpl-tsa)
+        run: cargo clippy -p rpl-tsa --all-targets --all-features -- -D warnings
       - name: Test
         run: cargo test --features serde
+      - name: Test (rpl-tsa)
+        run: cargo test -p rpl-tsa --all-features
       - name: Docs
         run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+      - name: Docs (rpl-tsa)
+        run: RUSTDOCFLAGS="-D warnings" cargo doc -p rpl-tsa --no-deps
       - name: wasm32 build (Workers)
         run: cargo build --target wasm32-unknown-unknown -p rpl-tlog
       - name: wasm32 build (Workers), rpl-sig
         run: cargo build --target wasm32-unknown-unknown -p rpl-sig
+      - name: wasm32 build (Workers), rpl-tsa
+        run: cargo build --target wasm32-unknown-unknown -p rpl-tsa

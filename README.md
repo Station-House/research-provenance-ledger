@@ -17,6 +17,8 @@ The ledger guarantees **process integrity**: nobody, the operator included, can 
 
 **Implementation:** [`crates/rpl-tlog`](crates/rpl-tlog) is the verifier library for the log (the genesis entry, composite log signatures, checkpoints, k-of-n witness cosignatures, the client's rollback, split-view and mirror checks, the relying party's gate, receipts, and `tlog-tiles` reading), built on Cloudflare's [Azul](https://github.com/cloudflare/azul) C2SP crates, following the log model action for action. It is at v0.3.0: the log signs with the post-quantum composite key (through `rpl-sig`) in C2SP signed notes, bound to a genesis entry that pins the log's keys and policies; witnesses cosign with C2SP `subtree/v1` (ML-DSA-44), and Ed25519 counts for nothing; receipts are signed once per sequencing batch ([`CHANGELOG`](crates/rpl-tlog/CHANGELOG.md)). The sequencer comes next. [`crates/rpl-sig`](crates/rpl-sig) is the composite post-quantum signature primitive (ML-DSA-87 together with SLH-DSA, both of which must verify).
 
+[`crates/rpl-tsa`](crates/rpl-tsa) (v0.1.0) verifies RFC 3161 timestamp tokens for the timestamp-authority phase: authorities pinned by their signing certificate's SHA-256, RSA-3072+ or P-384 only (D51), one attestation per distinct authority, `genTime` floored to whole seconds. It is not yet wired into `rpl-tlog`'s checkpoint verification.
+
 | Document | What it is |
 |---|---|
 | [`SPEC.md`](SPEC.md) | The design specification: goals, threat model, guarantees and assumptions, log substrate, research ontology, disclosure rules, attested evaluation, the first tenant (FormalVerificationBench), formal obligations, parameters |
