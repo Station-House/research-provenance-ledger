@@ -1,10 +1,10 @@
 //! What an attested seal proves about time (SPEC §7.2, O3, O23, D47, D54).
 //!
 //! A seal's **attestations** are its witnesses' cosignature timestamps ([`CosignedCheckpoint`])
-//! or, in the timestamp-authority phase, the `genTime`s of the RFC 3161 tokens counted for it
-//! (D57; the TSA-attested seal type comes in a later release). Both are whole seconds, held as
-//! Unix milliseconds. Every function here takes any implementor of the sealed trait
-//! [`AttestedTimes`], so a TSA-attested seal plugs in by implementing it inside this crate.
+//! or, in the timestamp-authority phase, the `genTime`s of the RFC 3161 tokens counted in its
+//! seal record, one per authority ([`crate::seal::SealAttestedCheckpoint`], D57). Both are whole
+//! seconds, held as Unix milliseconds. Every function here takes any implementor of the sealed
+//! trait [`AttestedTimes`].
 //!
 //! - **`T_late`** ([`latest_time`]) is the latest attestation time. With fewer than `k` faulty
 //!   attesters at least one attestation is honest, so everything in the seal existed strictly
@@ -28,10 +28,12 @@ mod sealed {
     /// The seal: only this crate can implement [`super::AttestedTimes`].
     pub trait Sealed {}
     impl Sealed for crate::witness::CosignedCheckpoint {}
+    impl Sealed for crate::seal::SealAttestedCheckpoint {}
 }
 
-/// A verified checkpoint with time attestations: today a witnessed [`CosignedCheckpoint`]; the
-/// TSA-attested seal type (D57) will implement it too. Sealed: only this crate's verified types
+/// A verified checkpoint with time attestations: a witnessed [`CosignedCheckpoint`], or a seal
+/// verified through its seal record ([`crate::seal::SealAttestedCheckpoint`], D57). Sealed: only
+/// this crate's verified types
 /// implement it, so no caller can pass arbitrary times to [`checkpoint_time`],
 /// [`committed_before`] or [`crate::receipt_status`].
 pub trait AttestedTimes: sealed::Sealed {

@@ -48,7 +48,9 @@
 //! ```
 //!
 //! - `kind` is [`SignatureKind`]: **1** for checkpoint note text, **2** for receipt-batch note
-//!   text (`rpl-receipt-batch/v1`, [`crate::receipt`]). Both use the same `ctx`.
+//!   text (`rpl-receipt-batch/v1`, [`crate::receipt`]), **3** for seal-record note text
+//!   (`rpl-seal/v1`, [`crate::seal`], D57). All use the same `ctx`. Only the log's keys sign any
+//!   kind; in particular only the log key can sign a seal record.
 //! - `body` is the signed note's text: every byte up to and including the text's final newline,
 //!   without the blank line that separates it from the signatures.
 //! - No length prefix separates `ctx`'s parts (the construction agreed between the tenants).
@@ -145,6 +147,8 @@ pub enum SignatureKind {
     Checkpoint,
     /// Kind 2: a receipt-batch note's text (`rpl-receipt-batch/v1`).
     ReceiptBatch,
+    /// Kind 3: a seal record's note text (`rpl-seal/v1`, [`crate::seal`], SPEC §7.2, D57).
+    SealRecord,
 }
 
 impl SignatureKind {
@@ -154,6 +158,7 @@ impl SignatureKind {
         match self {
             Self::Checkpoint => 1,
             Self::ReceiptBatch => 2,
+            Self::SealRecord => 3,
         }
     }
 }

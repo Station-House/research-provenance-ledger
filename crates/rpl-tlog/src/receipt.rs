@@ -719,8 +719,9 @@ pub enum ReceiptStatus {
 /// Whether the seal `cp`, with `inclusion` (an inclusion proof of the receipt's leaf in `cp`),
 /// includes the receipted entry; if not, whether it is overdue (SPEC §7.1, §7.2, O9a, D54).
 ///
-/// `cp` is any attested seal ([`AttestedTimes`]): today a witnessed [`crate::CosignedCheckpoint`],
-/// later also a TSA-attested seal (D57). [`ReceiptStatus::Overdue`] accuses the operator, so it
+/// `cp` is any attested seal ([`AttestedTimes`]): a witnessed [`crate::CosignedCheckpoint`], or,
+/// in the timestamp-authority phase, a seal verified through its seal record
+/// ([`crate::SealAttestedCheckpoint`], D57). [`ReceiptStatus::Overdue`] accuses the operator, so it
 /// is judged on the seal's **median** attestation time `T_ckpt`
 /// ([`crate::time::checkpoint_time`], the lower middle `t_{⌊(m−1)/2⌋}`), only when `cp` doesn't
 /// include the entry **and**
@@ -737,8 +738,9 @@ pub enum ReceiptStatus {
 /// [`receipt_status_with_leaf`] to also catch a **replaced** entry before the deadline.
 ///
 /// **Warning: an unattested checkpoint falls back to the caller's own clock.** For a checkpoint
-/// with **no attestations** (opened with `k = 0`, so not a seal: for example any checkpoint in the
-/// timestamp-authority phase until TSA-attested seals exist), `Overdue` means only that `now >
+/// with **no attestations** (opened with `k = 0`, so not a seal: for example a batch checkpoint in
+/// the timestamp-authority phase, opened on its own rather than through a seal record),
+/// `Overdue` means only that `now >
 /// merge_deadline + skew_ms` on the caller's clock: exactly [`local_overdue_alarm`]. That is the
 /// relying party's **local stall alarm**, **not third-party-verifiable evidence**, and must never
 /// be presented as an O9a accusation. Raising it is the caller's job: when no mirrored seal

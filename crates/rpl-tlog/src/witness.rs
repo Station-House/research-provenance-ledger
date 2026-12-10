@@ -103,6 +103,7 @@ pub struct WitnessPolicy {
     bootstrap: BootstrapPhase,
     log_checkpoint: BTreeMap<VerifierKey, CompositeNoteVerifier>,
     log_receipt: BTreeMap<VerifierKey, CompositeNoteVerifier>,
+    log_seal: BTreeMap<VerifierKey, CompositeNoteVerifier>,
     witness_verifiers: BTreeMap<VerifierKey, SubtreeV1NoteVerifier>,
     witness_names: BTreeSet<String>,
     k: usize,
@@ -226,6 +227,7 @@ impl WitnessPolicy {
         let log_name = binding.key_name();
         let mut log_checkpoint = BTreeMap::new();
         let mut log_receipt = BTreeMap::new();
+        let mut log_seal = BTreeMap::new();
         for key in log_keys {
             let cp = CompositeNoteVerifier::new(
                 log_name.clone(),
@@ -239,9 +241,16 @@ impl WitnessPolicy {
                 SignatureKind::ReceiptBatch,
                 &binding,
             );
+            let sl = CompositeNoteVerifier::new(
+                log_name.clone(),
+                key.clone(),
+                SignatureKind::SealRecord,
+                &binding,
+            );
             let id = (log_name.clone(), cp.key_id());
             log_checkpoint.insert(id.clone(), cp);
-            log_receipt.insert(id, rc);
+            log_receipt.insert(id.clone(), rc);
+            log_seal.insert(id, sl);
         }
         let mut witness_verifiers = BTreeMap::new();
         let mut witness_names = BTreeSet::new();
@@ -267,14 +276,15 @@ impl WitnessPolicy {
             bootstrap,
             log_checkpoint,
             log_receipt,
+            log_seal,
             witness_verifiers,
             witness_names,
             k: usize::from(k),
         })
     }
 
-    /// The timestamp authorities, each with one to four certificate pins. Counting a seal's
-    /// logged tokens (D57) comes in a later release.
+    /// The timestamp authorities, each with one to four certificate pins: the authorities a seal
+    /// record's tokens are counted against ([`crate::seal`], D57).
     #[must_use]
     pub fn timestamp_authorities(&self) -> &[TimestampAuthority] {
         &self.timestamp_authorities
@@ -332,6 +342,7 @@ impl WitnessPolicy {
         let verifiers = match kind {
             SignatureKind::Checkpoint => &self.log_checkpoint,
             SignatureKind::ReceiptBatch => &self.log_receipt,
+            SignatureKind::SealRecord => &self.log_seal,
         };
         note.signatures().iter().any(|sig| {
             verifiers

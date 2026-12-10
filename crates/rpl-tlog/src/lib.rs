@@ -28,20 +28,25 @@
 //!   overdue timer);
 //! - [`time`]: what an attested seal proves about time: the median `T_ckpt`, `T_late`, and the
 //!   strict beacon-margin check, over the sealed [`AttestedTimes`];
+//! - [`seal`]: seal records (D57): a seal's RFC 3161 tokens in one log entry signed by the log
+//!   key (kind 3), the operator's seal request, the sequencer's append checks, the verifier's
+//!   validity and finality check, and the log-order scan that decides which records count;
 //! - [`receipt`]: per-batch signed receipts (`rpl-receipt-batch/v1`), per-entry inclusion proofs
 //!   into the batch root, the per-entry receipt wire format (`rpl-entry-receipt/v1`), term checks, and
 //!   the maximum merge delay;
 //! - [`mirror`]: the checkpoint mirror's interface;
 //! - [`tiles`]: reading a tiled log through any tile source;
-//! - [`api`]: the sequencer's submission API (`add-entry`);
+//! - [`api`]: the sequencer's submission API (`add-entry`, and the operator's `seal`);
 //! - [`memlog`]: an in-memory reference log, kept public as the reference fixture for tests and
 //!   conformance against the model.
 //!
-//! **Status: v0.4.0.** Genesis format 2 (one to four pins per timestamp authority, D56), and the
-//! median `T_ckpt` with O9a judged on it (D54). Not yet implemented: counting a seal's logged TSA
-//! tokens (D57, being redesigned), the reserved composite witness cosignature, and parameter
-//! changes after genesis (including the cutover out of the timestamp-authority phase). The
-//! sequencer (`crates/rpl-log-worker`, a Cloudflare Worker) builds on this crate.
+//! **Status: v0.4.1.** Genesis format 2 (one to four pins per timestamp authority, D56), the
+//! median `T_ckpt` with O9a judged on it (D54), and seal records (D57): in the
+//! timestamp-authority phase a seal's times come from the tokens in its seal record. Not yet
+//! implemented: the reserved composite witness cosignature, and parameter changes after genesis
+//! (including the cutover out of the timestamp-authority phase, and `P_tsa_list` changes, so a
+//! seal is verified under the genesis's authorities). The sequencer (`crates/rpl-log-worker`, a
+//! Cloudflare Worker) builds on this crate.
 //!
 //! Enable the optional `serde` feature for `Serialize` / `Deserialize` on [`ClientSnapshot`],
 //! [`Checkpoint`], [`Alarm`], and [`ReceiptBatch`].
@@ -54,6 +59,7 @@ pub mod genesis;
 pub mod memlog;
 pub mod mirror;
 pub mod receipt;
+pub mod seal;
 pub mod tiles;
 pub mod time;
 pub mod witness;
@@ -88,6 +94,9 @@ pub use receipt::{
 };
 pub use rpl_sig;
 pub use rpl_tsa;
+pub use seal::{
+    SealAlarm, SealAttestedCheckpoint, SealError, SealRecord, SealRequest, SealScanner, SealVerdict,
+};
 pub use signed_note::{KeyName, Note, NoteError, NoteSignature, NoteSigner, NoteVerifier};
 pub use tiles::TileError;
 pub use time::{AttestedTimes, checkpoint_time, latest_time};

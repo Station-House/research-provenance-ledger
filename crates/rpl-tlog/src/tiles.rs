@@ -6,7 +6,7 @@ use std::{cell::RefCell, collections::BTreeMap, ops::Range};
 use thiserror::Error;
 use tlog_core::{
     EMPTY_HASH, HASH_SIZE, Hash, HashReader, Proof, TlogError, consistency_proof, inclusion_proof,
-    record_hash, stored_hash_count, stored_hash_index, verify_consistency_proof,
+    record_hash, stored_hash_count, stored_hash_index, tree_hash, verify_consistency_proof,
 };
 use tlog_tiles::{PathElem, Tile, TileHashReader, TileReader, TlogTile, TlogTileRecorder};
 
@@ -185,6 +185,24 @@ pub fn inclusion_tiles(index: u64, size: u64) -> Result<Vec<TilePath>, TileError
     record_hash_tiles(size, |reader| inclusion_proof(size, index, reader))
 }
 
+/// The hash tiles needed to compute the root of the first `size` entries of a tree of
+/// `tree_size` ([`TileSet::root_at`]), read at tree size `tree_size`.
+///
+/// # Errors
+///
+/// [`TileError::InvalidRange`] if `size > tree_size`, or [`TileError::Tlog`] on an invalid tree
+/// size.
+pub fn root_tiles(size: u64, tree_size: u64) -> Result<Vec<TilePath>, TileError> {
+    if size > tree_size {
+        return Err(TileError::InvalidRange);
+    }
+    stored_hash_count(tree_size)?;
+    if size == 0 || size == tree_size {
+        return Ok(Vec::new());
+    }
+    record_hash_tiles(tree_size, |reader| tree_hash(size, reader))
+}
+
 /// The entry bundles holding entries `range` of a tree of `size`.
 ///
 /// # Errors
@@ -311,6 +329,31 @@ impl TileSet {
         verify_consistency_proof(&proof, new.size, new.root, old.size, old.root)
             .map_err(|_| TileError::InconsistentRoot)?;
         Ok(proof)
+    }
+
+    /// The root of the first `size` entries of `cp`'s tree, from its hash tiles
+    /// ([`root_tiles`]), every tile read checked against `cp.root`: the log's own root at
+    /// `size`, which a sealed checkpoint of that size must equal.
+    ///
+    /// # Errors
+    ///
+    /// [`TileError::MissingTile`] if a needed tile isn't in the set,
+    /// [`TileError::InconsistentRoot`] if the tiles don't hash to `cp.root`,
+    /// [`TileError::InvalidRange`] if `size > cp.size`, or [`TileError::Tlog`].
+    pub fn root_at(&self, cp: &Checkpoint, size: u64) -> Result<Hash, TileError> {
+        if size > cp.size {
+            return Err(TileError::InvalidRange);
+        }
+        stored_hash_count(cp.size)?;
+        if size == cp.size {
+            return Ok(cp.root);
+        }
+        if size == 0 {
+            return Ok(EMPTY_HASH);
+        }
+        let tile_reader = TileSetReader::new(self);
+        let hash_reader = TileHashReader::new(cp.size, cp.root, &tile_reader);
+        tree_hash(size, &hash_reader).map_err(|err| tile_reader.map_error(err))
     }
 
     /// The inclusion proof of leaf `index` in `cp`.

@@ -12,7 +12,17 @@
 //! `GET <prefix>/receipt/<index>`.
 
 /// The submission endpoint, relative to the log's prefix.
+///
+/// It refuses any entry that starts with [`crate::seal::SEAL_RECORD_PREFIX`]
+/// (`"rpl-seal-record/"`): only [`SEAL_PATH`] appends seal records.
 pub const ADD_ENTRY_PATH: &str = "add-entry";
+
+/// The operator's seal endpoint, relative to the log's prefix (timestamp-authority phase only,
+/// D57): `POST <prefix>/seal` with an `rpl-seal-request/v1` body ([`crate::seal::SealRequest`])
+/// appends one seal record and returns its receipt in the `rpl-entry-receipt/v1` wire format,
+/// like [`ADD_ENTRY_PATH`]. It is operator-only, with its own credential; the sequencer
+/// (`crates/rpl-log-worker`) documents its statuses.
+pub const SEAL_PATH: &str = "seal";
 
 /// The largest entry: `tlog-tiles` entry bundles prefix each entry with a big-endian `u16`
 /// length. Content belongs off the log (SPEC §7.1); entries carry metadata and digests.

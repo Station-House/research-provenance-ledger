@@ -1,0 +1,172 @@
+//! TEST-ONLY RFC 3161 tokens: a minimal hand-written DER builder that signs `TSTInfo`s over a
+//! chosen imprint and `genTime` with the TEST-ONLY P-384 fixture keys in `tests/fixtures/tsa`
+//! (SHA-384, `signingCertificateV2`, the certificate in the token).
+//!
+//! The fixtures are embedded with `include_bytes!` relative to this file, so the same module
+//! serves `rpl-tlog`'s tests, its TEST-ONLY example `test_only_seal_request`, and the sequencer
+//! Worker's end-to-end test. None of these authorities is, or may become, a real one.
+
+#![allow(dead_code)]
+
+use der::{Decode, Encode, asn1::ObjectIdentifier};
+use p384::{ecdsa::signature::hazmat::PrehashSigner, pkcs8::DecodePrivateKey};
+use rpl_tlog::TimestampAuthority;
+use sha2::{Digest, Sha256, Sha384};
+
+/// A TEST-ONLY fixture file by name (`a.cer`, `a.pk8`, … `d2.pk8`).
+pub fn fixture(name: &str) -> Vec<u8> {
+    let bytes: &[u8] = match name {
+        "a.cer" => include_bytes!("../fixtures/tsa/a.cer"),
+        "a.pk8" => include_bytes!("../fixtures/tsa/a.pk8"),
+        "b.cer" => include_bytes!("../fixtures/tsa/b.cer"),
+        "b.pk8" => include_bytes!("../fixtures/tsa/b.pk8"),
+        "c.cer" => include_bytes!("../fixtures/tsa/c.cer"),
+        "c.pk8" => include_bytes!("../fixtures/tsa/c.pk8"),
+        "d.cer" => include_bytes!("../fixtures/tsa/d.cer"),
+        "d.pk8" => include_bytes!("../fixtures/tsa/d.pk8"),
+        "d2.cer" => include_bytes!("../fixtures/tsa/d2.cer"),
+        "d2.pk8" => include_bytes!("../fixtures/tsa/d2.pk8"),
+        other => panic!("no TEST-ONLY fixture {other}"),
+    };
+    bytes.to_vec()
+}
+
+/// SHA-256 of a fixture certificate: its pin.
+pub fn pin(cert: &str) -> [u8; 32] {
+    Sha256::digest(fixture(&format!("{cert}.cer"))).into()
+}
+
+/// The fixture authorities `tsa-a` to `tsa-d` (`tsa-d` with two pins: `d` and `d2`).
+pub fn authorities() -> Vec<TimestampAuthority> {
+    vec![
+        TimestampAuthority::single("tsa-a", pin("a")),
+        TimestampAuthority::single("tsa-b", pin("b")),
+        TimestampAuthority::single("tsa-c", pin("c")),
+        TimestampAuthority {
+            name: "tsa-d".into(),
+            pins: vec![pin("d"), pin("d2")],
+        },
+    ]
+}
+
+fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    let n = content.len();
+    if n < 0x80 {
+        out.push(u8::try_from(n).unwrap());
+    } else {
+        let bytes: Vec<u8> = n
+            .to_be_bytes()
+            .into_iter()
+            .skip_while(|&b| b == 0)
+            .collect();
+        out.push(0x80 | u8::try_from(bytes.len()).unwrap());
+        out.extend_from_slice(&bytes);
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+fn seq(parts: &[Vec<u8>]) -> Vec<u8> {
+    tlv(0x30, &parts.concat())
+}
+
+fn set(parts: &[Vec<u8>]) -> Vec<u8> {
+    let mut v = parts.to_vec();
+    v.sort();
+    tlv(0x31, &v.concat())
+}
+
+fn oid(s: &str) -> Vec<u8> {
+    ObjectIdentifier::new_unwrap(s).to_der().unwrap()
+}
+
+fn octets(b: &[u8]) -> Vec<u8> {
+    tlv(0x04, b)
+}
+
+fn uint(b: &[u8]) -> Vec<u8> {
+    let mut v: Vec<u8> = b.iter().copied().skip_while(|&x| x == 0).collect();
+    if v.is_empty() || v[0] & 0x80 != 0 {
+        v.insert(0, 0);
+    }
+    tlv(0x02, &v)
+}
+
+const SHA256: &str = "2.16.840.1.101.3.4.2.1";
+const SHA384: &str = "2.16.840.1.101.3.4.2.2";
+
+/// `genTime` for Unix seconds, as `YYYYMMDDhhmmssZ`.
+pub fn generalized_time(unix_secs: u64) -> String {
+    let days = unix_secs / 86_400;
+    let rem = unix_secs % 86_400;
+    // Civil from days (Howard Hinnant's algorithm).
+    let z = i64::try_from(days).unwrap() + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}{m:02}{d:02}{:02}{:02}{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// A token by the fixture authority whose certificate is `cert` (`a`, `b`, `c`, `d` or `d2`), over
+/// `imprint`, with `genTime` at `unix_secs` (whole seconds).
+pub fn token(cert: &str, imprint: &[u8; 32], unix_secs: u64) -> Vec<u8> {
+    let cert_der = fixture(&format!("{cert}.cer"));
+    let key = p384::ecdsa::SigningKey::from_pkcs8_der(&fixture(&format!("{cert}.pk8"))).unwrap();
+    let tst = seq(&[
+        uint(&[1]),
+        oid("1.2.3.4.1"),
+        seq(&[seq(&[oid(SHA256), vec![0x05, 0x00]]), octets(imprint)]),
+        uint(&unix_secs.to_be_bytes()),
+        tlv(0x18, generalized_time(unix_secs).as_bytes()),
+    ]);
+    let parsed = x509_cert::Certificate::from_der(&cert_der).unwrap();
+    let tbs = parsed.tbs_certificate();
+    let issuer = tbs.issuer().to_der().unwrap();
+    let serial = tbs.serial_number().to_der().unwrap();
+    let attrs = set(&[
+        seq(&[
+            oid("1.2.840.113549.1.9.3"),
+            set(&[oid("1.2.840.113549.1.9.16.1.4")]),
+        ]),
+        seq(&[
+            oid("1.2.840.113549.1.9.4"),
+            set(&[octets(&Sha384::digest(&tst))]),
+        ]),
+        seq(&[
+            oid("1.2.840.113549.1.9.16.2.47"),
+            set(&[seq(&[seq(&[seq(&[octets(&Sha256::digest(&cert_der))])])])]),
+        ]),
+    ]);
+    let sig: p384::ecdsa::Signature = key.sign_prehash(&Sha384::digest(&attrs)).unwrap();
+    let (r, s) = sig.split_bytes();
+    let mut implicit = attrs.clone();
+    implicit[0] = 0xa0;
+    let signer_info = seq(&[
+        uint(&[1]),
+        seq(&[issuer, serial]),
+        seq(&[oid(SHA384)]),
+        implicit,
+        seq(&[oid("1.2.840.10045.4.3.3")]),
+        octets(&seq(&[uint(&r), uint(&s)])),
+    ]);
+    let signed_data = seq(&[
+        uint(&[3]),
+        set(&[seq(&[oid(SHA384)])]),
+        seq(&[oid("1.2.840.113549.1.9.16.1.4"), tlv(0xa0, &octets(&tst))]),
+        tlv(0xa0, &cert_der),
+        set(&[signer_info]),
+    ]);
+    seq(&[oid("1.2.840.113549.1.7.2"), tlv(0xa0, &signed_data)])
+}

@@ -178,8 +178,8 @@ pub struct GenesisWitness {
 
 /// A timestamp authority as the genesis lists it (SPEC §7.2, §7.8, `P_tsa_list`): a name and one
 /// to four certificate pins (D56). It implements [`rpl_tsa::PinnedAuthority`], so `rpl-tsa`
-/// verifies tokens against it directly; counting a seal's logged tokens (D57) comes in a later
-/// release.
+/// verifies tokens against it directly, and a seal record's tokens are counted against the
+/// genesis's list ([`crate::seal`], D57).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimestampAuthority {
     /// The authority's name; the authority counts once by name.
