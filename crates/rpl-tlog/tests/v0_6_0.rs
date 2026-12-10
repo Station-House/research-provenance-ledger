@@ -1,8 +1,8 @@
-//! Tests for v0.5.1 (additive): genesis format 3, whose timestamp authorities are pinned by
-//! issuing CA (`rpl_tsa::PinKind::IssuingCa`), beside format 2 (signing certificates), which
-//! still decodes with its own meaning; the policy's pin kind, in its digest; seal records
-//! verified under the genesis's kind; and the seal-record budget with the six real authorities'
-//! tokens.
+//! Tests for v0.6.0 (an additive API, two behaviour changes): genesis format 3, whose timestamp
+//! authorities are pinned by issuing CA (`rpl_tsa::PinKind::IssuingCa`), beside format 2
+//! (signing certificates), which still decodes with its own meaning; the policy's pin kind, in its
+//! digest; seal records verified under the genesis's kind; and the seal-record budget with the
+//! six real authorities' tokens.
 //!
 //! The timestamp tokens are TEST-ONLY tokens signed with the fixture authorities in
 //! `tests/fixtures/tsa` (`common::tsa`).

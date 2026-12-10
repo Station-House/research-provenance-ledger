@@ -442,7 +442,7 @@ RPL_GENESIS_FILE=.dev/genesis.bin npx wrangler -e dev dev       # local only (Mi
   TEST-ONLY seal request over a checkpoint fetched from `GET /checkpoint` (post it with
   `Authorization: Bearer $SEAL_TOKEN`). Never use either for a real log. `.dev.vars` holds
   `LOG_SIGNING_KEY`, `SUBMIT_TOKEN` and `SEAL_TOKEN`. Genesis
-  format 3 (`rpl-tlog` 0.5.1: timestamp authorities pinned by issuing CA); regenerate
+  format 3 (`rpl-tlog` 0.6.0: timestamp authorities pinned by issuing CA); regenerate
   `genesis.dev.bin` with
   `cargo run -p rpl-ops -- genesis --params crates/rpl-log-worker/genesis.dev.json --out
   crates/rpl-log-worker/genesis.dev.bin --force`.

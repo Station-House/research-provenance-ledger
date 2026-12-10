@@ -214,7 +214,7 @@ impl WitnessPolicy {
     ///   appears twice anywhere in the list.
     ///
     /// The timestamp authorities' pins are **signing certificates**
-    /// ([`PinKind::SigningCertificate`], as before v0.5.1); for issuing-CA pins (a format-3
+    /// ([`PinKind::SigningCertificate`], as before v0.6.0); for issuing-CA pins (a format-3
     /// genesis's kind) follow with [`WitnessPolicy::with_tsa_pin_kind`]. The signature is
     /// unchanged since v0.3; an engine passing `&[]` for the authorities compiles as before.
     ///
@@ -392,7 +392,7 @@ impl WitnessPolicy {
     /// u8 timestamp-authority pin kind (1 signing certificate, 2 issuing CA)
     /// ```
     ///
-    /// (v2, since v0.5.1, adds the pin kind, so a scan saved under one kind never resumes under
+    /// (v2, since v0.6.0, adds the pin kind, so a scan saved under one kind never resumes under
     /// the other; v1 had no pin kind.)
     ///
     /// A witness is hashed by its name and signed-note key ID, not its key bytes, which the

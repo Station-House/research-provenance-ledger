@@ -6,7 +6,7 @@
 
 - `fetch_tokens` verifies each authority's token under the genesis's pin kind
   (`rpl_tsa::verify_token_with_pin_kind`): through its issuing CA, carried in the token, for a
-  format-3 genesis (`rpl-tlog` 0.5.1), and through its signing certificate for format 2. A token
+  format-3 genesis (`rpl-tlog` 0.6.0), and through its signing certificate for format 2. A token
   another authority's CA issued fails as `TsaError::NoPinnedIssuer`. The publisher already asks
   with `certReq` (`TimeStampRequest::for_checkpoint`), and each of the six D61 authorities sends
   its issuing CA in the token.

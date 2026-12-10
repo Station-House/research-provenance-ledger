@@ -605,7 +605,7 @@ const VECTOR_ORIGIN: &str = "example.org/rpl-vector-log";
 
 #[test]
 fn seal_record_test_vector() {
-    // Made before format 3 (rpl-tlog 0.5.1), and still byte-identical: a format-2 genesis, and
+    // Made before format 3 (rpl-tlog 0.6.0), and still byte-identical: a format-2 genesis, and
     // tokens carrying only their (pinned) signing certificate.
     let key = vector_key();
     let genesis = legacy_tsa_genesis(&key, VECTOR_ORIGIN);

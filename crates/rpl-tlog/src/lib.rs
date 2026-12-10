@@ -42,7 +42,7 @@
 //! - [`memlog`]: an in-memory reference log, kept public as the reference fixture for tests and
 //!   conformance against the model.
 //!
-//! **Status: v0.5.1.** Genesis format 3 (timestamp authorities pinned by one to four issuing-CA
+//! **Status: v0.6.0.** Genesis format 3 (timestamp authorities pinned by one to four issuing-CA
 //! certificates; format 2, pinned by signing certificates, D56, still decodes). The
 //! median `T_ckpt` with O9a judged on it (D54), and seal records (D57): in the
 //! timestamp-authority phase a seal's times come from the tokens in its seal record. v0.4.2 added
@@ -53,8 +53,9 @@
 //! it, so a tampered tile is an error, never an alarm. v0.5.0 adds a seal scan's saved progress
 //! ([`SealScanState`], `rpl-seal-scan-state/v1`) and resuming from it, reading only the entries
 //! after it ([`SealScanner::resume`]); `SealScanner::seal_for` and `first_seal_including` now
-//! answer a `Result` (a breaking change). v0.5.1 adds genesis format 3 and the policy's pin kind
-//! ([`WitnessPolicy::tsa_pin_kind`]). Not yet
+//! answer a `Result` (a breaking change). v0.6.0 adds genesis format 3 and the policy's pin kind
+//! ([`WitnessPolicy::tsa_pin_kind`]); its API is additive, but [`Genesis::new`] now encodes
+//! format 3 and [`WitnessPolicy::policy_digest`] values changed, hence the minor version. Not yet
 //! implemented: the reserved composite witness cosignature, and parameter changes after genesis
 //! (including the cutover out of the timestamp-authority phase, and `P_tsa_list` changes, so a
 //! seal is verified under the genesis's authorities). The sequencer (`crates/rpl-log-worker`, a

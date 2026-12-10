@@ -6,7 +6,7 @@ Earlier versions are recorded in the repository's history and SPEC §7.1's impor
 
 ### Changed
 
-- Builds on `rpl-tlog` 0.5.1: `POST /seal` verifies tokens under the genesis's pin kind, so a
+- Builds on `rpl-tlog` 0.6.0: `POST /seal` verifies tokens under the genesis's pin kind, so a
   format-3 genesis counts a token through its issuing CA (carried in the token) and a format-2
   genesis, as before, through its signing certificate. No code change in this crate.
 - The committed build-only `genesis.dev.bin` is regenerated as format 3 (`genesis.dev.json`'s

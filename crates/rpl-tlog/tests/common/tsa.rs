@@ -5,7 +5,7 @@
 //! [`authorities`] pins each fixture authority by its issuing CA (genesis format 3, what
 //! `Genesis::new` encodes), and [`token`] carries the signing certificate and its CA.
 //! [`legacy_authorities`] pins them by signing certificate (format 2), and [`legacy_token`]
-//! carries only that certificate, as before `rpl-tlog` 0.5.1.
+//! carries only that certificate, as before `rpl-tlog` 0.6.0.
 //!
 //! The fixtures are embedded with `include_bytes!` relative to this file, so the same module
 //! serves `rpl-tlog`'s tests, its TEST-ONLY example `test_only_seal_request`, and the sequencer
@@ -83,7 +83,7 @@ pub fn legacy_authorities() -> Vec<TimestampAuthority> {
 }
 
 /// A **format-2** genesis (timestamp authorities pinned by signing certificate, as before
-/// `rpl-tlog` 0.5.1) for `params`: `Genesis::new` encodes format 3, and the two formats differ
+/// `rpl-tlog` 0.6.0) for `params`: `Genesis::new` encodes format 3, and the two formats differ
 /// only in the format byte, so this decodes format 3's bytes with the byte set to 2.
 pub fn legacy_genesis(params: GenesisParams) -> Genesis {
     let mut bytes = Genesis::new(params).unwrap().to_bytes();

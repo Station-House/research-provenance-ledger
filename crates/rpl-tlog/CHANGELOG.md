@@ -1,12 +1,23 @@
 # Changelog
 
-## 0.5.1 (2026-12-10)
+## 0.6.0 (2026-12-10)
 
-**Additive.** Timestamp authorities pinned by **issuing CA** (the D56 amendment, following the
-CTO's ruling to follow accepted practice). A leaf pin made authorities drop out: Microsoft
-serves several per-HSM signing certificates at once and replaces them, and leaves expire within
-one to two years, while no post-genesis `ParamChange` exists yet. An issuing CA lasts a decade or
-more.
+**An additive API with two behaviour changes** (hence 0.6.0, not a patch release). Timestamp
+authorities pinned by **issuing CA** (the D56 amendment, following the CTO's ruling to follow
+accepted practice).
+
+- **Behaviour change 1:** `Genesis::new` encodes **format 3** (`0x03`) where 0.5.0 encoded
+  format 2: the same `GenesisParams` give other genesis bytes and another genesis pin, and their
+  timestamp-authority pins now mean issuing-CA certificates, not signing certificates.
+- **Behaviour change 2:** `WitnessPolicy::policy_digest()` values changed (a v2 header and the
+  pin kind), even for the same `WitnessPolicy::from_parts` arguments.
+- The engine-facing signatures are unchanged: `TileSet`, `ClientState`, `WitnessPolicy`
+  (including `from_parts`, which keeps signing-certificate pins), `TileError` and the `rpl_sig`
+  re-export, with default features off. Everything else in the API is added.
+
+Why issuing CAs: a leaf pin made authorities drop out. Microsoft serves several per-HSM signing
+certificates at once and replaces them, and leaves expire within one to two years, while no
+post-genesis `ParamChange` exists yet. An issuing CA lasts a decade or more.
 
 ### Added
 
@@ -18,6 +29,9 @@ more.
   (`TsaPinKind`, a re-export of `rpl_tsa::PinKind`) say which. `GENESIS_FORMAT` keeps its
   value 2 (format 2's byte), so code comparing format bytes with it is unaffected. A new vector,
   `tests/vectors/genesis-v3.txt`; `genesis-v2.txt` and every other vector are unchanged.
+- No public constructor encodes a format-2 genesis (the orchestrator's choice, 2026-12-10):
+  format 2 is decoded for compatibility only, so new leaf-pinned genesis bytes can't be made by
+  mistake.
 - `WitnessPolicy::tsa_pin_kind()` and `WitnessPolicy::with_tsa_pin_kind(kind)`.
   `WitnessPolicy::from_genesis` takes the genesis's kind; `WitnessPolicy::from_parts` keeps its
   signature and its behaviour (signing-certificate pins), and an engine passing `&[]` for the

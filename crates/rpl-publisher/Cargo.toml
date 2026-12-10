@@ -30,7 +30,7 @@ futures-util = { version = "0.3", default-features = false, features = ["alloc"]
 getrandom = "0.4"
 # HMAC-SHA256 over a Worker host's state objects (`worker_state`), verified in constant time.
 hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
-rpl-tlog = { path = "../rpl-tlog", version = "0.5.1" }
+rpl-tlog = { path = "../rpl-tlog", version = "0.6.0" }
 sha2.workspace = true
 signed_note.workspace = true
 thiserror.workspace = true

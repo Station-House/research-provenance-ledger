@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.1 (2026-12-10)
+
+### Changed
+
+- Builds on `rpl-tlog` 0.6.0 and `rpl-publisher` 0.2.2: the Worker opens the mirror's entries
+  and seals under `WitnessPolicy::from_genesis`, so a format-3 genesis counts each authority's
+  token through its issuing CA (carried in the token) and a format-2 genesis, as before, through
+  its signing certificate. No code change in this crate; the dependency requirements were left
+  at `rpl-tlog` 0.5.0 and `rpl-publisher` 0.2.1 by the merge and now name the versions it is
+  built and tested with.
+
 ## 0.1.0 (2026-12-10)
 
 The seal publisher as a Cloudflare Cron Trigger Worker, mirroring to a GitHub repository (SPEC
