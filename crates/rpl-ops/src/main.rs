@@ -192,34 +192,48 @@ fn grease_key_ids() -> BTreeSet<u32> {
         .collect()
 }
 
-/// Whether `key`'s signed-note key ID as `origin`'s log key collides with a grease line's.
-fn collides_with_grease(origin: &str, key: &PublicKey) -> Result<bool, String> {
-    let name = KeyName::new(origin.to_owned()).map_err(|_| format!("bad origin {origin:?}"))?;
-    Ok(grease_key_ids().contains(&note_key_id(&name, key)))
+/// The origin as a signed-note key name (the log key's name in notes).
+fn origin_name(origin: &str) -> Result<KeyName, String> {
+    KeyName::new(origin.to_owned())
+        .map_err(|_| format!("bad origin {origin:?}: not a signed-note key name"))
+}
+
+/// Whether `key`'s signed-note key ID as the log key named `name` collides with a grease
+/// line's.
+fn collides_with_grease(name: &KeyName, key: &PublicKey) -> bool {
+    grease_key_ids().contains(&note_key_id(name, key))
 }
 
 /// A new code-1 log key for `origin` from `generate`, generating again while `bad` holds (at
 /// most 16 tries; a grease collision has probability 2^-24 per key).
 fn new_log_key_with(
     mut generate: impl FnMut() -> SigningKey,
-    bad: impl Fn(&SigningKey) -> Result<bool, String>,
+    bad: impl Fn(&SigningKey) -> bool,
 ) -> Result<SigningKey, String> {
     for _ in 0..16 {
         let key = generate();
-        if !bad(&key)? {
+        if !bad(&key) {
             return Ok(key);
         }
     }
     Err("no usable key after 16 tries".into())
 }
 
-/// A new code-1 log key for `origin` from the OS's random source, whose note key ID doesn't
-/// collide with Azul's grease lines.
+/// A new code-1 log key for `origin` from `generate`, whose note key ID doesn't collide with
+/// Azul's grease lines. The origin is validated first, before any key is generated.
+fn new_log_key_from(
+    origin: &str,
+    generate: impl FnMut() -> SigningKey,
+) -> Result<SigningKey, String> {
+    let name = origin_name(origin)?;
+    new_log_key_with(generate, |k| collides_with_grease(&name, k.public_key()))
+}
+
+/// A new code-1 log key for `origin` from the OS's random source (see [`new_log_key_from`]).
 fn new_log_key(origin: &str) -> Result<SigningKey, String> {
-    new_log_key_with(
-        || SigningKey::generate(LOG_KEY_ALG, &mut UnwrapErr(SysRng)),
-        |k| collides_with_grease(origin, k.public_key()),
-    )
+    new_log_key_from(origin, || {
+        SigningKey::generate(LOG_KEY_ALG, &mut UnwrapErr(SysRng))
+    })
 }
 
 /// Appends the lowercase hex of `bytes` to `out` without reallocating (the caller reserves the
@@ -265,10 +279,11 @@ fn build_genesis(json: &GenesisJson) -> Result<Genesis, String> {
 /// Rejects a genesis with a log key for which `bad` holds (a grease collision).
 fn check_log_keys(
     genesis: &Genesis,
-    bad: impl Fn(&str, &PublicKey) -> Result<bool, String>,
+    bad: impl Fn(&KeyName, &PublicKey) -> bool,
 ) -> Result<(), String> {
+    let name = origin_name(genesis.origin())?;
     for (i, key) in genesis.log_keys().iter().enumerate() {
-        if bad(genesis.origin(), key)? {
+        if bad(&name, key) {
             return Err(format!(
                 "log_keys[{i}]: its signed-note key ID collides with one of Azul's grease lines \
                  for this origin; generate another key"
@@ -394,7 +409,7 @@ mod tests {
                 next += 1;
                 SigningKey::from_bytes(LOG_KEY_ALG, &k.to_bytes()).unwrap()
             },
-            |k| Ok(bad_ones.contains(k.public_key())),
+            |k| bad_ones.contains(k.public_key()),
         )
         .unwrap();
         assert_eq!(
@@ -405,18 +420,43 @@ mod tests {
         assert!(
             new_log_key_with(
                 || SigningKey::from_bytes(LOG_KEY_ALG, &keys[0].to_bytes()).unwrap(),
-                |_| Ok(true)
+                |_| true
             )
             .is_err()
         );
         // A genesis with a colliding key is rejected.
         let json = dev_genesis_json("x.example/log", keys[0].public_key());
         let genesis = Genesis::new(json.to_params().unwrap()).unwrap();
-        assert!(check_log_keys(&genesis, |_, _| Ok(false)).is_ok());
-        let err = check_log_keys(&genesis, |_, k| Ok(k == keys[0].public_key())).unwrap_err();
+        assert!(check_log_keys(&genesis, |_, _| false).is_ok());
+        let err = check_log_keys(&genesis, |_, k| k == keys[0].public_key()).unwrap_err();
         assert!(err.contains("grease"), "{err}");
         // The real predicate on real keys (a collision has probability 2^-24).
-        assert!(!collides_with_grease("x.example/log", keys[2].public_key()).unwrap());
+        let name = origin_name("x.example/log").unwrap();
+        assert!(!collides_with_grease(&name, keys[2].public_key()));
+    }
+
+    #[test]
+    fn an_invalid_origin_is_rejected_before_any_key_is_generated() {
+        for bad in ["", "has space", "a+b", "line\nbreak"] {
+            let mut generated = 0;
+            let err = new_log_key_from(bad, || {
+                generated += 1;
+                SigningKey::from_seeds(LOG_KEY_ALG, &[1; 32], &[1; 16], &[1; 16], &[1; 16]).unwrap()
+            })
+            .unwrap_err();
+            assert!(err.contains("bad origin"), "{err}");
+            assert_eq!(generated, 0, "{bad:?}: no key generated");
+        }
+        // keygen refuses too, and writes nothing.
+        let dir = tmp_dir("keygen-bad-origin");
+        let out = dir.join("key.hex");
+        assert!(
+            keygen("has space", &out)
+                .unwrap_err()
+                .contains("bad origin")
+        );
+        assert!(!out.exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
