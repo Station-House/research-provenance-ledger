@@ -26,7 +26,7 @@ pub fn fixture(name: &str) -> Vec<u8> {
         "d.pk8" => include_bytes!("../fixtures/tsa/d.pk8"),
         "d2.cer" => include_bytes!("../fixtures/tsa/d2.cer"),
         "d2.pk8" => include_bytes!("../fixtures/tsa/d2.pk8"),
-        other => panic!("no TEST-ONLY fixture {other}"),
+        _ => panic!("unknown TEST-ONLY fixture name"),
     };
     bytes.to_vec()
 }
