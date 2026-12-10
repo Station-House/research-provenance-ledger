@@ -1,5 +1,66 @@
 # Changelog
 
+## 0.5.0 (2026-12-10)
+
+Resumable seal scans. A seal scan reads every entry of the log from leaf 0 (SPEC §7.2, D59), so
+its cost grows with the log; the publisher runs one every `P_seal`. A complete scan with no alarm
+can now **save its progress** and a later scan **resume** from it, reading only the entries
+after it, with exactly the verdicts of a scan from leaf 0.
+
+**Breaking** (hence 0.5.0): `SealScanner::seal_for` and `SealScanner::first_seal_including`
+return `Result<Option<&SealAttestedCheckpoint>, SealError>` instead of an `Option`. A resumed
+scanner knows the seals counted before it resumed only by size and leaf index; the old
+signature could only answer `None` for one, silently wrong. On a full scan both are `Ok` as
+before (`.unwrap()` or `?` at a call site is the whole migration). Everything else is additive.
+
+### Added
+
+- **`scan_state`**: `SealScanState`, a seal scan's saved progress in the canonical, versioned
+  encoding `rpl-seal-scan-state/v1` (`SCAN_STATE_MAGIC`): the log's `LogBinding`, the verifier
+  that reached the verdicts (`scan_state_verifier()`, this crate's and `rpl-tsa`'s versions),
+  the checkpoint the scan completed, its floor, and every counted seal's size and leaf index.
+  `SealScanState::from_bytes` accepts only the canonical encoding (byte-identical round trip) of
+  an internally consistent state (counted sizes and leaf indices strictly increasing,
+  `1 ≤ size ≤ leaf index < head size`, the floor the last counted size, nothing trailing), and
+  caps a count by the input's length before allocating. The module documentation gives the
+  format and the equivalence argument.
+- `SealScanner::state()`: the state of a complete scan (`observed() = size(M)`); refused with
+  the new `SealError::ScanAlarmed` if the scan raised any alarm (alarms are evidence: a log with
+  one gets a full scan every time) and `SealError::ScanIncomplete` before the scan is complete.
+- `SealScanner::resume(policy, state, mirrored, consistency)`: a scanner continuing from `state`
+  to a newer trusted checkpoint, after checking the consistency proof from the saved head
+  (`SealError::ResumeInconsistent`, a distinct error for a fork or a rollback, including a
+  smaller size or another root at the same size); `SealError::ScanStateMismatch` for a state of
+  another log (binding) or another verifier. `observe` continues from the saved head's size.
+- `SealScanner::scan_tiles_from(policy, state, mirrored, consistency, tiles)`: the resumed scan
+  from tiles, reading only the entries after the saved head, each checked against the new root,
+  and judging records against the new head's roots exactly as `scan_tiles` does.
+- `SealScanner::reverify_counted(leaf_index, entry, inclusion, consistency)`: re-verifies a
+  counted seal (typically one counted before a resume) from its entry, returning its
+  `SealAttestedCheckpoint` only if the scan counted exactly that record for its size
+  (`SealError::NotCounted` otherwise) and it is valid now (an error, never an alarm, if a
+  stricter verifier now refuses it).
+- `SealScanner::latest_counted()`, `counted_at()`, `started_at()` and `head()`. On a resumed
+  scanner `counted()` holds only the seals counted since the resume (documented); `seal_for` and
+  `first_seal_including` answer `SealError::CountedBeforeResume` for an earlier one.
+- `SealError` variants (it is `#[non_exhaustive]`): `ScanAlarmed`, `ScanIncomplete`,
+  `MalformedScanState`, `ScanStateMismatch`, `ResumeInconsistent`, `CountedBeforeResume`,
+  `NotCounted`.
+- `tests/v0_5_0.rs`: equivalence of a full scan and a split scan (full scan to `N`, `state()`,
+  encode, decode, resume to `M`, the rest) on every entry, the floor, the counted sizes, the
+  alarms and the saved state, at **every** split point of a clean log and of three random logs,
+  and for records before, at and after the split, a duplicate after the split of a record
+  counted before it (its alarm carries the old `counted_at`), a non-increasing record, an
+  inconsistent root, too few authorities, a nudge, a split at the genesis alone, at the same
+  size, and from an empty tree; a resumed scan reads only the new entry bundles; and the
+  refusals (another genesis or origin, another verifier, a fork, a fork in place, a rollback, a
+  wrong proof, export after an alarm or before the end, every inconsistency and non-canonical
+  encoding, trailing bytes).
+
+### Changed
+
+- `rpl-tsa` 0.1.1 (for `rpl_tsa::VERSION`).
+
 ## 0.4.2 (2026-12-10)
 
 The seal nudge. **Additive:** nothing in 0.4.1 changes, so code written against 0.4.1 builds

@@ -34,7 +34,12 @@
 //! genesis) with no gaps, each authenticated against `M` (a verifier and a mirror already hold
 //! the tiles: [`SealScanner::scan_tiles`]), and take a seal's times only from the scan's
 //! [`SealAttestedCheckpoint`]. The tree has no index of its seal records: only an authenticated
-//! read of every earlier leaf shows that no earlier record for the size exists. [`SealRecord::verify`] checks one record's validity and
+//! read of every earlier leaf shows that no earlier record for the size exists. A party that
+//! scanned the log before may resume from its own saved progress instead
+//! ([`SealScanner::resume`], [`crate::scan_state`]): a consistency proof from the checkpoint it
+//! completed to `M`, then every entry after it. That is the same scan, exactly as strict, since
+//! the verdicts on later entries depend only on the floor and the counted sizes it saved; a scan
+//! that raised an alarm saves nothing. [`SealRecord::verify`] checks one record's validity and
 //! finality but returns a [`VerifiedSealRecord`], which has no [`crate::time::AttestedTimes`]:
 //! two valid records for one `S` carry different tokens, and parties that each took "a" valid
 //! record could reach different O3 or O9a verdicts. Agreement needs the counted one.
@@ -191,6 +196,7 @@ use crate::{
     checkpoint::{Checkpoint, verify_extends},
     composite::{LogBinding, LogSigner, MAX_BODY_LEN, SignatureKind},
     genesis::{BootstrapPhase, MAX_PROOF_LEN},
+    scan_state::{SealScanState, scan_state_verifier},
     tiles::{TileError, TileSet},
     time::AttestedTimes,
     witness::{CosignedCheckpoint, WitnessPolicy},
@@ -378,13 +384,70 @@ pub enum SealError {
     /// A scanner needed the log's root at a seal's size and wasn't given one its proof proves.
     #[error("the log's root at the sealed size is missing or not proven")]
     InvalidLogRoot,
+    /// [`SealScanner::state`] on a scan that raised alarms: alarms are evidence, and a resumed
+    /// scan must never forget them, so a log with an alarm gets a full scan every time.
+    #[error("the scan raised {alarms} alarm(s): its state is not exported")]
+    ScanAlarmed {
+        /// How many alarms.
+        alarms: usize,
+    },
+    /// [`SealScanner::state`] on a scan that hasn't read every entry of its trusted checkpoint.
+    #[error("the scan has read {observed} of the {size} entries: its state is not exported")]
+    ScanIncomplete {
+        /// [`SealScanner::observed`].
+        observed: LeafIndex,
+        /// The trusted checkpoint's size.
+        size: u64,
+    },
+    /// The bytes aren't a canonical, consistent `rpl-seal-scan-state/v1` encoding
+    /// ([`crate::scan_state::SealScanState::from_bytes`]).
+    #[error("malformed seal scan state: {0}")]
+    MalformedScanState(&'static str),
+    /// A saved scan state is for another log (another [`LogBinding`]: origin, genesis pin,
+    /// context prefix or key-ID domain) or was reached by another verifier
+    /// ([`crate::scan_state::scan_state_verifier`]): it is not resumed (the caller scans from
+    /// leaf 0).
+    #[error("the saved seal scan state is for another {0}")]
+    ScanStateMismatch(&'static str),
+    /// The trusted checkpoint doesn't extend the saved scan's head (no consistency proof from
+    /// the saved head, a smaller size, or another root at the same size): a fork or a rollback
+    /// of the log. A safety event, never a reason to fall back to a full scan.
+    #[error(
+        "the checkpoint of size {} doesn't extend the saved scan's head of size {}: a fork or a rollback",
+        .new.size, .saved.size
+    )]
+    ResumeInconsistent {
+        /// The saved scan's head.
+        saved: Box<Checkpoint>,
+        /// The trusted checkpoint the scan was to resume to.
+        new: Box<Checkpoint>,
+    },
+    /// The counted seal asked for was counted before this scanner resumed: the scanner knows
+    /// its size and leaf index, not its attestations ([`SealScanner::reverify_counted`]
+    /// re-verifies it from its entry).
+    #[error("the seal of size {size} counted at leaf {leaf_index}, before the scan resumed")]
+    CountedBeforeResume {
+        /// The seal's size.
+        size: u64,
+        /// Its record's leaf index.
+        leaf_index: LeafIndex,
+    },
+    /// [`SealScanner::reverify_counted`] on a record that isn't the one the scan counted for
+    /// its size.
+    #[error("the record at leaf {leaf_index} for size {size} is not the one the scan counted")]
+    NotCounted {
+        /// The record's `size(S)`.
+        size: u64,
+        /// The record's leaf index.
+        leaf_index: LeafIndex,
+    },
     /// Signing failed.
     #[error("signing: {0}")]
     Sign(String),
 }
 
 /// A canonical base64 32-byte value: 44 characters that decode and re-encode to themselves.
-fn parse_b64_32(line: &[u8]) -> Option<[u8; 32]> {
+pub(crate) fn parse_b64_32(line: &[u8]) -> Option<[u8; 32]> {
     if line.len() != 44 {
         return None;
     }
@@ -393,7 +456,7 @@ fn parse_b64_32(line: &[u8]) -> Option<[u8; 32]> {
 }
 
 /// Unsigned decimal without leading zeros.
-fn parse_decimal(line: &[u8]) -> Option<u64> {
+pub(crate) fn parse_decimal(line: &[u8]) -> Option<u64> {
     if line.is_empty() || !line.iter().all(u8::is_ascii_digit) {
         return None;
     }
@@ -408,12 +471,12 @@ fn valid_origin(origin: &str) -> bool {
 }
 
 /// Splits newline-terminated header lines off the front of a byte string.
-struct Lines<'a> {
-    rest: &'a [u8],
+pub(crate) struct Lines<'a> {
+    pub(crate) rest: &'a [u8],
 }
 
 impl<'a> Lines<'a> {
-    fn next(&mut self, what: &'static str) -> Result<&'a [u8], SealError> {
+    pub(crate) fn next(&mut self, what: &'static str) -> Result<&'a [u8], SealError> {
         let end = self
             .rest
             .iter()
@@ -424,7 +487,7 @@ impl<'a> Lines<'a> {
         Ok(line)
     }
 
-    fn decimal(&mut self, what: &'static str) -> Result<u64, SealError> {
+    pub(crate) fn decimal(&mut self, what: &'static str) -> Result<u64, SealError> {
         parse_decimal(self.next(what)?).ok_or(SealError::Malformed(what))
     }
 
@@ -1405,14 +1468,39 @@ pub enum SealVerdict {
 /// enforces this one entry at a time, and [`SealScanner::scan_tiles`] reads the whole tree from
 /// tiles. Either way a [`SealAttestedCheckpoint`] exists only for a record whose every
 /// predecessor has been read and authenticated.
+///
+/// # Resuming from a saved scan
+///
+/// A complete scan with no alarm exports its progress ([`SealScanner::state`], a
+/// [`SealScanState`]): the log's binding, the checkpoint it scanned, its floor, and the size and
+/// leaf index of every seal it counted. [`SealScanner::resume`] (and
+/// [`SealScanner::scan_tiles_from`]) continues from it to a newer trusted checkpoint `M`, after
+/// checking a consistency proof from the saved head to `M`, and reads only the entries past the
+/// saved head. This is exactly as strict as a scan of `M` from leaf 0: the verdict on an entry
+/// at `i ≥ 1` depends only on the policy, the log's roots (the same at every size in any
+/// checkpoint that extends the saved one), the floor and the counted sizes, and alarmed or
+/// ignored records change neither, so the saved state determines every later verdict. A scan
+/// that raised an alarm exports nothing (alarms are evidence, so such a log is scanned in full
+/// every time), and a saved state reached by another verifier
+/// ([`crate::scan_state::scan_state_verifier`]) is not resumed.
+///
+/// A resumed scanner knows the seals counted before it resumed only by size and leaf index:
+/// [`SealScanner::counted`] holds the seals counted since ([`SealScanner::started_at`]),
+/// [`SealScanner::latest_counted`] and [`SealScanner::counted_at`] cover all of them,
+/// [`SealScanner::seal_for`] and [`SealScanner::first_seal_including`] answer
+/// [`SealError::CountedBeforeResume`] for an earlier one, and
+/// [`SealScanner::reverify_counted`] re-verifies one from its entry.
 #[derive(Debug)]
 pub struct SealScanner<'p> {
     policy: &'p WitnessPolicy,
     head: Checkpoint,
+    /// The first leaf this scanner read: 0, or the saved head's size after a resume.
+    start: LeafIndex,
     /// The entries observed so far are exactly `0..next`.
     next: LeafIndex,
     floor: u64,
     counted_at: BTreeMap<u64, LeafIndex>,
+    /// The seals counted at leaves `start..next`.
     counted: Vec<SealAttestedCheckpoint>,
     alarms: Vec<SealAlarm>,
 }
@@ -1431,6 +1519,7 @@ impl<'p> SealScanner<'p> {
         Ok(Self {
             policy,
             head,
+            start: 0,
             next: 0,
             floor: 0,
             counted_at: BTreeMap::new(),
@@ -1440,8 +1529,8 @@ impl<'p> SealScanner<'p> {
     }
 
     /// Observes the entry `entry` at `leaf_index`, with its inclusion proof in the trusted
-    /// checkpoint `M`. Entries are observed in order from leaf 0, with no gaps: `leaf_index`
-    /// must be [`SealScanner::observed`]. Every entry's inclusion proof is checked before
+    /// checkpoint `M`. Entries are observed in order from leaf 0 (or, on a resumed scanner, from
+    /// the saved head's size), with no gaps: `leaf_index` must be [`SealScanner::observed`]. Every entry's inclusion proof is checked before
     /// anything else is looked at, and leaf 0 must be the log's genesis
     /// ([`WitnessPolicy::genesis_pin`]). After an error nothing has changed, so the entry can be
     /// observed again with the right proofs.
@@ -1619,13 +1708,38 @@ impl<'p> SealScanner<'p> {
         SealVerdict::Alarm(a)
     }
 
-    /// The counted seals so far, in log order (so in strictly increasing size).
+    /// The counted seals this scanner holds, in log order (so in strictly increasing size): on
+    /// a full scan every one, on a resumed scanner those counted at leaves from
+    /// [`SealScanner::started_at`] on (the earlier ones are in [`SealScanner::counted_at`], by
+    /// size and leaf index only).
     #[must_use]
     pub fn counted(&self) -> &[SealAttestedCheckpoint] {
         &self.counted
     }
 
-    /// The alarms so far, in log order.
+    /// Every counted seal's size and its record's leaf index, before a resume or after, by size
+    /// (both strictly increase together).
+    #[must_use]
+    pub fn counted_at(&self) -> &BTreeMap<u64, LeafIndex> {
+        &self.counted_at
+    }
+
+    /// The latest counted seal, before a resume or after: its size and its record's leaf index.
+    #[must_use]
+    pub fn latest_counted(&self) -> Option<(u64, LeafIndex)> {
+        self.counted_at.last_key_value().map(|(s, i)| (*s, *i))
+    }
+
+    /// The first leaf this scanner read: 0 for a full scan, the saved head's size for a resumed
+    /// one ([`SealScanner::resume`]). [`SealScanner::counted`] holds the seals counted from here
+    /// on.
+    #[must_use]
+    pub fn started_at(&self) -> LeafIndex {
+        self.start
+    }
+
+    /// The alarms so far, in log order. A resumed scanner starts with none: a saved state comes
+    /// only from a scan that raised none.
     #[must_use]
     pub fn alarms(&self) -> &[SealAlarm] {
         &self.alarms
@@ -1637,19 +1751,175 @@ impl<'p> SealScanner<'p> {
         self.floor
     }
 
-    /// The counted seal for exactly `size`, if any.
+    /// The trusted checkpoint `M` this scanner reads against.
     #[must_use]
-    pub fn seal_for(&self, size: u64) -> Option<&SealAttestedCheckpoint> {
+    pub fn head(&self) -> &Checkpoint {
+        &self.head
+    }
+
+    /// The held seal counted at `leaf_index` for `size`, or [`SealError::CountedBeforeResume`].
+    fn held(&self, size: u64, leaf_index: LeafIndex) -> Result<&SealAttestedCheckpoint, SealError> {
+        self.counted
+            .iter()
+            .find(|s| s.leaf_index() == leaf_index)
+            .ok_or(SealError::CountedBeforeResume { size, leaf_index })
+    }
+
+    /// The counted seal for exactly `size`, if any.
+    ///
+    /// # Errors
+    ///
+    /// [`SealError::CountedBeforeResume`] if a seal for `size` counted before this scanner
+    /// resumed (never on a full scan): it exists, but its attestations are not held
+    /// ([`SealScanner::reverify_counted`]).
+    pub fn seal_for(&self, size: u64) -> Result<Option<&SealAttestedCheckpoint>, SealError> {
         self.counted_at
             .get(&size)
-            .and_then(|i| self.counted.iter().find(|s| s.leaf_index() == *i))
+            .map(|&i| self.held(size, i))
+            .transpose()
     }
 
     /// The first counted seal that includes leaf `index` (`index < size(S)`): the seal whose
     /// times are an entry's `T_ckpt` and `T_late` (SPEC §7.2, D53).
-    #[must_use]
-    pub fn first_seal_including(&self, index: LeafIndex) -> Option<&SealAttestedCheckpoint> {
-        self.counted.iter().find(|s| index < s.checkpoint().size)
+    ///
+    /// # Errors
+    ///
+    /// [`SealError::CountedBeforeResume`] if that seal counted before this scanner resumed
+    /// (never on a full scan): it exists, but its attestations are not held
+    /// ([`SealScanner::reverify_counted`]).
+    pub fn first_seal_including(
+        &self,
+        index: LeafIndex,
+    ) -> Result<Option<&SealAttestedCheckpoint>, SealError> {
+        self.counted_at
+            .iter()
+            .find(|(size, _)| index < **size)
+            .map(|(&size, &i)| self.held(size, i))
+            .transpose()
+    }
+
+    /// Re-verifies a seal this scan counted, typically one counted before a resume, whose
+    /// attestations the scanner doesn't hold: `entry` at `leaf_index`, with its inclusion proof
+    /// in the trusted checkpoint `M` and `consistency`, the consistency proof from the record's
+    /// `S` to `M`. Returns its [`SealAttestedCheckpoint`] only if the scan counted exactly this
+    /// record for its size (`counted_at[size(S)] = leaf_index`) and the record is valid now
+    /// (rules 1 to 5 of the [module documentation](self), as [`SealRecord::verify`] checks them).
+    ///
+    /// Counting needed the earlier records, which the scan read; validity is re-checked here.
+    /// Under a stricter verifier a record that counted when it was scanned can fail now: that
+    /// is an error, never an alarm (and a saved state is never resumed under another verifier).
+    ///
+    /// # Errors
+    ///
+    /// [`SealError::NotCovered`] or [`SealError::InvalidInclusion`] if the entry isn't proven
+    /// at `leaf_index` in `M`; [`SealError::Malformed`] or [`SealError::TooLarge`] if it isn't a
+    /// seal record; [`SealError::NotCounted`] if the scan didn't count it for its size; then
+    /// [`SealError::MissingLogSignature`], [`SealError::OriginMismatch`],
+    /// [`SealError::SizeOutOfRange`], [`SealError::InconsistentRoot`],
+    /// [`SealError::TooManyTokens`], [`SealError::DuplicateToken`],
+    /// [`SealError::TokenHashMismatch`] or [`SealError::InsufficientAuthorities`], in that order.
+    pub fn reverify_counted(
+        &self,
+        leaf_index: LeafIndex,
+        entry: &[u8],
+        inclusion: &[Hash],
+        consistency: &[Hash],
+    ) -> Result<SealAttestedCheckpoint, SealError> {
+        check_covered(&self.head, leaf_index, &record_hash(entry), inclusion)?;
+        let record = SealRecord::from_bytes(entry)?;
+        let size = record.checkpoint.size;
+        if self.counted_at.get(&size) != Some(&leaf_index) {
+            return Err(SealError::NotCounted { size, leaf_index });
+        }
+        if !record.signature_verifies(self.policy) {
+            return Err(SealError::MissingLogSignature);
+        }
+        check_origin(self.policy, &record.checkpoint)?;
+        record.check_in_log(leaf_index, &self.head, consistency)?;
+        record.check_token_structure(self.policy)?;
+        let counted = record.attest(self.policy)?;
+        Ok(SealAttestedCheckpoint(record.verified(
+            self.policy,
+            leaf_index,
+            counted,
+        )))
+    }
+
+    /// The scan's progress, to resume from later ([`SealScanner::resume`]): the log's binding,
+    /// the verifier ([`crate::scan_state::scan_state_verifier`]), the trusted checkpoint, the
+    /// floor and every counted seal's size and leaf index.
+    ///
+    /// # Errors
+    ///
+    /// [`SealError::ScanAlarmed`] if the scan raised any alarm (a resumed scan must never
+    /// forget one: such a log gets a full scan); [`SealError::ScanIncomplete`] unless the scan
+    /// has read every entry of its trusted checkpoint (`observed() = size(M)`).
+    pub fn state(&self) -> Result<SealScanState, SealError> {
+        if !self.alarms.is_empty() {
+            return Err(SealError::ScanAlarmed {
+                alarms: self.alarms.len(),
+            });
+        }
+        if self.next != self.head.size {
+            return Err(SealError::ScanIncomplete {
+                observed: self.next,
+                size: self.head.size,
+            });
+        }
+        Ok(SealScanState {
+            binding: self.policy.binding().clone(),
+            verifier: scan_state_verifier(),
+            head: self.head.clone(),
+            floor: self.floor,
+            counted_at: self.counted_at.clone(),
+        })
+    }
+
+    /// A scanner of the log `policy` describes, resumed from `state` and reading against the
+    /// newer trusted checkpoint `mirrored`, with `consistency` the consistency proof from the
+    /// saved head to `mirrored`. It needs the entries from the saved head's size on
+    /// ([`SealScanner::observed`]), observed as on a new scanner or read from tiles
+    /// ([`SealScanner::scan_tiles_from`]); its floor and counted sizes are the saved ones, and it
+    /// holds no counted seal and no alarm yet (see the [type documentation](Self)). Equal sizes
+    /// need equal roots.
+    ///
+    /// # Errors
+    ///
+    /// [`SealError::NotTimestampAuthorityPhase`] or [`SealError::BindingMismatch`] as
+    /// [`SealScanner::new`]; [`SealError::ScanStateMismatch`] if `state` is another log's or
+    /// another verifier's (scan from leaf 0 instead); [`SealError::ResumeInconsistent`] if
+    /// `consistency` doesn't prove that `mirrored` extends the saved head (a fork or a
+    /// rollback, if the proof came from the log's own tiles: a safety event, not a reason to
+    /// scan from leaf 0).
+    pub fn resume(
+        policy: &'p WitnessPolicy,
+        state: &SealScanState,
+        mirrored: &CosignedCheckpoint,
+        consistency: &[Hash],
+    ) -> Result<Self, SealError> {
+        let head = trusted_head(policy, mirrored)?.clone();
+        if state.binding != *policy.binding() {
+            return Err(SealError::ScanStateMismatch("log"));
+        }
+        if state.verifier != scan_state_verifier() {
+            return Err(SealError::ScanStateMismatch("verifier"));
+        }
+        if consistency.len() > MAX_PROOF_LEN || !verify_extends(&state.head, &head, consistency) {
+            return Err(SealError::ResumeInconsistent {
+                saved: Box::new(state.head.clone()),
+                new: Box::new(head),
+            });
+        }
+        Ok(Self {
+            policy,
+            head,
+            start: state.head.size,
+            next: state.head.size,
+            floor: state.floor,
+            counted_at: state.counted_at.clone(),
+            counted: Vec::new(),
+            alarms: Vec::new(),
+        })
     }
 
     /// Scans every entry of the trusted checkpoint `mirrored` from `tiles`: the entries are read
@@ -1673,19 +1943,54 @@ impl<'p> SealScanner<'p> {
         tiles: &TileSet,
     ) -> Result<Self, ScanError> {
         let mut scanner = Self::new(policy, mirrored)?;
-        let head = scanner.head.clone();
-        if head.size == 0 {
-            return Ok(scanner);
+        scanner.scan_rest(tiles)?;
+        Ok(scanner)
+    }
+
+    /// [`SealScanner::resume`] from `state` to `mirrored`, then reads the entries from the saved
+    /// head's size to `size(mirrored)` from `tiles`, checked against `mirrored`'s root, judging
+    /// each seal record as [`SealScanner::scan_tiles`] does (the log's root at its size from
+    /// the hash tiles of `mirrored`). Only those entries are read.
+    ///
+    /// The caller fetches [`crate::tiles::entry_tiles`]`(size(saved)..size, size)` and, for each
+    /// seal record, the tiles of [`crate::tiles::root_tiles`]`(size(S), size(M))`; a tile that is
+    /// still missing is returned as [`TileError::MissingTile`], to fetch and retry.
+    ///
+    /// # Errors
+    ///
+    /// [`ScanError::Seal`] as [`SealScanner::resume`] (or with [`SealError::GenesisMismatch`]
+    /// if the saved head is empty and leaf 0 isn't the genesis), or [`ScanError::Tile`] if a
+    /// tile is missing or the tiles are inconsistent with `mirrored`.
+    pub fn scan_tiles_from(
+        policy: &'p WitnessPolicy,
+        state: &SealScanState,
+        mirrored: &CosignedCheckpoint,
+        consistency: &[Hash],
+        tiles: &TileSet,
+    ) -> Result<Self, ScanError> {
+        let mut scanner = Self::resume(policy, state, mirrored, consistency)?;
+        scanner.scan_rest(tiles)?;
+        Ok(scanner)
+    }
+
+    /// Reads the entries `observed()..size(M)` from `tiles` and judges them: leaf 0 must be the
+    /// genesis, and every seal record is judged with the log's root from the hash tiles.
+    fn scan_rest(&mut self, tiles: &TileSet) -> Result<(), ScanError> {
+        let head = self.head.clone();
+        let start = self.next;
+        if start >= head.size {
+            return Ok(());
         }
-        let entries = tiles.entries(&head, 0..head.size)?;
-        check_genesis(policy, entries.first().map_or(&[][..], Vec::as_slice))?;
-        for (index, entry) in (0u64..).zip(&entries).skip(1) {
-            if entry.starts_with(SEAL_RECORD_MAGIC) {
-                scanner.judge(index, entry, |size| tiles.root_at(&head, size))?;
+        let entries = tiles.entries(&head, start..head.size)?;
+        for (index, entry) in (start..).zip(&entries) {
+            if index == 0 {
+                check_genesis(self.policy, entry)?;
+            } else if entry.starts_with(SEAL_RECORD_MAGIC) {
+                self.judge(index, entry, |size| tiles.root_at(&head, size))?;
             }
         }
-        scanner.next = head.size;
-        Ok(scanner)
+        self.next = head.size;
+        Ok(())
     }
 }
 

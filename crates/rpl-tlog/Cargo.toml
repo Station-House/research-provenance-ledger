@@ -18,7 +18,7 @@ base64.workspace = true
 rpl-sig = { path = "../rpl-sig", version = "0.1.0" }
 # RFC 3161 timestamp-token verification for seal records in the timestamp-authority phase (D48,
 # D57), and the authority list's pinning rules (`rpl_tsa::PinnedAuthority`, its limits).
-rpl-tsa = { path = "../rpl-tsa", version = "0.1.0" }
+rpl-tsa = { path = "../rpl-tsa", version = "0.1.1" }
 serde = { workspace = true, optional = true }
 sha2.workspace = true
 signature.workspace = true

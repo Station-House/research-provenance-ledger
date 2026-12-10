@@ -106,3 +106,8 @@ pub use verify::{
     Accuracy, PinnedAuthority, TimeAttestation, attestations, token_from_response,
     validate_authorities, verify_response, verify_token, verify_token_with_certificates,
 };
+
+/// This crate's version (`CARGO_PKG_VERSION`). A verdict on a token can change between versions
+/// (a stricter check), so anything that caches verdicts records the version that reached them:
+/// `rpl-tlog`'s saved seal-scan state does, and is not resumed under another.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
