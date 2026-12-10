@@ -21,8 +21,10 @@ pub enum ErrorClass {
     /// and then (a concurrent run); a repeated one, or a `422`, needs an operator. Exit code 3.
     Refused,
     /// **A safety alarm**: the log served something inconsistent with the mirror or with
-    /// itself, a seal record didn't count, or the log's scan raised an alarm. Nothing was
-    /// mirrored; a person must look before anything else is published. Exit code 4.
+    /// itself, a seal record didn't count, the log's scan raised an alarm, or the mirror's
+    /// readers' copy of the head is something no publish wrote. Nothing was mirrored after it
+    /// (a step-4 catch-up of [`crate::seal_once`], fully verified, may have been mirrored before
+    /// it); a person must look before anything else is published. Exit code 4.
     Safety,
     /// The mirror couldn't be read or written, refused an update, is locked by another run, or
     /// its readers' copy of the head is stale (an interrupted publish; the next `seal_once`
@@ -200,7 +202,8 @@ pub enum PublishError {
     },
     /// The readers' copy of the mirror's head is not byte-identical to any mirrored entry (a
     /// changed signature, another checkpoint, garbage), or exists with no entries: nothing the
-    /// publisher wrote.
+    /// publisher wrote. [`crate::check_mirror`] reports it; [`crate::seal_once`] refuses to run
+    /// over it (the mirror refuses to overwrite it, [`crate::MirrorRefusal::ForeignHeadCopy`]).
     #[error("the mirror's published head matches no mirrored entry: {0}")]
     BadHeadCopy(String),
     /// The mirror failed or refused the update.

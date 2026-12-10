@@ -264,14 +264,19 @@ async fn a_malformed_directory_is_refused() {
         Err(DirMirrorError::Corrupt(_))
     ));
 
-    // A head copy without entries.
+    // A head copy without entries: no head (the entries are authoritative), and every write
+    // refuses it as a foreign copy (`a_foreign_head_copy_is_never_overwritten`).
     let tmp = TempDir::new("headonly");
     let mirror = DirMirror::open(&tmp.0).unwrap();
     std::fs::write(tmp.0.join(HEAD_FILE), &note_a).unwrap();
+    assert_eq!(mirror.head().await.unwrap(), None);
     assert!(matches!(
-        mirror.head().await,
-        Err(DirMirrorError::Corrupt(_))
+        put(&mirror, None, &a, &note_a, &[]).await,
+        Err(DirMirrorError::Refused(
+            MirrorRefusal::ForeignHeadCopy { .. }
+        ))
     ));
+    assert_eq!(listing(&tmp.0).len(), 3, "{:?}", listing(&tmp.0));
 
     // An entry whose note is for another size.
     let tmp = TempDir::new("wrongsize");
@@ -497,6 +502,167 @@ async fn an_oversize_head_copy_is_a_safety_alarm() {
     .unwrap_err();
     assert!(matches!(err, PublishError::BadHeadCopy(_)), "{err:?}");
     assert_eq!(err.class(), ErrorClass::Safety);
+}
+
+/// `check_mirror` of a `DirMirror` against the world.
+async fn check_dir(
+    world: &World,
+    cfg: &rpl_publisher::PublisherConfig,
+    mirror: &DirMirror,
+) -> Result<rpl_publisher::MirrorReport, PublishError> {
+    check_mirror(
+        cfg.log(),
+        cfg.options(),
+        &MockHttp(world),
+        mirror,
+        &MockClock(world),
+    )
+    .await
+}
+
+/// N3: a head copy that no publish left (byte-identical to no entry: garbage, the head re-signed,
+/// another checkpoint, an oversize file; or a copy with no entries) is never overwritten. The
+/// repair and every publish refuse it ([`MirrorRefusal::ForeignHeadCopy`]), `seal_once` stops
+/// with a safety alarm (exit 4) before posting anything, and `check_mirror` reports the same
+/// alarm. A stale copy (an earlier entry) is still repaired.
+#[tokio::test]
+async fn a_foreign_head_copy_is_never_overwritten() {
+    let world = World::new();
+    world.add_entries(2);
+    let cfg = config(&world);
+    let tmp = TempDir::new("foreign");
+    let mirror = DirMirror::open(&tmp.0).unwrap();
+    run(&world, &cfg, &mirror).await.unwrap();
+    world.add_entries(1);
+    run(&world, &cfg, &mirror).await.unwrap();
+    let history = mirror.history().await.unwrap();
+    assert_eq!(history.len(), 2);
+    let head_note = history.last().unwrap().clone();
+    let head_cp = note_checkpoint(&head_note).unwrap();
+    let resigned = world.sign(&head_cp);
+    assert_ne!(resigned, head_note, "hedged signatures differ");
+    world.add_entries(1);
+    let unmirrored = world.sign(&world.checkpoint());
+    let cases: [(&str, Vec<u8>); 4] = [
+        ("garbage", b"not a note\n".to_vec()),
+        ("re-signed head", resigned),
+        ("unmirrored checkpoint", unmirrored),
+        ("oversize", vec![b'x'; (1 << 20) + 10]),
+    ];
+    for (name, copy) in cases {
+        std::fs::write(tmp.0.join(HEAD_FILE), &copy).unwrap();
+        let before = listing(&tmp.0);
+        assert!(
+            matches!(
+                mirror.repair_head(&head_note).await,
+                Err(DirMirrorError::Refused(
+                    MirrorRefusal::ForeignHeadCopy { .. }
+                ))
+            ),
+            "{name}"
+        );
+        let posts = (world.seal_posts.get(), world.tsa_posts.get());
+        let err = run(&world, &cfg, &mirror).await.unwrap_err();
+        assert!(
+            matches!(err, PublishError::BadHeadCopy(_)),
+            "{name}: {err:?}"
+        );
+        assert_eq!(err.class(), ErrorClass::Safety, "{name}");
+        assert_eq!(err.class().exit_code(), 4);
+        assert_eq!(
+            (world.seal_posts.get(), world.tsa_posts.get()),
+            posts,
+            "{name}: nothing sent"
+        );
+        let err = check_dir(&world, &cfg, &mirror).await.unwrap_err();
+        assert!(
+            matches!(err, PublishError::BadHeadCopy(_)),
+            "{name}: {err:?}"
+        );
+        // A direct publish over it is refused too.
+        let next = world.checkpoint();
+        assert!(
+            matches!(
+                put(
+                    &mirror,
+                    Some(&head_cp),
+                    &next,
+                    &world.sign(&next),
+                    &proof(&world, &head_cp, &next)
+                )
+                .await,
+                Err(DirMirrorError::Refused(
+                    MirrorRefusal::ForeignHeadCopy { .. }
+                ))
+            ),
+            "{name}"
+        );
+        assert_eq!(listing(&tmp.0), before, "{name}: nothing changed");
+        assert_eq!(
+            std::fs::read(tmp.0.join(HEAD_FILE)).unwrap(),
+            copy,
+            "{name}"
+        );
+    }
+    // A stale copy (the earlier entry) is an interrupted publish: repaired.
+    std::fs::write(tmp.0.join(HEAD_FILE), &history[0]).unwrap();
+    assert!(mirror.repair_head(&head_note).await.unwrap());
+    assert_eq!(mirror.head_copy().unwrap(), Some(head_note));
+    check_dir(&world, &cfg, &mirror).await.unwrap();
+}
+
+/// N3: a head copy in a mirror with no entries is the same safety alarm (exit 4) for
+/// `check_mirror` and `seal_once`, which writes nothing.
+#[tokio::test]
+async fn a_head_copy_without_entries_is_a_safety_alarm() {
+    let world = World::new();
+    world.add_entries(2);
+    let cfg = config(&world);
+    let tmp = TempDir::new("headnoentries");
+    let mirror = DirMirror::open(&tmp.0).unwrap();
+    let stray = world.sign(&world.checkpoint());
+    std::fs::write(tmp.0.join(HEAD_FILE), &stray).unwrap();
+    let err = check_mirror(
+        cfg.log(),
+        cfg.options(),
+        &MockHttp(&world),
+        &mirror,
+        &MockClock(&world),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, PublishError::BadHeadCopy(_)), "{err:?}");
+    assert_eq!(err.class().exit_code(), 4);
+    let err = run(&world, &cfg, &mirror).await.unwrap_err();
+    assert!(matches!(err, PublishError::BadHeadCopy(_)), "{err:?}");
+    assert_eq!(err.class().exit_code(), 4);
+    assert_eq!((world.seal_posts.get(), world.tsa_posts.get()), (0, 0));
+    assert_eq!(mirror.history().await.unwrap(), Vec::<Vec<u8>>::new());
+    assert_eq!(std::fs::read(tmp.0.join(HEAD_FILE)).unwrap(), stray);
+}
+
+/// Nit: two first runs opening the same new mirror at once both succeed (creating
+/// `checkpoints/` is idempotent).
+#[test]
+fn concurrent_first_opens_all_succeed() {
+    for round in 0..20 {
+        let tmp = TempDir::new(&format!("openrace{round}"));
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        DirMirror::open(&tmp.0).map(|_| ())
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap().unwrap();
+            }
+        });
+        assert!(tmp.0.join(ENTRIES_DIR).is_dir());
+    }
 }
 
 /// M4: `open_existing` creates nothing and refuses a missing mirror; `open` refuses a missing

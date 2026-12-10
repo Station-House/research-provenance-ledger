@@ -12,7 +12,7 @@ use crate::{
     error::PublishError,
     io::{Clock, Entropy, Http},
     log::LogClient,
-    mirror::{HeadUpdate, Mirror},
+    mirror::{HeadUpdate, Mirror, MirrorRefusal},
     tokens::{TokenSet, fetch_tokens},
 };
 
@@ -140,6 +140,15 @@ fn mirror_err(e: impl core::fmt::Display) -> PublishError {
     PublishError::Mirror(e.to_string())
 }
 
+/// A mirror's write error, classified: [`MirrorRefusal::ForeignHeadCopy`] is a safety alarm
+/// ([`PublishError::BadHeadCopy`]); anything else a mirror fault.
+fn mirror_write_err<M: Mirror>(e: &M::Error) -> PublishError {
+    match M::refusal(e) {
+        Some(r @ MirrorRefusal::ForeignHeadCopy { .. }) => PublishError::BadHeadCopy(r.to_string()),
+        _ => mirror_err(e),
+    }
+}
+
 /// Mirrors `new` over `head` with `proof` (from `head` to `new`).
 async fn publish<M: Mirror>(
     mirror: &M,
@@ -155,14 +164,16 @@ async fn publish<M: Mirror>(
             consistency: proof,
         })
         .await
-        .map_err(mirror_err)
+        .map_err(|e| mirror_write_err::<M>(&e))
 }
 
 /// One publisher run (SPEC §7.1 Seals, §7.2, D57, D59). Each run:
 ///
 /// 1. reads the mirror's head `H`, opens it under the genesis policy, and has the mirror bring
 ///    its readers' copy of the head in line with it ([`Mirror::repair_head`]: after a publish
-///    interrupted between the entry and the copy, even on an idle log);
+///    interrupted between the entry and the copy, even on an idle log). A copy that no publish
+///    left (byte-identical to no entry, or present in a mirror with no entries) is a safety
+///    alarm ([`PublishError::BadHeadCopy`]) and is never overwritten;
 /// 2. `GET /checkpoint` and opens it: `S`; checks that `S` extends `H` (`size(S) ≥ size(H)`, a
 ///    consistency proof from `S`'s tiles), else stops with a safety error;
 /// 3. scans every entry of `S` from leaf 0 ([`SealScanner`]; any alarm stops the run) and finds
@@ -188,7 +199,8 @@ async fn publish<M: Mirror>(
 /// `rpl-seal-floor: f` and `size(S) ≤ f` (an earlier seal moved the sequencer's floor and its
 /// record was lost), the run:
 ///
-/// 1. re-reads `GET /checkpoint`; if its size is above `f`, that checkpoint is `S'`;
+/// 1. re-reads `GET /checkpoint` and checks that it extends `S` (else a safety stop, with no
+///    nudge sent); if its size is above `f`, that checkpoint is `S'`;
 /// 2. otherwise (the log is idle at the floor) posts `POST /seal/nudge` **once** (the sequencer
 ///    appends `rpl-seal-nudge/v1\n<f>\n` only while its size is at most `f`), then polls
 ///    `GET /checkpoint` (bounded) for a size above `f`: `S'` (none: [`PublishError::FloorNotPassed`],
@@ -213,11 +225,20 @@ pub async fn seal_once<H: Http, M: Mirror, C: Clock, E: Entropy>(
     clock: &C,
     entropy: &E,
 ) -> Result<SealOutcome, PublishError> {
-    // 1: the mirror's head, and its readers' copy brought in line with it.
+    // 1: the mirror's head, and its readers' copy brought in line with it (a copy no publish
+    // left is a safety alarm, never overwritten).
     let head = mirror_head(config.log(), mirror).await?;
-    let head_repaired = match &head {
-        Some(h) => mirror.repair_head(h.note()).await.map_err(mirror_err)?,
-        None => false,
+    let head_repaired = if let Some(h) = &head {
+        mirror
+            .repair_head(h.note())
+            .await
+            .map_err(|e| mirror_write_err::<M>(&e))?
+    } else if mirror.published_head().await.map_err(mirror_err)?.is_some() {
+        return Err(PublishError::BadHeadCopy(
+            "a published head, but no mirrored entry".into(),
+        ));
+    } else {
+        false
     };
     let mut run = Run {
         config,
@@ -393,6 +414,11 @@ impl<H: Http, M: Mirror, C: Clock, E: Entropy> Run<'_, H, M, C, E> {
         floor: u64,
     ) -> Result<(CosignedCheckpoint, FloorRecovery), PublishError> {
         let now = self.log.checkpoint().await?;
+        // The log must still extend the refused `S` before anything is sent: a log seen to roll
+        // back or fork gets no authenticated nudge (a safety stop instead).
+        self.log
+            .prove_extends(refused, now.checkpoint(), &mut self.tiles)
+            .await?;
         let (next, nudged, nudge_index) = if now.checkpoint().size > floor {
             (now, false, None)
         } else {

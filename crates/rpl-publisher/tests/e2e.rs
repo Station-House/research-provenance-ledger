@@ -13,8 +13,10 @@
 //! --test-only-tsa-dir`, as the script runs it). Nothing here contacts a real authority: every
 //! authority URL is this test's own loopback server.
 //!
-//! The floor recovery uses the Worker's **TEST-ONLY** hook (`config.dev.json`'s
-//! `test_only_hooks`, on only with a TEST-ONLY genesis): a `POST /seal` with
+//! The floor recovery uses the Worker's **TEST-ONLY** hook (compiled only with its
+//! `test-only-hooks` feature, which the `dev` environment's build enables, and on only with the
+//! script's `.dev/config.json`, whose `test_only_hooks` is set, and a TEST-ONLY genesis): a
+//! `POST /seal` with
 //! `rpl-test-only-drop-seal-record: 1` moves the seal floor and drops the record, leaving the idle
 //! log stuck at the floor, as a crash before the record's round would.
 
@@ -340,6 +342,10 @@ async fn publisher_end_to_end() {
     // 7. A crash between the mirror's entry and its head copy: repaired by an idle run.
     repair_after_a_crash(&tmp.0.join("mirror"), config).await;
 
+    // 8. A head copy no publish wrote: a safety alarm (exit 4) for both commands, never
+    //    overwritten.
+    refuse_a_foreign_head_copy(&tmp.0.join("mirror"), config).await;
+
     server.abort();
 }
 
@@ -357,6 +363,28 @@ async fn repair_after_a_crash(mirror_dir: &Path, config: &str) {
     assert!(text.contains("idle: "), "{text}");
     let out = cli(&["check-mirror", "--config", config]).await;
     let text = show("check-mirror (repaired)", &out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+}
+
+/// A head copy that is byte-identical to no entry: `seal-once` and `check-mirror` both exit 4
+/// and leave it in place; once it is put back (the largest entry), `check-mirror` passes.
+async fn refuse_a_foreign_head_copy(mirror_dir: &Path, config: &str) {
+    let head = mirror_dir.join("checkpoint");
+    let good = std::fs::read(&head).unwrap();
+    let mut foreign = good.clone();
+    let n = foreign.len();
+    foreign[n - 10] ^= 0x01;
+    std::fs::write(&head, &foreign).unwrap();
+    let out = cli(&["seal-once", "--config", config]).await;
+    let text = show("seal-once (foreign head copy)", &out);
+    assert_eq!(out.status.code(), Some(4), "{text}");
+    assert_eq!(std::fs::read(&head).unwrap(), foreign, "never overwritten");
+    let out = cli(&["check-mirror", "--config", config]).await;
+    let text = show("check-mirror (foreign head copy)", &out);
+    assert_eq!(out.status.code(), Some(4), "{text}");
+    std::fs::write(&head, &good).unwrap();
+    let out = cli(&["check-mirror", "--config", config]).await;
+    let text = show("check-mirror (head copy put back)", &out);
     assert_eq!(out.status.code(), Some(0), "{text}");
 }
 
@@ -420,7 +448,8 @@ async fn lose_seal(client: &reqwest::Client, base: &str, cp: &Checkpoint) {
     assert_eq!(
         resp.status(),
         503,
-        "the TEST-ONLY hook dropped the record (is config.dev.json's test_only_hooks on?)"
+        "the TEST-ONLY hook dropped the record (built with the test-only-hooks feature and \
+         .dev/config.json?)"
     );
 }
 

@@ -24,7 +24,11 @@
 //! A mirror that keeps a separate copy of the head for readers (`DirMirror`'s `checkpoint` file)
 //! exposes it through [`Mirror::published_head`] and brings it back in line with the
 //! authoritative head in [`Mirror::repair_head`], after a publish interrupted between the entry
-//! and the copy. The defaults suit a mirror whose head has no separate copy.
+//! and the copy. An interrupted publish leaves the copy missing or byte-identical to an earlier
+//! entry, nothing else; a copy that is neither (a changed signature, another checkpoint, garbage,
+//! a copy with no entries) is evidence of tampering, which [`Mirror::repair_head`] and
+//! [`Mirror::publish`] must refuse to overwrite ([`MirrorRefusal::ForeignHeadCopy`], a safety
+//! alarm: see [`Mirror::refusal`]). The defaults suit a mirror whose head has no separate copy.
 //!
 //! `DirMirror` (the `native` feature) is the reference implementation; its layout is the
 //! mirror format.
@@ -69,6 +73,17 @@ pub enum MirrorRefusal {
     /// A different checkpoint is already mirrored at this size.
     #[error("a different checkpoint is already mirrored at size {0}")]
     SizeTaken(u64),
+    /// The readers' copy of the head is present but byte-identical to no mirrored entry (or
+    /// there is no entry): not what an interrupted publish leaves, so it is kept as evidence,
+    /// not overwritten. A safety alarm ([`crate::PublishError::BadHeadCopy`]).
+    #[error(
+        "the readers' copy of the head ({len} bytes) is byte-identical to no mirrored entry: \
+         refusing to overwrite it"
+    )]
+    ForeignHeadCopy {
+        /// The copy's length (as read, capped just above the largest note).
+        len: usize,
+    },
 }
 
 /// A checkpoint mirror. See the [module documentation](self) for the contract.
@@ -91,12 +106,23 @@ pub trait Mirror {
     /// A storage error.
     async fn history(&self) -> Result<Vec<Vec<u8>>, Self::Error>;
 
-    /// Publishes a new head, atomically, or refuses.
+    /// Publishes a new head, atomically, or refuses. A mirror with a readers' copy of the head
+    /// refuses with [`MirrorRefusal::ForeignHeadCopy`] if that copy is present and
+    /// byte-identical to no entry.
     ///
     /// # Errors
     ///
     /// A storage error or a [`MirrorRefusal`].
     async fn publish(&self, update: &HeadUpdate<'_>) -> Result<(), Self::Error>;
+
+    /// The [`MirrorRefusal`] `error` carries, if it is one, so the publisher can classify it
+    /// ([`MirrorRefusal::ForeignHeadCopy`] is a safety alarm; any other mirror error is a mirror
+    /// fault). A mirror whose errors can carry [`MirrorRefusal::ForeignHeadCopy`] must
+    /// implement it. The default is `None`.
+    fn refusal(error: &Self::Error) -> Option<&MirrorRefusal> {
+        let _ = error;
+        None
+    }
 
     /// The head as readers of the mirror see it, if the mirror keeps a copy separate from its
     /// entries (`DirMirror`: the `checkpoint` file), or `None` if there is none. It should be
@@ -112,14 +138,15 @@ pub trait Mirror {
 
     /// Makes the readers' copy of the head ([`Mirror::published_head`]) byte-identical to
     /// `verified`, the head the publisher read from [`Mirror::head`] and opened under the genesis
-    /// policy, if it is missing or differs (a publish interrupted between the entry and the copy).
-    /// Must be atomic like [`Mirror::publish`], and refuse, changing nothing, if the head is no
-    /// longer exactly `verified`. Returns whether anything was rewritten. The default does
-    /// nothing.
+    /// policy, if it is missing or byte-identical to an earlier entry (a publish interrupted
+    /// between the entry and the copy). Must be atomic like [`Mirror::publish`], and refuse,
+    /// changing nothing, if the head is no longer exactly `verified`, or if the copy is present
+    /// and byte-identical to no entry (tampering, not an interruption: never overwritten).
+    /// Returns whether anything was rewritten. The default does nothing.
     ///
     /// # Errors
     ///
-    /// A storage error or a [`MirrorRefusal::HeadMoved`].
+    /// A storage error, [`MirrorRefusal::HeadMoved`] or [`MirrorRefusal::ForeignHeadCopy`].
     async fn repair_head(&self, verified: &[u8]) -> Result<bool, Self::Error> {
         let _ = verified;
         Ok(false)

@@ -293,3 +293,59 @@ async fn a_fork_between_s_and_s_prime_is_a_safety_stop() {
     assert_eq!(world.nudge_posts.get(), 0);
     assert_eq!(mirror.publishes.get(), 0);
 }
+
+/// N4: the re-read must extend the refused `S` before anything is sent. A log seen to roll back
+/// below the floor, or to fork at the floor, between the refusal and the recovery is a safety
+/// stop with **no nudge** posted, no second seal, and nothing mirrored.
+#[tokio::test]
+async fn a_rollback_or_fork_at_the_floor_gets_no_nudge() {
+    for case in ["rollback", "fork in place"] {
+        let (world, _) = stuck();
+        {
+            let mut st = world.state.borrow_mut();
+            match case {
+                "rollback" => st.rollback_on_floor_refusal = true,
+                _ => st.fork_in_place_on_floor_refusal = true,
+            }
+        }
+        let mirror = MemMirror::default();
+        let err = run(&world, &config(&world), &mirror).await.unwrap_err();
+        match case {
+            "rollback" => assert!(matches!(err, PublishError::Rollback { .. }), "{err:?}"),
+            _ => assert!(matches!(err, PublishError::Inconsistent { .. }), "{err:?}"),
+        }
+        assert_eq!(err.class(), ErrorClass::Safety, "{case}");
+        assert_eq!(world.nudge_posts.get(), 0, "{case}: no nudge to a bad log");
+        assert_eq!(world.seal_posts.get(), 1, "{case}");
+        assert_eq!(mirror.publishes.get(), 0, "{case}");
+    }
+}
+
+/// Nit: the nudge's `rpl-leaf-index` header is checked as `POST /seal`'s is: malformed, or not
+/// the receipt's index, is a bad receipt (a safety stop), and the run seals nothing.
+#[tokio::test]
+async fn the_nudge_leaf_index_header_is_checked() {
+    for header in ["x1", "01", "999999"] {
+        let (world, _) = stuck();
+        world.state.borrow_mut().nudge_index_header = Some(header.into());
+        let mirror = MemMirror::default();
+        let err = run(&world, &config(&world), &mirror).await.unwrap_err();
+        assert!(
+            matches!(err, PublishError::BadReceipt(_)),
+            "{header}: {err:?}"
+        );
+        assert_eq!(err.class(), ErrorClass::Safety);
+        assert_eq!(world.nudge_posts.get(), 1, "{header}");
+        assert_eq!(world.seal_posts.get(), 1, "{header}: no second seal");
+        assert_eq!(mirror.publishes.get(), 0, "{header}");
+    }
+    // The header matching the receipt (the default) recovers.
+    let (world, n) = stuck();
+    world.state.borrow_mut().nudge_index_header = Some(n.to_string());
+    let (_, r, _) = recovered(
+        run(&world, &config(&world), &MemMirror::default())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(r.nudge_index, Some(n));
+}

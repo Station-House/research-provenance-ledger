@@ -34,7 +34,8 @@ already have receipts. The sequencer's `409` for `size(S) ≤ floor` carries
 `rpl-seal-floor: <floor>`. On that refusal (and only when `size(S) ≤ floor`), `seal_once`
 recovers **in the same run, at most once, never in a loop**:
 
-1. it re-reads `GET /checkpoint`; if the log has grown past the floor, that checkpoint is `S'`;
+1. it re-reads `GET /checkpoint`, which must extend `S` (a rollback or fork is a safety stop,
+   exit 4, and no nudge is sent); if the log has grown past the floor, that checkpoint is `S'`;
 2. otherwise it posts `POST /seal/nudge` **once** (the sequencer appends one ordinary entry,
    `rpl-seal-nudge/v1\n<floor>\n`, only while the log's size is at most the floor) and polls
    `GET /checkpoint` (bounded by `poll_attempts`) for a size above the floor: `S'`;
@@ -97,7 +98,7 @@ to the largest entry; it reads only and creates nothing.
 | 1 | Usage or configuration error (including a missing `SEAL_TOKEN`, and any option out of range, for both commands) | fix the configuration |
 | 2 | Transient: the network, an authority (each one's failure is printed), too few valid tokens, the log unavailable (`429`, `5xx`), polling exhausted, no checkpoint past the seal floor in time | nothing; the next run retries |
 | 3 | The sequencer refused the seal (a `4xx`: `409`, `422`, `401`, …) or the nudge | a lone `409` is expected (a concurrent run); a `409` after a floor recovery, repeated `409`s, or any `422` need an operator |
-| 4 | **Safety alarm**: a fork or rollback against the mirror, tiles that don't match a signed root, a scan alarm, a seal record that doesn't count (with the reason) or isn't the one requested, a bad receipt; `check-mirror`: also a head copy that matches no mirrored entry | page a person; nothing was mirrored after the alarm (a run's step-4 catch-up may have mirrored a fully verified `S` before it), and every later run stops the same way until it is resolved |
+| 4 | **Safety alarm**: a fork or rollback against the mirror, tiles that don't match a signed root, a scan alarm, a seal record that doesn't count (with the reason) or isn't the one requested, a bad receipt, a head copy that matches no mirrored entry (or exists with no entries: `seal-once` refuses to overwrite it, `check-mirror` reports it) | page a person; nothing was mirrored after the alarm (a run's step-4 catch-up may have mirrored a fully verified `S` before it), and every later run stops the same way until it is resolved |
 | 5 | The mirror couldn't be opened (a missing directory), read or written, refused the update, or is locked by another run; `check-mirror`: also a head copy that is missing or an earlier entry (an interrupted publish) | check the mirror's storage; a stale head copy is repaired by the next `seal-once` |
 
 ### Configuration
@@ -176,7 +177,10 @@ example authorities' tokens (37.1 KB measured) make a 54.4 KB record, which fits
 `<size>` is the tree size, zero-padded to 20 decimal digits; each file is the note exactly as the
 log served it. Entries are created with a no-overwrite hard link after an fsync, and the head copy
 is replaced by rename; the largest entry is authoritative, so a crash between the two leaves a
-readable head, and the next `seal-once` (even an idle one) rewrites the copy. Every entry extends
+readable head, and the next `seal-once` (even an idle one) rewrites the copy. A copy that is
+missing or an earlier entry is all a crash can leave; any other copy (byte-identical to no entry,
+or present with no entries) is never overwritten: every write refuses it and `seal-once` stops
+with exit 4, leaving it for a person. Every entry extends
 every smaller one (proven from the log's tiles, and re-checked by the mirror before writing).
 Nothing else may be in `checkpoints/`. A Git working tree or a bucket sync can sit on top of the
 directory.
@@ -203,7 +207,8 @@ detect a rewrite of what they pinned, nothing more.
 - `tests/recovery.rs`: the floor recovery: an idle log nudged and sealed in one run; a log that
   grew (no nudge); a nudge answered `409`; a second floor refusal (no loop); no checkpoint past the
   floor in time; nudge refusals; no or a malformed floor header; the stale-checkpoint race (no
-  alarm); a fork between `S` and `S'`.
+  alarm); a fork between `S` and `S'`; a rollback or same-size fork seen at the re-read (no
+  nudge sent); the nudge's `rpl-leaf-index` checks.
 - `tests/verification.rs`: `POST /seal`'s `503` receipt polling and its bound, `rpl-leaf-index`
   checks, status classes, an oversize response; each way the entry at the receipt can fail to be
   the requested record; bad receipts; an uncounted record's reason; a scan alarm; a corrupt tile;
@@ -213,7 +218,8 @@ detect a rewrite of what they pinned, nothing more.
   largest, a forked entry, a stale, missing or foreign head copy, options out of range.
 - `tests/dir_mirror.rs`: the layout, atomic publishing, immutability, an interrupted publish, every
   refusal, the writers' lock (held lock, overlapping writers on threads), the head repair after a
-  crash through an idle `seal_once`, opening, and stale temporary files.
+  crash through an idle `seal_once`, a foreign head copy (never overwritten, exit 4) and one with
+  no entries, opening (and concurrent first opens), and stale temporary files.
 - `tests/native_http.rs`: `ReqwestHttp` against loopback servers: redirects returned, never
   followed (the token never reaches the target); the cap on an announced length and on a chunked
   body; a timeout; transport errors without the URL.
@@ -223,4 +229,5 @@ detect a rewrite of what they pinned, nothing more.
   `wrangler dev` sequencer with TEST-ONLY authorities served by the test on loopback, the mirror
   re-verifies, and a second run is a no-op; then, with the Worker's TEST-ONLY hook, a seal is lost
   on the idle log and one `seal-once` recovers with a nudge; then a deleted head copy fails
-  `check-mirror` (exit 5) and is repaired by an idle run.
+  `check-mirror` (exit 5) and is repaired by an idle run; then a foreign head copy (one byte
+  changed) is exit 4 for both commands and is left in place.

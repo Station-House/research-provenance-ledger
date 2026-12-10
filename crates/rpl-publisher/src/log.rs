@@ -358,17 +358,30 @@ impl<'a, H: Http, C: Clock> LogClient<'a, H, C> {
     /// # Errors
     ///
     /// [`PublishError::NudgeRefused`] for another `4xx` but `429`; [`PublishError::LogStatus`]
-    /// for a `429`, a `5xx` or a `503` without an index.
+    /// for a `429`, a `5xx` or a `503` without an index; [`PublishError::BadReceipt`] for a
+    /// malformed `rpl-leaf-index` header, or one that isn't the `200` receipt's index.
     pub(crate) async fn post_nudge(
         &self,
         token: &SecretToken,
     ) -> Result<Option<LeafIndex>, PublishError> {
         let what = || format!("POST /{SEAL_NUDGE_PATH}");
         let resp = self.post_operator(SEAL_NUDGE_PATH, &[], token).await?;
-        let header_index = resp.header(LEAF_INDEX_HEADER).and_then(parse_index);
+        // As for `POST /seal`: a malformed `rpl-leaf-index`, or one that isn't the receipt's,
+        // is a bad receipt.
+        let header_index = match resp.header(LEAF_INDEX_HEADER) {
+            None => None,
+            Some(v) => Some(parse_index(v).ok_or_else(|| {
+                PublishError::BadReceipt("the nudge's malformed rpl-leaf-index header".into())
+            })?),
+        };
         match (resp.status, header_index) {
             (200, _) => {
                 let receipt = Receipt::from_wire(&resp.body, self.policy())?;
+                if header_index.is_some_and(|i| i != receipt.leaf_index()) {
+                    return Err(PublishError::BadReceipt(
+                        "the nudge receipt's index isn't the rpl-leaf-index header's".into(),
+                    ));
+                }
                 Ok(Some(receipt.leaf_index()))
             }
             (503, Some(index)) => Ok(Some(index)),

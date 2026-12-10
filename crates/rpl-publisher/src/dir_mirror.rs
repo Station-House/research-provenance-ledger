@@ -17,7 +17,11 @@
 //! - `checkpoint` is byte-identical to the largest entry after every completed publish. The
 //!   **largest entry is authoritative**: after a crash between writing an entry and replacing
 //!   `checkpoint`, the head is that entry, and the next run rewrites `checkpoint`
-//!   ([`Mirror::repair_head`], which `seal_once` calls on every run, idle or not).
+//!   ([`Mirror::repair_head`], which `seal_once` calls on every run, idle or not). An
+//!   interrupted publish leaves `checkpoint` missing or byte-identical to an earlier entry and
+//!   nothing else: a `checkpoint` that is byte-identical to no entry (or present with no entries)
+//!   is never overwritten. Every write refuses it ([`MirrorRefusal::ForeignHeadCopy`], a safety
+//!   alarm) and leaves it for a person to look at.
 //! - Nothing else may be in `checkpoints/`: any other name is refused as corruption.
 //!
 //! A reader verifies each note under the log's genesis policy and the consistency between
@@ -162,7 +166,12 @@ impl DirMirror {
         }
         let entries = dir.join(ENTRIES_DIR);
         if !is_dir(&entries) {
-            fs::create_dir(&entries).map_err(io_err(&entries))?;
+            match fs::create_dir(&entries) {
+                Ok(()) => {}
+                // Another first run created it meanwhile: opening is idempotent.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && is_dir(&entries) => {}
+                Err(e) => return Err(io_err(&entries)(e)),
+            }
         }
         Ok(Self { dir })
     }
@@ -260,17 +269,36 @@ impl DirMirror {
         }
     }
 
-    /// The authoritative head: the largest entry.
+    /// The authoritative head: the largest entry (`None`: no entries). The head copy plays no
+    /// part: a copy with no entries is refused by every write ([`Self::head_copy_entry`]) and
+    /// reported by `check_mirror` as a safety alarm.
     fn largest(&self) -> Result<Option<Vec<u8>>, DirMirrorError> {
-        if let Some(&size) = self.sizes()?.last() {
-            return self.entry(size).map(Some);
+        match self.sizes()?.last() {
+            Some(&size) => self.entry(size).map(Some),
+            None => Ok(None),
         }
-        if self.dir.join(HEAD_FILE).exists() {
-            return Err(DirMirrorError::Corrupt(format!(
-                "{HEAD_FILE} exists but {ENTRIES_DIR}/ is empty"
-            )));
+    }
+
+    /// The head copy, checked to be what a completed or interrupted publish leaves: missing
+    /// (`None`), or byte-identical to the entry of the size it states (`Some(size)`).
+    ///
+    /// # Errors
+    ///
+    /// [`MirrorRefusal::ForeignHeadCopy`] for any other copy (byte-identical to no entry, or
+    /// present with no entries); [`DirMirrorError::Io`] or [`DirMirrorError::Corrupt`].
+    fn head_copy_entry(&self) -> Result<Option<u64>, DirMirrorError> {
+        let Some(copy) = self.head_copy()? else {
+            return Ok(None);
+        };
+        let foreign = MirrorRefusal::ForeignHeadCopy { len: copy.len() };
+        let Some(size) = note_checkpoint(&copy).map(|c| c.size) else {
+            return Err(foreign.into());
+        };
+        if self.sizes()?.contains(&size) && self.entry(size)? == copy {
+            Ok(Some(size))
+        } else {
+            Err(foreign.into())
         }
-        Ok(None)
     }
 
     /// Takes the writers' lock without waiting, then removes any temporary file a crashed
@@ -369,6 +397,8 @@ impl DirMirror {
 
     fn publish_sync(&self, update: &HeadUpdate<'_>) -> Result<(), DirMirrorError> {
         let _lock = self.lock()?;
+        // A head copy no publish left is evidence: refuse rather than overwrite it.
+        self.head_copy_entry()?;
         // Re-read under the lock: the compare-and-swap is against the true current head.
         let current_note = self.largest()?;
         let current = match &current_note {
@@ -397,22 +427,29 @@ impl DirMirror {
     }
 
     /// [`Mirror::repair_head`]: under the lock, the head (the largest entry) must still be
-    /// exactly `verified`; the head copy is rewritten if it is missing or differs.
+    /// exactly `verified`; the head copy is rewritten if it is missing or an earlier entry (an
+    /// interrupted publish), and refused, never overwritten, if it is byte-identical to no
+    /// entry ([`MirrorRefusal::ForeignHeadCopy`]).
     fn repair_head_sync(&self, verified: &[u8]) -> Result<bool, DirMirrorError> {
         let _lock = self.lock()?;
         let current = self.largest()?;
+        let verified_size = note_checkpoint(verified).map(|c| c.size);
         if current.as_deref() != Some(verified) {
             return Err(MirrorRefusal::HeadMoved {
-                expected: note_checkpoint(verified).map(|c| c.size),
+                expected: verified_size,
                 found: current.as_deref().and_then(note_checkpoint).map(|c| c.size),
             }
             .into());
         }
-        if self.head_copy()?.as_deref() == Some(verified) {
-            return Ok(false);
+        match self.head_copy_entry()? {
+            // Byte-identical to the largest entry, which is `verified`.
+            Some(size) if Some(size) == verified_size => Ok(false),
+            // Missing, or an earlier entry.
+            _ => {
+                self.write_head(verified)?;
+                Ok(true)
+            }
         }
-        self.write_head(verified)?;
-        Ok(true)
     }
 }
 
@@ -433,6 +470,13 @@ impl Mirror for DirMirror {
 
     fn publish(&self, update: &HeadUpdate<'_>) -> impl Future<Output = Result<(), Self::Error>> {
         core::future::ready(self.publish_sync(update))
+    }
+
+    fn refusal(error: &DirMirrorError) -> Option<&MirrorRefusal> {
+        match error {
+            DirMirrorError::Refused(r) => Some(r),
+            _ => None,
+        }
     }
 
     fn published_head(&self) -> impl Future<Output = Result<Option<Vec<u8>>, Self::Error>> {

@@ -117,6 +117,13 @@ pub struct LogState {
     pub grow_on_floor_refusal: bool,
     /// On a floor refusal, replace the history with a fork (entry 1 rewritten) one entry longer.
     pub fork_on_floor_refusal: bool,
+    /// On a floor refusal, serve a checkpoint one entry smaller (a rollback below the floor).
+    pub rollback_on_floor_refusal: bool,
+    /// On a floor refusal, replace the history with a fork of the same size (entry 1
+    /// rewritten): still at the floor.
+    pub fork_in_place_on_floor_refusal: bool,
+    /// Override the `rpl-leaf-index` header on a `200` from `POST /seal/nudge`.
+    pub nudge_index_header: Option<String>,
     /// On a floor refusal, raise the floor to this (a second lost seal in between).
     pub raise_floor_on_refusal: Option<u64>,
     /// Omit the `rpl-seal-floor` header on a floor refusal, or send this instead.
@@ -218,6 +225,9 @@ impl World {
                 lose_next_seal: false,
                 grow_on_floor_refusal: false,
                 fork_on_floor_refusal: false,
+                rollback_on_floor_refusal: false,
+                fork_in_place_on_floor_refusal: false,
+                nudge_index_header: None,
                 raise_floor_on_refusal: None,
                 floor_header: FloorHeader::Floor,
                 nudge_status: None,
@@ -528,6 +538,21 @@ impl World {
             st.tiles.extend(tiles);
             st.published = size;
         }
+        if st.rollback_on_floor_refusal {
+            st.published -= 1;
+        }
+        if st.fork_in_place_on_floor_refusal {
+            let mut fork = MemLog::new(ORIGIN);
+            for (i, entry) in all_entries(&st.log).iter().enumerate() {
+                fork.append(if i == 1 { b"rewritten entry 1" } else { entry });
+            }
+            st.log = fork;
+            st.notes.clear();
+            let size = st.log.size();
+            let tiles = st.log.tiles_for(size);
+            st.tiles.extend(tiles);
+            st.published = size;
+        }
         if let Some(f) = st.raise_floor_on_refusal.take() {
             st.floor = f;
         }
@@ -572,11 +597,15 @@ impl World {
         st.tiles.extend(tiles);
         st.published = size;
         st.held = Some((before, st.nudge_hold_polls));
+        let header = st
+            .nudge_index_header
+            .clone()
+            .unwrap_or_else(|| index.to_string());
         drop(st);
         let wire = self.receipt(index, record_hash(&entry));
         HttpResponse {
             status: 200,
-            headers: vec![("rpl-leaf-index".into(), index.to_string())],
+            headers: vec![("rpl-leaf-index".into(), header)],
             body: wire,
         }
     }
