@@ -237,4 +237,9 @@ detect a rewrite of what they pinned, nothing more.
   changed) is exit 4 for both commands and is left in place. Its two failover phases run around
   the script's restart of the Worker with the genesis's standby log key (SPEC D61): a seal under
   key A, then, under key B, both keys' checkpoints and receipts verify, a seal is mirrored on top
-  of A's, and the scan from genesis counts both eras' seals with no alarm.
+  of A's, and the scan from genesis counts both eras' seals with no alarm. Two more phases follow
+  the Worker README's failover runbook: with A's older checkpoint put back into the local bucket
+  (a crash in the first round under B, simulated), the sequencer refuses to load and every
+  `add-entry` is `503`; after the runbook's recovery (`rpl-ops resign-checkpoint` with B, put
+  back), the log carries on under B and a seal is mirrored on top of the earlier ones with no
+  alarm.

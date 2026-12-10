@@ -23,7 +23,16 @@
 #    (`failover_2_after_the_switch`: the log carries on under B; checkpoints and receipts of
 #    both keys verify, the publisher's scan from genesis counts both eras' seals with no alarm,
 #    and the mirror extends);
-# 5. stops wrangler, puts key A back in .dev.vars, and removes the temporary state, whatever
+# 5. **the runbook** (README, "Runbook: recovering from that stall"): simulates a crash in the
+#    first round under B. With wrangler stopped, it puts A's older checkpoint (saved by phase 1)
+#    back as the local bucket's `checkpoint` (`wrangler r2 object put --local`), so the Durable
+#    Object's copy is B's and the bucket's A's; restarts, and runs `failover_3_stalled` (every
+#    `add-entry` is refused while the sequencer refuses to load) and checks the Sequencer's
+#    error in wrangler's log. Then the recovery, by the runbook's steps 2 to 5: with wrangler
+#    stopped, it fetches the bucket's checkpoint, re-signs it with B
+#    (`rpl-ops resign-checkpoint`), puts it back, restarts, and runs
+#    `failover_4_after_the_recovery` (the log carries on under B and a seal is mirrored);
+# 6. stops wrangler, puts key A back in .dev.vars, and removes the temporary state, whatever
 #    the outcome.
 #
 # Environment: PORT (default 8787). Needs Rust (with the wasm32-unknown-unknown target), Node
@@ -75,7 +84,7 @@ cleanup() {
     fi
     # Key A back in .dev.vars (the failover put the standby key there).
     if [ -f "$state/active.vars" ]; then
-        cp "$state/active.vars" .dev.vars
+        cp -p "$state/active.vars" .dev.vars
     fi
     rm -rf "$state"
     exit "$status"
@@ -138,8 +147,47 @@ publisher_test failover_1_before_the_switch
 # the Worker restarts on the same state (the same genesis, both keys pinned).
 echo "failover: restarting wrangler dev with the standby key as LOG_SIGNING_KEY"
 stop_wrangler
-cp .dev.vars "$state/active.vars"
+cp -p .dev.vars "$state/active.vars"
 cp .dev/test-only-standby.vars .dev.vars
 start_wrangler
 publisher_test failover_2_after_the_switch
-echo "end-to-end test passed (including the failover)"
+
+# The runbook (the Worker's README): a crash in the first round under B, simulated by putting
+# A's older checkpoint back into the local bucket while the Durable Object's copy is B's. Local
+# storage only (--local, on wrangler dev's --persist-to state), and only while wrangler is
+# stopped.
+bucket="rpl-dev-local-public"
+r2_local() {
+    npx wrangler r2 object "$@" -e dev --local --persist-to "$state/state" >>"$log" 2>&1
+}
+put_checkpoint() {
+    r2_local put "$bucket/checkpoint" --file "$1" \
+        --content-type 'text/plain; charset=utf-8' --cache-control no-store
+}
+echo "failover: simulating a crash in the first round under the standby key"
+stop_wrangler
+put_checkpoint "$state/failover/checkpoint-a"
+start_wrangler
+publisher_test failover_3_stalled
+grep -q "copy 0 by genesis log key 1, copy 1 by genesis log key 0" "$log" || {
+    echo "the Sequencer's log doesn't name the two copies' keys"
+    exit 1
+}
+echo "failover: the runbook's recovery (re-sign the bucket's checkpoint with the standby key)"
+stop_wrangler
+r2_local get "$bucket/checkpoint" --file "$state/checkpoint.stalled"
+cmp -s "$state/checkpoint.stalled" "$state/failover/checkpoint-a" || {
+    echo "the stalled bucket's checkpoint isn't the one put there"
+    exit 1
+}
+(umask 077 && sed -n 's/^LOG_SIGNING_KEY=//p' .dev/test-only-standby.vars >"$state/standby.key")
+resigned=0
+cargo run --quiet -p rpl-ops -- resign-checkpoint --genesis .dev/genesis.bin \
+    --checkpoint "$state/checkpoint.stalled" --key "$state/standby.key" \
+    --out "$state/checkpoint.resigned" && resigned=1
+rm -f "$state/standby.key"
+[ "$resigned" = 1 ] || exit 1
+put_checkpoint "$state/checkpoint.resigned"
+start_wrangler
+publisher_test failover_4_after_the_recovery
+echo "end-to-end test passed (including the failover, the stall and the recovery)"

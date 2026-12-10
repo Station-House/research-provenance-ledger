@@ -988,6 +988,47 @@ mod tests {
         assert_eq!(f.appended.borrow().len(), 3, "nothing appended");
     }
 
+    /// A failover on a stuck log: the seal was lost under key A (the bucket's checkpoint is
+    /// A's), and the secret is now key B. `/seal/nudge` opens A's checkpoint under the genesis
+    /// policy and appends the nudge; the next round is B's, and a larger seal under B follows
+    /// with no alarm.
+    #[test]
+    fn a_nudge_follows_a_failover() {
+        let f = Fake::with_keys(
+            BootstrapPhase::TimestampAuthority,
+            vec![fast_key(44), fast_key(45)],
+        );
+        let ids: Vec<u32> = f.signers.iter().map(LogSigner::key_id).collect();
+        let head_key = |f: &Fake| {
+            let note = rpl_tlog::Note::from_bytes(&f.objects.borrow()["checkpoint"]).unwrap();
+            let lines: Vec<u32> = note
+                .signatures()
+                .iter()
+                .map(rpl_tlog::NoteSignature::id)
+                .collect();
+            assert_eq!(lines.len(), 1);
+            lines[0]
+        };
+        let size = f.log.borrow().size();
+        f.lose_seal(size);
+        f.active.set(1);
+        assert_eq!(head_key(&f), ids[0], "the bucket's checkpoint is still A's");
+        let out = f.nudge().unwrap();
+        assert_eq!(out.record, rpl_tlog::seal::seal_nudge_entry(size));
+        assert_eq!(out.metadata.leaf_index, size);
+        assert_eq!(head_key(&f), ids[1], "the nudge's round is B's");
+        let sealed = f.seal(&f.body(size + 1, ABC)).unwrap();
+        f.log.borrow_mut().append(b"cover");
+        let scan = f.scan();
+        let counted: Vec<u64> = scan
+            .counted()
+            .iter()
+            .map(rpl_tlog::SealAttestedCheckpoint::leaf_index)
+            .collect();
+        assert_eq!(counted, [sealed.metadata.leaf_index]);
+        assert_eq!(scan.alarms(), []);
+    }
+
     #[test]
     fn the_floor_refuses_duplicates_and_smaller_sizes() {
         let f = Fake::new(BootstrapPhase::TimestampAuthority);

@@ -272,7 +272,8 @@ A genesis may pin several log keys; D61's pins two, the **active** key (the `LOG
 secret, with an encrypted offline backup) and a **standby** key whose private half stays
 offline. The Worker signs checkpoints, receipt batches and seal records with the key in
 `LOG_SIGNING_KEY`, which must be one of the genesis's (and, since the Worker loads code-1 keys
-only, a code-1 key). Everything it **reads back** is checked against every genesis key, never
+only, a code-1 key: `rpl-ops genesis` and this crate's `build.rs` refuse a genesis with a log key
+of any other code, so a standby key can't turn out unusable at failover). Everything it **reads back** is checked against every genesis key, never
 against the active key alone:
 
 - **Stored checkpoints.** Azul opens the stored checkpoint when the Sequencer loads the log (its
@@ -301,9 +302,81 @@ checkpoint to Durable Object storage, then the round's tiles and the checkpoint 
 the first round under the new key fails between those writes (an isolate crash, or a bucket
 write error, which Azul treats as fatal), the two copies are signed by different genesis keys.
 Azul opens both copies with one verifier list, and no list opens both, so the Sequencer refuses
-to load (its error names the two keys) and the log stalls (safety over liveness). Recovering
-needs the bucket's tiles and checkpoint brought up to the Durable Object's copy, which no tool
-here does yet. It takes a failover and a failure in that one round together.
+to load (its error names which key signed which copy) and the log stalls (safety over liveness).
+It takes a failover and a failure in that one round together. The runbook below recovers it.
+
+### Runbook: recovering from that stall
+
+**The operator does this by hand**, with `wrangler r2 object get` and `put` against the log's
+bucket and `rpl-ops resign-checkpoint` on their own machine. Nothing in this repository runs it
+automatically, and the Worker never repairs its storage by itself. The commands below are for
+the production bucket (`--remote`); `<bucket>` is the bucket's name, `genesis.bin` the log's
+genesis, and `new.key` the key now in `LOG_SIGNING_KEY` (the hex file `rpl-ops keygen` wrote:
+handle it like the secret it is, mode 0600, and delete the copy when done).
+
+In the stalled state the Durable Object holds `B_cp(M)`, the new key B's checkpoint of the
+crashed round (size `M`), with that round's tiles staged beside it; the bucket still holds
+`A_cp(N)`, the old key A's last checkpoint (size `N ≤ M`), and none of the round's tiles.
+
+1. **Confirm the stall.** The Sequencer's log says "the stored checkpoint copies are signed by
+   different genesis log keys: copy 0 by genesis log key `b`, copy 1 by genesis log key `a`",
+   where copy 0 is the Durable Object's, signed by the new key, and copy 1 the bucket's, signed
+   by the old key. Any other error (a copy that doesn't verify, a key outside the genesis, or
+   the Durable Object's copy signed by the old key and the bucket's by the new one) is **not**
+   this case: stop, and treat it as tampering or another fault.
+2. **Fetch the bucket's checkpoint, and keep a backup:**
+
+   ```sh
+   npx wrangler r2 object get <bucket>/checkpoint --file checkpoint.stalled --remote
+   cp checkpoint.stalled checkpoint.stalled.bak
+   ```
+
+3. **Re-sign it with the new key:**
+
+   ```sh
+   cargo run -p rpl-ops -- resign-checkpoint --genesis genesis.bin \
+     --checkpoint checkpoint.stalled --key new.key --out checkpoint.resigned
+   ```
+
+   The command first opens the note under the genesis policy (so it must already carry a valid
+   checkpoint signature of a genesis log key), then signs **that exact checkpoint text** with the
+   new key (kind 1, under the genesis binding) and writes a note carrying the new key's
+   signature line alone. It refuses a note that doesn't open, a key outside the genesis or not
+   of code 1, and any change to the text. It prints the size and which genesis key signed the
+   input: check that the input is the old key's and that its size is the last one published
+   before the failover. **Re-signing a tree head that is already published can't equivocate:**
+   `B_cp(N)` states the same origin, size and root that `A_cp(N)` already did, byte for byte, so
+   it adds no tree state; it only changes which genesis key vouches for it.
+4. **Put the re-signed note back as the bucket's checkpoint**, with the metadata Azul writes
+   checkpoints with:
+
+   ```sh
+   npx wrangler r2 object put <bucket>/checkpoint --file checkpoint.resigned \
+     --content-type 'text/plain; charset=utf-8' --cache-control no-store --remote
+   ```
+
+5. **Let the Sequencer reload** (its next alarm or request does). Both copies now open under the
+   new key alone. If the crashed round was idle (`N = M`), the two copies state the same tree and
+   the load goes on as usual. If not (`N < M`), Azul's load sees the bucket's copy behind, replays
+   the staged tiles of round `M` to the bucket, uploads the Durable Object's `B_cp(M)` as the
+   bucket's checkpoint, checks the edge tiles, and replays the round's pending receipt-batch
+   callback. Then check that `GET /checkpoint` is signed by the new key at size `M` or more, that
+   `POST /add-entry` answers with receipts again, and that the publisher's next `seal-once` and
+   `check-mirror` pass.
+6. **Hard prohibitions:**
+   - **Never roll back the Durable Object's checkpoint** (to the bucket's older copy, or to
+     anything else). `B_cp(M)` is the log's committed state: the round's entries may already
+     have been answered with their leaf indices, and a rolled-back log that grows again can sign
+     a second, different tree of a size it has already signed: equivocation.
+   - **Never copy the Durable Object's newer checkpoint to the bucket without the staging
+     replay.** Azul's load would then find the two copies equal, skip the replay, and the bucket
+     would serve `B_cp(M)` without the tiles of `[N, M)`. Re-sign only the bucket's own older
+     checkpoint, as above, and let Azul's load bring the bucket forward.
+   - Never edit a checkpoint by hand, or re-sign anything but the bucket's current checkpoint
+     with this command.
+
+`scripts/e2e.sh` simulates this stall locally (it puts the old key's checkpoint back into the
+local bucket after the failover) and runs steps 2 to 5 against `wrangler dev`.
 
 **Not covered.** A compromised key, active or standby, still needs a new log and genesis (SPEC
 §21): every genesis key verifies indefinitely, and the Worker can't revoke one.
@@ -401,8 +474,14 @@ RPL_GENESIS_FILE=.dev/genesis.bin npx wrangler -e dev dev       # local only (Mi
   checks that checkpoints are now B's, that A's checkpoint and receipts (as saved, and as the
   Worker serves them again) and B's new receipts verify, that a seal under B is mirrored on top
   of A's (the publisher proves B's checkpoint extends A's mirrored head), and that the
-  publisher's scan from genesis counts both eras' seals with no alarm. The script puts key A
-  back in `.dev.vars` when it exits.
+  publisher's scan from genesis counts both eras' seals with no alarm. Then **the runbook**:
+  with wrangler stopped, the script puts A's older checkpoint back as the local bucket's
+  `checkpoint` (a crash in the first round under B, simulated), restarts, and checks that the
+  sequencer refuses to load (every `add-entry` is `503`, and its error names the two copies'
+  keys); then it runs the runbook's steps 2 to 5 (`wrangler r2 object get`,
+  `rpl-ops resign-checkpoint` with B, `wrangler r2 object put`, all `--local`), restarts, and
+  checks that the log carries on under B and that a seal is mirrored on top of the earlier ones
+  with no alarm. The script puts key A back in `.dev.vars` when it exits.
 
 ## Security notes
 

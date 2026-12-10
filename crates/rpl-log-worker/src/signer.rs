@@ -201,10 +201,12 @@ impl GenesisCheckpointKeys {
                 Some(j) if j == i => {}
                 Some(j) => {
                     return Err(format!(
-                        "the stored checkpoint copies are signed by different genesis log keys \
-                         ({j} and {i}); no verifier list opens both, so the sequencer refuses to \
-                         load (a crash between the two checkpoint writes of the first round under \
-                         a new key; see the README's failover section)"
+                        "the stored checkpoint copies are signed by different genesis log keys: \
+                         copy 0 by genesis log key {j}, copy {n} by genesis log key {i} (the \
+                         Sequencer's copy 0 is its Durable Object's, copy 1 the bucket's); no \
+                         verifier list opens both, so the sequencer refuses to load (a crash \
+                         between the two checkpoint writes of the first round under a new key; \
+                         see the README's failover runbook)"
                     ));
                 }
             }
@@ -379,6 +381,16 @@ pub(crate) mod tests {
         }
     }
 
+    /// A signer with a key outside `t`'s genesis, under the same origin and pin (the genesis
+    /// binding).
+    fn outside_signer(t: &TwoKeys) -> RplSigner {
+        LogSigner::with_binding(
+            LogBinding::rpl(t.genesis.origin(), t.genesis.pin()).unwrap(),
+            fast_key(13),
+            UnwrapErr(SysRng),
+        )
+    }
+
     /// Azul's `open_checkpoint` needs a valid signature from **every** listed verifier: a list
     /// of all the genesis keys opens no checkpoint the sequencer writes. This is why the
     /// verifier list names only the key that signed.
@@ -423,8 +435,8 @@ pub(crate) mod tests {
         let origin = t.genesis.origin();
         // A key outside the genesis, signing under the same origin and pin: its line names no
         // genesis key, so the note has no genesis signature.
-        let kc = fast_key(13);
-        let outside = signer(&genesis_with(&kc), &kc);
+        let outside = outside_signer(&t);
+        assert_eq!(outside.genesis_pin(), t.genesis.pin());
         let note = azul_note(origin, 5, 1, &[&outside]);
         let e = t.keys.signer_of(&note).unwrap_err();
         assert!(e.contains("no genesis log key"), "{e}");
@@ -473,11 +485,105 @@ pub(crate) mod tests {
             let e = t.keys.signer_of(&note).unwrap_err();
             assert!(e.contains("doesn't verify"), "{e}");
         }
-        // A valid line of A beside an invalid line of A: also refused (Azul would verify only
-        // the first).
+        // A valid line of A beside an invalid line of A, in either order: also refused (Azul
+        // would verify only the first).
         let bad_a = NoteSignature::new(a_line.name().clone(), a_line.id(), vec![0; 40]);
-        let note = Note::new(&text, &[a_line, bad_a]).unwrap().to_bytes();
-        assert!(t.keys.signer_of(&note).is_err());
+        for lines in [[a_line.clone(), bad_a.clone()], [bad_a, a_line]] {
+            let note = Note::new(&text, &lines).unwrap().to_bytes();
+            let e = t.keys.signer_of(&note).unwrap_err();
+            assert!(e.contains("genesis log key 0 that doesn't verify"), "{e}");
+            assert!(t.keys.verifiers_for(&[note]).is_err());
+        }
+    }
+
+    /// Domain separation: a genesis key's receipt-batch (kind 2) or seal-record (kind 3)
+    /// signature over the checkpoint text is not a checkpoint signature, so the note is refused
+    /// (its line names genesis key A and doesn't verify as kind 1), alone or beside B's valid
+    /// kind-1 line.
+    #[test]
+    fn a_genesis_keys_signature_of_another_kind_is_refused() {
+        let t = two_keys();
+        let origin = t.genesis.origin();
+        let text = CheckpointText::new(origin, 5, rpl_tlog::Hash([1; 32]), &[])
+            .unwrap()
+            .to_bytes();
+        let b_line = t.b.sign_line(SignatureKind::Checkpoint, &text).unwrap();
+        for kind in [SignatureKind::ReceiptBatch, SignatureKind::SealRecord] {
+            let line = t.a.sign_line(kind, &text).unwrap();
+            // The line verifies as `kind`: only the kind is wrong.
+            assert!(t.a.verifier(kind).verify_body(&text, line.signature()));
+            let note = Note::new(&text, std::slice::from_ref(&line))
+                .unwrap()
+                .to_bytes();
+            let e = t.keys.signer_of(&note).unwrap_err();
+            assert!(e.contains("doesn't verify"), "{e}");
+            assert!(t.keys.verifiers_for(&[note]).is_err());
+            let note = Note::new(&text, &[line, b_line.clone()])
+                .unwrap()
+                .to_bytes();
+            let e = t.keys.signer_of(&note).unwrap_err();
+            assert!(e.contains("doesn't verify"), "{e}");
+        }
+    }
+
+    /// The Sequencer's two copies, one valid (A's) and the other signed by a key outside the
+    /// genesis (a tampered bucket copy, say), in either order: refused.
+    #[test]
+    fn a_valid_copy_beside_a_tampered_one_is_refused() {
+        let t = two_keys();
+        let origin = t.genesis.origin();
+        let valid = azul_note(origin, 5, 1, &[&t.a]);
+        let tampered = azul_note(origin, 5, 1, &[&outside_signer(&t)]);
+        for copies in [
+            [valid.clone(), tampered.clone()],
+            [tampered.clone(), valid.clone()],
+        ] {
+            let Err(e) = t.keys.verifiers_for(&copies) else {
+                panic!("a tampered copy opened");
+            };
+            assert!(e.contains("no genesis log key"), "{e}");
+        }
+        // A copy of A's whose root was changed (its line no longer verifies), beside a valid one.
+        let mut changed = Note::from_bytes(&valid).unwrap();
+        let other_text = CheckpointText::new(origin, 5, rpl_tlog::Hash([9; 32]), &[])
+            .unwrap()
+            .to_bytes();
+        changed = Note::new(&other_text, changed.signatures()).unwrap();
+        let changed = changed.to_bytes();
+        for copies in [[valid.clone(), changed.clone()], [changed, valid]] {
+            let Err(e) = t.keys.verifiers_for(&copies) else {
+                panic!("a tampered copy opened");
+            };
+            assert!(e.contains("doesn't verify"), "{e}");
+        }
+    }
+
+    /// A line under another key name whose key ID is a genesis key's is not that key's line:
+    /// it is ignored. Alone, the note has no genesis signature; beside B's valid line, B is the
+    /// signer (not "two genesis keys").
+    #[test]
+    fn another_name_with_a_genesis_key_id_is_ignored() {
+        let t = two_keys();
+        let origin = t.genesis.origin();
+        let text = CheckpointText::new(origin, 5, rpl_tlog::Hash([1; 32]), &[])
+            .unwrap()
+            .to_bytes();
+        let a_line = t.a.sign_line(SignatureKind::Checkpoint, &text).unwrap();
+        let renamed = NoteSignature::new(
+            KeyName::new("other.example/log".into()).unwrap(),
+            t.a.key_id(),
+            a_line.signature().to_vec(),
+        );
+        let note = Note::new(&text, std::slice::from_ref(&renamed))
+            .unwrap()
+            .to_bytes();
+        let e = t.keys.signer_of(&note).unwrap_err();
+        assert!(e.contains("no genesis log key"), "{e}");
+        let b_line = t.b.sign_line(SignatureKind::Checkpoint, &text).unwrap();
+        for lines in [[renamed.clone(), b_line.clone()], [b_line, renamed]] {
+            let note = Note::new(&text, &lines).unwrap().to_bytes();
+            assert_eq!(t.keys.signer_of(&note), Ok(1));
+        }
     }
 
     /// The Sequencer opens two copies with one list: copies signed by different genesis keys
@@ -492,6 +598,11 @@ pub(crate) mod tests {
             panic!("copies signed by two keys opened");
         };
         assert!(e.contains("different genesis log keys"), "{e}");
+        // The message names which copy each key signed (the runbook's first check).
+        assert!(
+            e.contains("copy 0 by genesis log key 1, copy 1 by genesis log key 0"),
+            "{e}"
+        );
     }
 
     /// The failover, at the checkpoint source: the stored checkpoint is A's, the secret is

@@ -25,7 +25,9 @@ use crate::{
 
 /// The Cleaner's checkpoint verifiers: for each checkpoint Azul's Cleaner opens (the public
 /// bucket's), the kind-1 verifier of the genesis log key that signed it, read from the bucket
-/// just before (one more read per cleaning run). If the sequencer replaces the checkpoint with
+/// beside Azul's own read (at most one extra read per cleaning run: Azul reads the bucket's
+/// checkpoint first and then asks for the verifiers, and only on runs that need the log's
+/// current size). If the sequencer replaces the checkpoint with
 /// one signed by another genesis key between the two reads (the first round after a failover),
 /// that run fails to open it and the next run succeeds.
 struct Verifiers<C> {
@@ -105,7 +107,7 @@ mod tests {
     use crate::{
         batch_writer::{
             BatchStore,
-            tests::{fast_key, genesis_with, genesis_with_keys},
+            tests::{fast_key, genesis_with_keys},
         },
         signer::tests::{azul_note, signer},
     };
@@ -134,10 +136,14 @@ mod tests {
 
     /// Opens the bucket's checkpoint as Azul's Cleaner does: the source's list, then
     /// `open_checkpoint` (`GenericCleaner::current_size`).
-    fn cleaner_size(v: &Verifiers<BucketCheckpoint<&Bucket>>, bucket: &Bucket) -> Result<u64> {
+    fn cleaner_size(
+        origin: &str,
+        v: &Verifiers<BucketCheckpoint<&Bucket>>,
+        bucket: &Bucket,
+    ) -> Result<u64> {
         let list = v.verifiers().now_or_never().unwrap()?;
         let note = bucket.0.borrow().clone().unwrap();
-        tlog_checkpoint::open_checkpoint(GENESIS.origin(), &list, u64::MAX, &note)
+        tlog_checkpoint::open_checkpoint(origin, &list, u64::MAX, &note)
             .map(|(cp, _)| cp.size())
             .map_err(|e| Error::RustError(e.to_string()))
     }
@@ -156,11 +162,15 @@ mod tests {
         assert!(v.verifiers().now_or_never().unwrap().is_err());
         let (a, b) = (signer(&genesis, &ka), signer(&genesis, &kb));
         *bucket.0.borrow_mut() = Some(azul_note(genesis.origin(), 300, 1, &[&a]));
-        assert_eq!(cleaner_size(&v, &bucket).unwrap(), 300);
+        assert_eq!(cleaner_size(genesis.origin(), &v, &bucket).unwrap(), 300);
         *bucket.0.borrow_mut() = Some(azul_note(genesis.origin(), 600, 2, &[&b]));
-        assert_eq!(cleaner_size(&v, &bucket).unwrap(), 600);
-        let kc = fast_key(23);
-        let outside = signer(&genesis_with(&kc), &kc);
+        assert_eq!(cleaner_size(genesis.origin(), &v, &bucket).unwrap(), 600);
+        // A key outside the genesis, under the same origin and pin.
+        let outside = rpl_tlog::LogSigner::with_binding(
+            rpl_tlog::LogBinding::rpl(genesis.origin(), genesis.pin()).unwrap(),
+            fast_key(23),
+            getrandom::rand_core::UnwrapErr(getrandom::SysRng),
+        );
         *bucket.0.borrow_mut() = Some(azul_note(genesis.origin(), 900, 3, &[&outside]));
         assert!(v.verifiers().now_or_never().unwrap().is_err());
         *bucket.0.borrow_mut() = Some(azul_note(genesis.origin(), 900, 3, &[&a, &b]));

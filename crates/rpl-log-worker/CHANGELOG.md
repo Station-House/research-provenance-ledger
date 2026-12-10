@@ -28,13 +28,20 @@ Cleaner refused to start unless the genesis had exactly one log key.
   failover). The Sequencer logs a warning when it loads a checkpoint signed by a genesis key
   other than the active one.
 - The public bucket's R2 adapter moved to `src/storage.rs`, beside the checkpoint-copy readers.
+- `build.rs` refuses to embed a genesis with a log key of any algorithm but code 1: the Worker
+  decodes `LOG_SIGNING_KEY` as code 1 only, so such a key (a standby key, say) could never sign.
+  `rpl-ops genesis` refuses one too.
 
 ### Residual
 
 - A crash between Azul's two checkpoint writes in the **first round after a failover** leaves
   the Durable Object copy and the bucket's copy signed by different genesis keys. Azul opens both
-  with one verifier list, so the Sequencer refuses to load (fail closed), and no tool here
-  repairs the bucket's copy yet. See the README.
+  with one verifier list, so the Sequencer refuses to load (fail closed); its error names which
+  genesis key signed which copy. The README's **runbook** recovers it by hand: the operator
+  re-signs the bucket's own (older, already published) checkpoint with the new key
+  (`rpl-ops resign-checkpoint`), puts it back, and Azul's next load replays the staged round. It
+  states two hard prohibitions: never roll back the Durable Object's checkpoint, and never copy
+  its newer checkpoint to the bucket without the staging replay. Nothing runs it automatically.
 
 ### Tests
 
@@ -42,7 +49,13 @@ Cleaner refused to start unless the genesis had exactly one log key.
   the genesis (and a genesis key under another genesis) is refused; notes with lines of two
   genesis keys (both valid, or disagreeing) are refused; copies of two keys are refused; the
   checkpoint source across a failover; the Cleaner under a two-key genesis across a failover;
-  receipt batches and seals across a failover.
+  receipt batches and seals across a failover. Negative cases: a genesis key's kind-2 or kind-3
+  signature over the checkpoint text; a valid copy beside a tampered one, in either order; a
+  line under another name with a genesis key's ID (ignored); a valid and an invalid line of one
+  key, in either order; `/seal/nudge` with the bucket's checkpoint signed by the previous key.
 - `scripts/e2e.sh` now runs under a two-key genesis and ends with a failover: it restarts
   `wrangler dev` on the same state with the standby key and checks both keys' checkpoints and
-  receipts, the publisher's scan from genesis and the mirror.
+  receipts, the publisher's scan from genesis and the mirror. Then it runs the runbook against
+  the local state: it simulates the first-round crash (the old key's checkpoint put back into the
+  local bucket), checks that the sequencer refuses to load, recovers with
+  `rpl-ops resign-checkpoint`, and checks that the log carries on and a seal is mirrored.

@@ -26,7 +26,15 @@
 //! state with the standby key B as `LOG_SIGNING_KEY`, and `failover_2_after_the_switch` checks
 //! that the log carries on under B: checkpoints and receipts of both keys verify, the
 //! publisher's scan from genesis counts the seals of both eras without an alarm, and the mirror
-//! extends. Both phases keep their state in `RPL_FAILOVER_DIR`.
+//! extends. Then the script simulates a crash in the first round under B (the Worker's README,
+//! "Runbook"): with wrangler stopped, it puts A's older checkpoint back as the local bucket's
+//! `checkpoint`, so the Durable Object's copy is B's and the bucket's A's, and restarts;
+//! `failover_3_stalled` checks that the sequencer refuses to load (every `add-entry` is `503`,
+//! and the bucket's checkpoint stays A's). The script then runs the runbook's recovery
+//! (`rpl-ops resign-checkpoint` with B over the bucket's checkpoint, put back) and restarts, and
+//! `failover_4_after_the_recovery` checks that the log carries on under B, past phase 2's
+//! checkpoint, and that a seal is mirrored on top of phase 2's with no alarm. Every phase keeps
+//! its state in `RPL_FAILOVER_DIR`.
 
 #![cfg(feature = "native")]
 
@@ -833,11 +841,131 @@ async fn failover_2_after_the_switch() {
     let head = mirror.head().await.unwrap().unwrap();
     assert_eq!(f.signers(&head), [1], "the new mirrored head is B's");
     assert_eq!(f.signers(&history[len_a - 1]), [0], "phase 1's head is A's");
+    f.save("checkpoint-b", cp.note());
+    f.save("history-b", &history.concat());
+    f.save("history-b-len", history.len().to_string().as_bytes());
+    f.save("seals-b", report.seals.len().to_string().as_bytes());
     println!(
         "failover phase 2: entries {:?} under key B, sealed at leaf {} (A's at {seal_a}), \
          mirrored size {}, {} counted seals",
         receipts.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
         seal_b.leaf_index,
+        f.policy.open(&head).unwrap().checkpoint().size,
+        report.seals.len()
+    );
+    f.server.abort();
+}
+
+/// Failover, phase 3: the script put A's older checkpoint back as the bucket's `checkpoint`
+/// while the Durable Object's copy is B's (a crash in the first round under B, simulated) and
+/// restarted the Worker. The sequencer refuses to load: every `add-entry` fails with `503`
+/// (no leaf index), and nothing is written to the bucket's checkpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a running `wrangler dev` (crates/rpl-log-worker/scripts/e2e.sh)"]
+async fn failover_3_stalled() {
+    let f = Failover::new().await;
+    let checkpoint_a = f.load("checkpoint-a");
+    let raw = async || {
+        f.client
+            .get(format!("{}/checkpoint", f.base))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .to_vec()
+    };
+    assert_eq!(
+        raw().await,
+        checkpoint_a,
+        "the bucket's checkpoint is A's again"
+    );
+    for i in 0..3 {
+        let resp = f
+            .client
+            .post(format!("{}/add-entry", f.base))
+            .header("authorization", format!("Bearer {}", env("SUBMIT_TOKEN")))
+            .body(format!("failover stalled {i} {}", std::process::id()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 503, "add-entry {i} while stalled");
+        assert!(
+            resp.headers().get("rpl-leaf-index").is_none(),
+            "nothing is sequenced while stalled"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert_eq!(
+        raw().await,
+        checkpoint_a,
+        "nothing wrote the bucket's checkpoint"
+    );
+    println!(
+        "failover phase 3: the sequencer refuses to load (the bucket's checkpoint is A's at size \
+         {}, the Durable Object's is B's)",
+        f.policy.open(&checkpoint_a).unwrap().checkpoint().size
+    );
+    f.server.abort();
+}
+
+/// Failover, phase 4: the script ran the runbook's recovery (the bucket's checkpoint re-signed
+/// by B with `rpl-ops resign-checkpoint` and put back) and restarted the Worker. The sequencer
+/// loads again (Azul replays the staged round and brings the bucket's checkpoint up to the
+/// Durable Object's), new entries get B's receipts past phase 2's checkpoint, A's receipts are
+/// still served, and a seal under B is mirrored on top of phase 2's with no alarm.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a running `wrangler dev` (crates/rpl-log-worker/scripts/e2e.sh)"]
+async fn failover_4_after_the_recovery() {
+    let f = Failover::new().await;
+    let checkpoint_b = f.policy.open(&f.load("checkpoint-b")).unwrap();
+    let receipts = f.entries(1, "recovered").await;
+    let last = receipts.last().unwrap().0;
+    assert!(
+        last >= checkpoint_b.checkpoint().size,
+        "past phase 2's tree"
+    );
+    let cp = covering(&f.client, &f.base, &f.policy, last).await;
+    assert_eq!(f.signers(cp.note()), [1], "the checkpoint is B's");
+    // A's receipts, as the Worker serves them again.
+    let indices: Vec<u64> = String::from_utf8(f.load("receipts-a"))
+        .unwrap()
+        .split(' ')
+        .map(|i| i.parse().unwrap())
+        .collect();
+    for index in indices {
+        let wire = f.receipt_by_index(index).await;
+        let receipt = rpl_tlog::Receipt::from_wire(&wire, &f.policy).unwrap();
+        assert_eq!(
+            f.signers(receipt.batch_note()),
+            [0],
+            "receipt {index} is A's"
+        );
+    }
+    // A seal: its publisher proves the new checkpoint extends phase 2's mirrored head.
+    f.seal("seal-once (after the recovery)").await;
+    let report = f.check_mirror().await;
+    let seals_b: usize = String::from_utf8(f.load("seals-b"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(report.seals.len(), seals_b + 1, "one more counted seal");
+    let mirror = DirMirror::open(f.dir.join("mirror")).unwrap();
+    let history = mirror.history().await.unwrap();
+    let len_b: usize = String::from_utf8(f.load("history-b-len"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(history.len() > len_b);
+    assert_eq!(history[..len_b].concat(), f.load("history-b"));
+    let head = mirror.head().await.unwrap().unwrap();
+    assert_eq!(f.signers(&head), [1]);
+    println!(
+        "failover phase 4: recovered; entries {:?} under key B, sealed at leaf {}, mirrored size \
+         {}, {} counted seals",
+        receipts.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+        report.seals.last().unwrap().leaf_index,
         f.policy.open(&head).unwrap().checkpoint().size,
         report.seals.len()
     );
