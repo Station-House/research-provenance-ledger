@@ -736,12 +736,15 @@ pub enum ReceiptStatus {
 /// `P_clock_skew` (pass the skew used with [`Receipt::check_terms`]). Use
 /// [`receipt_status_with_leaf`] to also catch a **replaced** entry before the deadline.
 ///
-/// For a checkpoint with **no attestations** (opened with `k = 0`, not a seal), `Overdue` means
-/// only the caller's own clock is past `merge_deadline + skew_ms`: that is the relying party's
-/// **local stall alarm**, not third-party evidence. Raising it is the caller's job: when no
-/// mirrored seal includes the record and either no seal exists yet or the latest mirrored seal
-/// doesn't cross the deadline (this function returns [`ReceiptStatus::Pending`] for it), alarm
-/// once `now > merge_deadline + skew_ms`.
+/// **Warning: an unattested checkpoint falls back to the caller's own clock.** For a checkpoint
+/// with **no attestations** (opened with `k = 0`, so not a seal: for example any checkpoint in the
+/// timestamp-authority phase until TSA-attested seals exist), `Overdue` means only that `now >
+/// merge_deadline + skew_ms` on the caller's clock: exactly [`local_overdue_alarm`]. That is the
+/// relying party's **local stall alarm**, **not third-party-verifiable evidence**, and must never
+/// be presented as an O9a accusation. Raising it is the caller's job: when no mirrored seal
+/// includes the record and either no seal exists yet or the latest mirrored seal doesn't cross the
+/// deadline (this function returns [`ReceiptStatus::Pending`] for it), alarm once
+/// [`local_overdue_alarm`] holds.
 ///
 /// v0.3 judged on the earliest attestation time, which one backdating attester could use to
 /// suppress every accusation (D54). A checkpoint of another log (any other [`LogBinding`]: prefix,
@@ -757,6 +760,16 @@ pub fn receipt_status(
     skew_ms: u64,
 ) -> ReceiptStatus {
     receipt_status_with_leaf(receipt, cp, inclusion, None, now, skew_ms)
+}
+
+/// The relying party's **local stall alarm** (SPEC §7.1): whether the caller's own clock `now` is
+/// past the receipt's `merge_deadline + skew_ms`. Raise it when no mirrored seal includes the
+/// record and either no seal exists yet or the latest mirrored seal doesn't cross the deadline.
+/// It is **not** evidence a third party can check (the clock is the caller's); an O9a accusation
+/// comes only from [`receipt_status`] on an attested seal.
+#[must_use]
+pub fn local_overdue_alarm(receipt: &Receipt, now: UnixMillis, skew_ms: u64) -> bool {
+    u128::from(now) > u128::from(receipt.merge_deadline()) + u128::from(skew_ms)
 }
 
 /// [`receipt_status`], and also the **replacement** case: `leaf_at_index` is the leaf hash the
@@ -801,7 +814,8 @@ pub fn receipt_status_with_leaf(
     let bound = u128::from(receipt.merge_deadline()) + u128::from(skew_ms);
     let past_deadline = match checkpoint_time(cp) {
         Some(t) => u128::from(t.saturating_sub(1000)) > bound,
-        None => u128::from(now) > bound,
+        // Unattested: the caller's clock (the local alarm), never evidence.
+        None => local_overdue_alarm(receipt, now, skew_ms),
     };
     if past_deadline {
         ReceiptStatus::Overdue

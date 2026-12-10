@@ -83,8 +83,8 @@ pub use genesis::{
     WitnessAlg,
 };
 pub use receipt::{
-    BatchTree, Receipt, ReceiptBatch, ReceiptError, ReceiptStatus, ReceiptWire, receipt_status,
-    receipt_status_with_leaf,
+    BatchTree, Receipt, ReceiptBatch, ReceiptError, ReceiptStatus, ReceiptWire,
+    local_overdue_alarm, receipt_status, receipt_status_with_leaf,
 };
 pub use rpl_sig;
 pub use rpl_tsa;

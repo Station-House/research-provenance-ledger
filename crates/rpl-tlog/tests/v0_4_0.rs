@@ -9,7 +9,7 @@ use rpl_tlog::{
     GenesisError, GenesisParams, Hash, Receipt, ReceiptStatus, TimestampAuthority, WitnessPolicy,
     checkpoint_time,
     genesis::{GENESIS_FORMAT, MAX_TSA_PINS},
-    latest_time, receipt_status, receipt_status_with_leaf,
+    latest_time, local_overdue_alarm, receipt_status, receipt_status_with_leaf,
     time::{committed_before, lower_median},
 };
 use signed_note::Note;
@@ -358,4 +358,53 @@ fn committed_before_and_latest_time_on_a_witnessed_seal() {
     assert_eq!(checkpoint_time(&unattested), None);
     assert_eq!(latest_time(&unattested), None);
     assert_eq!(committed_before(&unattested, u64::MAX, 0), None);
+}
+
+#[test]
+fn unattested_checkpoints_fall_back_to_the_local_alarm() {
+    let origin = "alarm.example/log";
+    let keys = TestKeys::new(origin, 3, 62);
+    let policy = keys.policy(2);
+    let mut log = common::log_of(origin, &[1]);
+    log.append(b"receipted");
+    let leaf = log.leaf_hash(1);
+    let note = BatchTree::new(&[leaf])
+        .unwrap()
+        .batch(origin, 1, 1_000, 60_000)
+        .sign(&keys.bound(2).signer)
+        .unwrap();
+    let receipt = Receipt::open(&note, 1, leaf, &[], &policy).unwrap();
+    // The helper: strictly past deadline + skew on the caller's clock.
+    assert!(!local_overdue_alarm(&receipt, 60_000, 0));
+    assert!(local_overdue_alarm(&receipt, 60_001, 0));
+    assert!(!local_overdue_alarm(&receipt, 61_000, 1_000));
+    // No overflow: deadline + skew is computed without wrapping.
+    assert!(!local_overdue_alarm(&receipt, u64::MAX, u64::MAX));
+    // An unattested checkpoint (k = 0, under the k = 2 genesis's binding): receipt_status is
+    // exactly the local alarm.
+    let text = CheckpointText::new(origin, 1, log.checkpoint_at(1).root, &[]).unwrap();
+    let note = Note::new(&text.to_bytes(), &[keys.log_sig(2, &text)])
+        .unwrap()
+        .to_bytes();
+    let unattested = WitnessPolicy::from_parts(
+        policy.binding().clone(),
+        &keys.genesis(2).params().log_keys,
+        &[],
+        0,
+        &[],
+        0,
+        BootstrapPhase::Unattested,
+    )
+    .unwrap()
+    .open(&note)
+    .unwrap();
+    assert_eq!(checkpoint_time(&unattested), None);
+    for now in [0, 60_000, 60_001, 120_000] {
+        let want = if local_overdue_alarm(&receipt, now, 0) {
+            ReceiptStatus::Overdue
+        } else {
+            ReceiptStatus::Pending
+        };
+        assert_eq!(receipt_status(&receipt, &unattested, None, now, 0), want);
+    }
 }
