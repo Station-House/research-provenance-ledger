@@ -1,0 +1,110 @@
+# OpenSSL `ts -reply` configuration for the TEST-ONLY local fixtures. See ../README.md.
+
+[ rsa3072 ]
+signer_cert = ./rsa3072.pem
+signer_key = ./rsa3072.key
+signer_digest = sha256
+ess_cert_id_alg = sha1
+serial = ./serial
+crypto_device = builtin
+certs = ./ca.pem
+default_policy = 1.2.3.4.1
+digests = sha256, sha384, sha512
+accuracy = secs:1, millisecs:500, microsecs:100
+clock_precision_digits = 3
+ordering = yes
+tsa_name = yes
+ess_cert_id_chain = no
+
+[ p384 ]
+signer_cert = ./p384.pem
+signer_key = ./p384.key
+signer_digest = sha384
+ess_cert_id_alg = sha256
+serial = ./serial
+crypto_device = builtin
+certs = ./ca.pem
+default_policy = 1.2.3.4.1
+digests = sha256, sha384, sha512
+accuracy = secs:1
+clock_precision_digits = 0
+ordering = no
+tsa_name = no
+ess_cert_id_chain = no
+
+[ p384_sha256 ]
+signer_cert = ./p384.pem
+signer_key = ./p384.key
+signer_digest = sha256
+ess_cert_id_alg = sha256
+serial = ./serial
+crypto_device = builtin
+default_policy = 1.2.3.4.1
+digests = sha256
+ess_cert_id_chain = no
+
+[ rsa2048 ]
+signer_cert = ./rsa2048.pem
+signer_key = ./rsa2048.key
+signer_digest = sha256
+ess_cert_id_alg = sha256
+serial = ./serial
+crypto_device = builtin
+default_policy = 1.2.3.4.1
+digests = sha256
+ess_cert_id_chain = no
+
+[ p256 ]
+signer_cert = ./p256.pem
+signer_key = ./p256.key
+signer_digest = sha256
+ess_cert_id_alg = sha256
+serial = ./serial
+crypto_device = builtin
+default_policy = 1.2.3.4.1
+digests = sha256
+ess_cert_id_chain = no
+
+[ expired ]
+signer_cert = ./expired.pem
+signer_key = ./expired.key
+signer_digest = sha384
+ess_cert_id_alg = sha256
+serial = ./serial
+crypto_device = builtin
+default_policy = 1.2.3.4.1
+digests = sha256
+ess_cert_id_chain = no
+
+[ ext_tsa ]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = critical, timeStamping
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+
+[ ext_eku_noncritical ]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = timeStamping
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+
+[ ext_eku_extra ]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = critical, timeStamping, codeSigning
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+
+[ ext_ku_bad ]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, keyAgreement
+extendedKeyUsage = critical, timeStamping
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+
+[ ext_ca ]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
