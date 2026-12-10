@@ -1,0 +1,57 @@
+// The RPL seal publisher Worker (a Cron Trigger every P_seal = 10 min, SPEC D61). Only a local
+// `dev` environment is defined: no account, no routes, nothing deployable. Run it with
+// `../rpl-log-worker/node_modules/.bin/wrangler -c wrangler.jsonc -e dev dev --test-scheduled`
+// and fire the cron with `curl 'http://localhost:<port>/__scheduled?time=<ms>'` (see README.md;
+// scripts/e2e.sh does this against a local log, a fake GitHub and TEST-ONLY authorities).
+// `wrangler dev` never fires the cron by itself.
+//
+// Secrets (dev only: the gitignored `.dev.vars`, which `wrangler dev` loads; in production
+// `wrangler secret put`): SEAL_TOKEN (the operator's bearer token for the sequencer's POST /seal
+// and POST /seal/nudge), GITHUB_TOKEN (the mirror's fine-grained push token: Contents read and
+// write on the mirror repository only; see README.md for the token and the branch protection) and
+// STATE_HMAC_KEY (at least 32 bytes, e.g. `openssl rand -hex 32`: authenticates the state
+// objects in the bucket; keep a copy for `rpl-publisher bootstrap-worker-state`).
+//
+// Production (placeholders only; no production environment is defined here, and nothing here is
+// deployed): an `env.production` with its own `name`, `"workers_dev": false`, no routes, the
+// cron `*/10 * * * *`, a build command `DEPLOY_ENV=production worker-build --release` (which
+// embeds `config.production.json` and the production genesis), `limits.cpu_ms` sized for a
+// sealing run plus one rolling-audit step (README.md), and the R2 binding `publisher_state` on a dedicated,
+// private bucket (`<PRODUCTION_STATE_BUCKET>`), never the log's public tile bucket.
+{
+    "name": "rpl-publisher",
+    "main": "build/worker/shim.mjs",
+    "compatibility_date": "2025-09-25",
+    "workers_dev": false,
+    "build": {
+        "command": "echo 'No default environment. Use -e dev (local development only).' && exit 1"
+    },
+    "env": {
+        "dev": {
+            "build": {
+                // DEPLOY_ENV selects config.dev.json in build.rs; RPL_PUBLISHER_CONFIG_FILE and
+                // RPL_GENESIS_FILE, if set in the calling shell, select the config and the genesis
+                // (see build.rs). This local-only environment, and no other, builds with the
+                // TEST-ONLY `test-only-fake-github` feature, inert unless the config asks for a
+                // loopback GitHub API (scripts/e2e.sh does). worker-build 0.8.5 is installed only
+                // if it isn't already.
+                "command": "(worker-build --version 2>/dev/null | grep -qx 0.8.5 || cargo install -q --locked worker-build@0.8.5) && DEPLOY_ENV=dev worker-build --release --features test-only-fake-github"
+            },
+            "workers_dev": false,
+            "triggers": {
+                "crons": [
+                    "*/10 * * * *"
+                ]
+            },
+            // Local only: names Miniflare's simulated bucket. A dedicated bucket for the
+            // publisher's state (the saved seal scan, the rolling audit's progress, the mirror's
+            // verified commit, the safety latch, the failure count).
+            "r2_buckets": [
+                {
+                    "binding": "publisher_state",
+                    "bucket_name": "rpl-dev-local-publisher-state"
+                }
+            ]
+        }
+    }
+}

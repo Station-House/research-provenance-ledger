@@ -4,6 +4,7 @@ members = [
     "crates/rpl-log-worker",
     "crates/rpl-ops",
     "crates/rpl-publisher",
+    "crates/rpl-publisher-worker",
     "crates/rpl-sig",
     "crates/rpl-tlog",
     "crates/rpl-tsa",

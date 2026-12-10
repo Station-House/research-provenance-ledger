@@ -1,0 +1,62 @@
+# Changelog
+
+## 0.1.0 (2026-12-10)
+
+The seal publisher as a Cloudflare Cron Trigger Worker, mirroring to a GitHub repository (SPEC
+D61). Local development only: nothing is deployed.
+
+### Added
+
+- The scheduled handler (`*/10 * * * *`, `P_seal`): per trigger, the safety latch check, the
+  mirror's history proven from its verified commit, one `rpl_publisher::seal_once_with_state`,
+  one step of the rolling audit, and the outcome recorded in the state bucket (`src/run.rs`).
+- `GitHubMirror`, `rpl_publisher::Mirror` over GitHub's REST API (`src/github.rs`): `DirMirror`'s
+  mirror format; one commit per publish through the Git Data API (blob, tree with `base_tree`,
+  commit on the commit read, `PATCH` of the ref with `force: false`), the ref update as the
+  compare-and-swap (`HeadMoved` on `409` or `422` when the branch moved, a retryable error when
+  the outcome is unknown); `SizeTaken` and `ForeignHeadCopy` as the contract says.
+- **The verified commit** (`GitHubMirror::verify_tip`), so no run lists `checkpoints/`: from the
+  commit the last run verified, a first-parent walk to the tip of at most `MAX_CATCHUP_COMMITS`
+  (32) commits, each checked with `GET /commits/{sha}` against a strict allowlist (one new
+  `checkpoints/<20 digits>`, `added`, above every entry so far; `checkpoint`, `added` or
+  `modified`; a commit that changes nothing, or a file list that may be partial, fails closed),
+  every added entry, intermediate or largest, read where it was added and opened under the
+  genesis policy as a checkpoint of its path's size (the largest one's bytes reused at the tip),
+  then at the tip `checkpoint` byte-identical to `checkpoints/<the largest>`, both regular files.
+  Any violation (a deletion, a modified or renamed entry, an entry not above the head, an entry
+  that isn't a regular file holding a log-signed note of its size, another path, a merge, a chain
+  too long, a verified commit that isn't an ancestor, a foreign or oversize copy, a missing entry
+  or copy) is a safety stop before the core runs. A contents-API answer that isn't JSON is a
+  fault to retry, never evidence. With no verified commit the mirror must be empty (from
+  its root tree alone), and that commit is recorded; a non-empty mirror needs the operator's
+  `rpl-publisher bootstrap-worker-state`.
+- Host I/O (`src/host.rs`): `FetchHttp` (`rpl_publisher::Http` and the mirror's `GitHubHttp`
+  through Workers `fetch`: no redirects, the caller's size cap enforced while reading, a backstop
+  timeout, every request aborted with its stream unless it completed, and `Authorization` values
+  redacted from transport errors), `WorkerClock` (`Date.now()`, `setTimeout`); entropy is
+  `rpl_publisher::OsEntropy` (`getrandom`'s `wasm_js` backend).
+- The state in a dedicated R2 bucket (`publisher_state`): the scan state, the rolling audit's
+  progress and the verified commit, each **authenticated** with HMAC-SHA256 under the Worker
+  secret `STATE_HMAC_KEY` (one trailing line ending dropped, as `bootstrap-worker-state` drops
+  it; a bad tag is a safety stop); the safety latch and the consecutive
+  failure count. A state object that can't be read is a counted failure, never a scan from leaf 0
+  (`rpl-publisher` 0.2.1's `ScanStateUnreadable`).
+- The safety latch: a safety error writes `<prefix>stopped`; every later trigger only logs until
+  an operator deletes it. Error-level log lines are exactly the page-worthy events (`SAFETY
+  STOP`, `STOPPED`, `ALERT`).
+- **The rolling audit** (`rpl_publisher::audit_step`): after every successful run, one bounded
+  step of a scan from leaf 0 (`audit` in the config: entries, seal records and tile fetches per
+  step), its target pinned at the saved state's head when a cycle starts, its progress in
+  `audit-scan-state`, never in `scan-state`; a disagreement, a fork or an alarm latches; an
+  unreadable or undecodable audit state pages, as does an audit with no progress for
+  `stall_alert_hours` (6) or a cycle past its budget, `max(alert_after_hours (24), 2 × the hours
+  its target's size needs)`.
+- `config.<DEPLOY_ENV>.json` embedded and validated by `build.rs` against the sequencer's genesis
+  (`RPL_PUBLISHER_CONFIG_FILE`, `RPL_GENESIS_FILE`); outside `DEPLOY_ENV=dev`, the mirror's API
+  base must be `https://api.github.com` and the log's URL `https://`; the TEST-ONLY
+  `test-only-fake-github` feature (dev builds only) for a loopback GitHub API; `wrangler.jsonc`
+  with a `dev` environment only.
+- Tests: unit tests against a fake GitHub with a real fast-forward compare-and-swap and GitHub's
+  commit and contents APIs (pagination, the 1 MB contents limit), and whole triggers against
+  `rpl-publisher`'s offline sequencer; `scripts/e2e.sh` and `tests/e2e.rs` under
+  `wrangler dev --test-scheduled`, run from the sequencer's end-to-end script.

@@ -1,0 +1,7 @@
+# Local development only: never commit keys, tokens or local state.
+.dev.vars
+.dev.vars.*
+.dev/
+.wrangler/
+build/
+node_modules/

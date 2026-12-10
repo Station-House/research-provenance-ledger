@@ -300,7 +300,7 @@ pub async fn seal_once_with_state<H: Http, M: Mirror, S: ScanStateStore, C: Cloc
         store,
         head.as_ref().map(CosignedCheckpoint::checkpoint),
     )
-    .await;
+    .await?;
     let (base, saved) = match loaded {
         Some((state, bytes)) => (
             Some(Base {
@@ -334,19 +334,25 @@ pub async fn seal_once_with_state<H: Http, M: Mirror, S: ScanStateStore, C: Cloc
 /// and this policy's, and its head is at most the mirror's head `mirrored` (a state is saved
 /// only for a checkpoint the mirror holds); otherwise `None`, reported through
 /// [`ScanStateStore::event`].
+///
+/// # Errors
+///
+/// [`PublishError::ScanStateUnreadable`] (transient) if the store can't be read: a read error
+/// is no reason to scan from leaf 0 (on a large log, one invocation may not finish that scan), so
+/// the run stops and the next one reads the store again.
 async fn load_state<S: ScanStateStore>(
     policy: &WitnessPolicy,
     store: &S,
     mirrored: Option<&Checkpoint>,
-) -> Option<(SealScanState, Vec<u8>)> {
+) -> Result<Option<(SealScanState, Vec<u8>)>, PublishError> {
     let discard = |reason: String| {
         store.event(&ScanStateEvent::Discarded { reason });
-        None
+        Ok(None)
     };
     let bytes = match store.load().await {
         Ok(Some(b)) => b,
         Ok(None) => return discard("nothing saved".into()),
-        Err(e) => return discard(format!("it couldn't be read: {e}")),
+        Err(e) => return Err(PublishError::ScanStateUnreadable(e.to_string())),
     };
     let state = match SealScanState::from_bytes(&bytes) {
         Ok(s) => s,
@@ -372,7 +378,7 @@ async fn load_state<S: ScanStateStore>(
         }
         Some(_) => {}
     }
-    Some((state, bytes))
+    Ok(Some((state, bytes)))
 }
 
 /// The latest counted seal at a [`Base`]'s head.
@@ -938,6 +944,27 @@ pub async fn check_mirror<H: Http, M: Mirror, C: Clock>(
     mirror: &M,
     clock: &C,
 ) -> Result<MirrorReport, PublishError> {
+    check_mirror_with_state(log_config, options, http, mirror, clock)
+        .await
+        .map(|(report, _)| report)
+}
+
+/// [`check_mirror`], also returning the state of its scan from leaf 0 at the mirror's head
+/// (`None` for an empty mirror): exactly what [`seal_once_with_state`] would save there, from a
+/// complete scan with no alarm, of a mirror that verifies. A host whose saved state must be
+/// (re)built without one long run (a first deployment on a large log, or after a verifier
+/// upgrade) writes it from here (the CLI's `bootstrap-worker-state`).
+///
+/// # Errors
+///
+/// As [`check_mirror`].
+pub async fn check_mirror_with_state<H: Http, M: Mirror, C: Clock>(
+    log_config: &LogConfig,
+    options: &Options,
+    http: &H,
+    mirror: &M,
+    clock: &C,
+) -> Result<(MirrorReport, Option<SealScanState>), PublishError> {
     options.check()?;
     let log = LogClient::new(log_config, options, http, clock);
     let notes = mirror.history().await.map_err(mirror_err)?;
@@ -967,11 +994,28 @@ pub async fn check_mirror<H: Http, M: Mirror, C: Clock>(
     }
     let l = log.checkpoint().await?;
     let mut tiles = TileSet::default();
+    let mut proof_h_l = Vec::new();
     for cp in &mirrored {
-        log.prove_extends(cp.checkpoint(), l.checkpoint(), &mut tiles)
+        proof_h_l = log
+            .prove_extends(cp.checkpoint(), l.checkpoint(), &mut tiles)
             .await?;
     }
-    let scan = log.scan(&l, &mut tiles).await?;
+    // One scan from leaf 0 of L, stopping at the head on the way for its state.
+    let mut scan = SealScanner::new(log.policy(), &l).map_err(PublishError::Scan)?;
+    let state_h = match &head {
+        Some(h) => {
+            log.scan_to(&mut scan, h.checkpoint().size, &mut tiles)
+                .await?;
+            no_alarms(&scan)?;
+            Some(
+                scan.state_at(h.checkpoint(), &proof_h_l)
+                    .map_err(PublishError::Scan)?,
+            )
+        }
+        None => None,
+    };
+    log.scan_to(&mut scan, l.checkpoint().size, &mut tiles)
+        .await?;
     no_alarms(&scan)?;
     for cp in &mirrored {
         let size = cp.checkpoint().size;
@@ -980,9 +1024,12 @@ pub async fn check_mirror<H: Http, M: Mirror, C: Clock>(
         }
     }
     check_published_head(mirror, &notes, &mirrored).await?;
-    Ok(MirrorReport {
-        log: l.checkpoint().clone(),
-        mirrored: mirrored.iter().map(|c| c.checkpoint().clone()).collect(),
-        seals: scan.counted().iter().map(SealSummary::of).collect(),
-    })
+    Ok((
+        MirrorReport {
+            log: l.checkpoint().clone(),
+            mirrored: mirrored.iter().map(|c| c.checkpoint().clone()).collect(),
+            seals: scan.counted().iter().map(SealSummary::of).collect(),
+        },
+        state_h,
+    ))
 }

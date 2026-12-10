@@ -30,7 +30,11 @@
 //!   same, keeping the seal scan's progress between runs in a [`ScanStateStore`] (the `native`
 //!   feature's `FileScanState` is one file, written atomically).
 //! - [`check_mirror`]: re-verifies every mirrored checkpoint against the log, and the mirror's
-//!   readers' copy of its head.
+//!   readers' copy of its head; [`check_mirror_with_state`] also returns the scan's state at the
+//!   mirror's head (a host's bootstrap).
+//! - [`audit_step`]: one bounded step of the rolling audit of a saved scan state (a scan from
+//!   leaf 0 spread over many runs, [`audit`]).
+//! - [`worker_state`]: a Worker host's state objects, authenticated (HMAC-SHA256).
 //!
 //! # Safety argument
 //!
@@ -100,6 +104,7 @@
 //! A run that hits a safety stop ([`ErrorClass::Safety`]) mirrors nothing, and every later run
 //! hits it again: a fork, an alarm or an uncounted record needs a person.
 
+pub mod audit;
 pub mod config;
 #[cfg(feature = "native")]
 pub mod dir_mirror;
@@ -114,7 +119,9 @@ pub mod native;
 pub mod scan_state;
 pub mod seal;
 pub mod tokens;
+pub mod worker_state;
 
+pub use audit::{AuditBounds, AuditOutcome, AuditState, AuditStateError, AuditStep, audit_step};
 pub use config::{
     AuthorityEndpoint, ConfigError, LogConfig, Options, PublisherConfig, SecretToken,
 };
@@ -128,8 +135,8 @@ pub use log::MAX_CHECKPOINT_NOTE_LEN;
 pub use mirror::{HeadUpdate, Mirror, MirrorRefusal};
 pub use scan_state::{NoScanState, ScanStateEvent, ScanStateStore};
 pub use seal::{
-    FloorRecovery, MirrorReport, SealOutcome, SealSummary, check_mirror, seal_once,
-    seal_once_with_state,
+    FloorRecovery, MirrorReport, SealOutcome, SealSummary, check_mirror, check_mirror_with_state,
+    seal_once, seal_once_with_state,
 };
 pub use tokens::{
     AuthorityFailure, DroppedTokens, FetchedToken, TokenError, TokenSet, fetch_tokens, fit_budget,

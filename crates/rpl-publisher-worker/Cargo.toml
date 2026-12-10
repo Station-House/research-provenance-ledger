@@ -1,0 +1,57 @@
+[package]
+name = "rpl-publisher-worker"
+description = "The Research Provenance Ledger's seal publisher as a Cloudflare Cron Trigger Worker: rpl-publisher's core every P_seal, mirroring each seal to a GitHub repository in one atomic commit, with the seal scan's state and a safety latch in R2"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+readme = "README.md"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# **TEST-ONLY**: lets the GitHub API base be plain `http://` to a loopback host, so the local
+# end-to-end test (`scripts/e2e.sh`) can point the Worker at its fake GitHub. Only the `dev`
+# wrangler environment's build enables it; `build.rs` refuses it with any other `DEPLOY_ENV`, and
+# refuses a config that asks for a loopback API base without it.
+test-only-fake-github = []
+
+[build-dependencies]
+# build.rs validates the embedded config against the embedded genesis with the publisher's own
+# checks (`LogConfig::new`, `PublisherConfig::new`).
+rpl-publisher = { path = "../rpl-publisher", version = "0.2.1" }
+serde.workspace = true
+serde_json = "1.0"
+
+[dependencies]
+base64.workspace = true
+# `select` only: the backstop timeout on each fetch.
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+rpl-publisher = { path = "../rpl-publisher", version = "0.2.1" }
+rpl-tlog = { path = "../rpl-tlog", version = "0.5.0" }
+serde.workspace = true
+serde_json = "1.0"
+thiserror.workspace = true
+worker = "0.8.5"
+# Wipes the GitHub token (and the `Authorization` value built from it) from memory on drop.
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
+
+# The unit tests (a fake GitHub on loopback, `rpl-publisher`'s offline sequencer) and the
+# end-to-end test (`tests/e2e.rs`, ignored by default) run natively.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+reqwest = { version = "0.12", default-features = false }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "time"] }
+sha2.workspace = true
+# rpl-publisher's offline fixtures (its tests/common/mod.rs, included by path) and the TEST-ONLY
+# RFC 3161 tokens of rpl-tlog's fixture authorities (rpl-tlog's tests/common/tsa.rs).
+rand = "0.10"
+der = { version = "0.8.3", default-features = false, features = ["alloc", "oid"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8"] }
+x509-cert = { version = "0.3.1", default-features = false }
+
+[lints]
+workspace = true

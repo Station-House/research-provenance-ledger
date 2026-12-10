@@ -3,9 +3,10 @@
 //! for a checkpoint the mirror holds: the mirror's head `H` once the scan reaches it clean, `S`
 //! after a catch-up, `M` after it is mirrored; never past `H` after an error or an alarm. A
 //! saved head the log doesn't extend stops; a stale checkpoint behaves as without state; a
-//! tampered tile is a read fault, never a fork; and a state that is missing, undecodable,
+//! tampered tile is a read fault, never a fork; a state that is missing, undecodable,
 //! another log's, verifier's or policy's, above the mirror's head, or whose latest seal doesn't
-//! re-verify, means a scan from leaf 0. No network.
+//! re-verify, means a scan from leaf 0; and a store that can't be read stops the run
+//! (transient), never a scan from leaf 0. No network.
 
 mod common;
 
@@ -527,12 +528,7 @@ async fn the_floor_recovery_resumes_from_the_saved_state() {
 }
 
 /// A state that can't be used: the run scans from leaf 0, succeeds, and saves the right state.
-async fn discarded(
-    bytes: impl Fn(&World) -> Option<Vec<u8>>,
-    fresh_mirror: bool,
-    fail_load: bool,
-    reason: &str,
-) {
+async fn discarded(bytes: impl Fn(&World) -> Option<Vec<u8>>, fresh_mirror: bool, reason: &str) {
     let (world, mirror, store) = sealed_once().await;
     world.add_entries(3);
     if let Some(b) = bytes(&world) {
@@ -543,7 +539,6 @@ async fn discarded(
     } else {
         mirror
     };
-    store.fail_load.set(fail_load);
     world.tile_gets.borrow_mut().clear();
     let outcome = run_with_state(&world, &config(&world), &mirror, &store)
         .await
@@ -560,9 +555,7 @@ async fn discarded(
     );
     assert!(matches!(outcome, SealOutcome::Sealed { .. }), "{outcome:?}");
     assert!(bundle_indexes(&world.tile_gets.borrow()).contains(&0));
-    if !fail_load {
-        assert_saved_at(&world, &store, head_size(&mirror));
-    }
+    assert_saved_at(&world, &store, head_size(&mirror));
 }
 
 #[tokio::test]
@@ -570,17 +563,46 @@ async fn an_unusable_state_means_a_full_scan() {
     discarded(
         |_| Some(b"garbage".to_vec()),
         false,
-        false,
         "malformed seal scan state: magic",
     )
     .await;
-    discarded(
-        |_| None,
-        false,
-        true,
-        "couldn't be read: injected load failure",
-    )
-    .await;
+}
+
+/// A store that can't be read is no reason to scan from leaf 0 (which one Worker invocation may
+/// not finish on a large log): the run stops, transient, before anything is fetched, sent or
+/// written, and the next run, with the store readable again, resumes from it.
+#[tokio::test]
+async fn an_unreadable_state_stops_the_run_and_the_next_one_resumes() {
+    let (world, mirror, store) = sealed_once().await;
+    world.add_entries(3);
+    let before = store.bytes.borrow().clone();
+    let (tsa, publishes) = (world.tsa_posts.get(), mirror.publishes.get());
+    store.fail_load.set(true);
+    world.tile_gets.borrow_mut().clear();
+    let err = run_with_state(&world, &config(&world), &mirror, &store)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, PublishError::ScanStateUnreadable(e) if e.contains("injected load failure")),
+        "{err}"
+    );
+    assert_eq!(err.class(), ErrorClass::Transient);
+    assert_eq!(err.class().exit_code(), 2);
+    assert!(world.tile_gets.borrow().is_empty(), "no tile read");
+    assert_eq!(world.tsa_posts.get(), tsa, "no authority asked");
+    assert_eq!(mirror.publishes.get(), publishes, "nothing mirrored");
+    assert_eq!(*store.bytes.borrow(), before, "the state is left as it was");
+    assert!(store.take_events().is_empty(), "nothing discarded");
+
+    store.fail_load.set(false);
+    let outcome = run_with_state(&world, &config(&world), &mirror, &store)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SealOutcome::Sealed { .. }), "{outcome:?}");
+    assert!(
+        matches!(store.take_events()[0], ScanStateEvent::Resumed { .. }),
+        "resumed, not a full scan"
+    );
 }
 
 /// Decision (a): a state is only for a checkpoint the mirror holds. One above the mirror's head,
@@ -591,11 +613,10 @@ async fn a_state_the_mirror_does_not_hold_means_a_full_scan() {
     discarded(
         |w| Some(full_state(w, w.checkpoint().size).to_bytes()),
         false,
-        false,
         "is above the mirror's head",
     )
     .await;
-    discarded(|_| None, true, false, "the mirror holds no checkpoint").await;
+    discarded(|_| None, true, "the mirror holds no checkpoint").await;
 }
 
 #[tokio::test]
@@ -622,7 +643,7 @@ async fn a_state_of_another_log_verifier_or_policy_means_a_full_scan() {
         (other_policy, "it was reached under another policy"),
     ] {
         SealScanState::from_bytes(&bytes).unwrap();
-        discarded(move |_| Some(bytes.clone()), false, false, reason).await;
+        discarded(move |_| Some(bytes.clone()), false, reason).await;
     }
 }
 
