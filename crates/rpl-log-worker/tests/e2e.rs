@@ -14,8 +14,13 @@
 //! `scripts/e2e.sh` runs it): the test mints its own TEST-ONLY tokens with their committed
 //! keys.
 //!
+//! The lost-seal checks need the **TEST-ONLY** hooks: a Worker built with the `test-only-hooks`
+//! feature (the `dev` environment's build) from a config that asks for them (`scripts/e2e.sh`
+//! builds it with `RPL_CONFIG_FILE=.dev/config.json`, a copy of `config.dev.json` with
+//! `test_only_hooks` on).
+//!
 //! `RPL_GENESIS_FILE` is relative to this crate (as in `build.rs`); `P_mmd` and the size limit
-//! come from `config.dev.json`. The log must be fresh only in that the test's own entries are
+//! come from `config.dev.json` (the same in `.dev/config.json`). The log must be fresh only in that the test's own entries are
 //! new (it submits random-salted entries), so reruns against the same state also pass.
 
 #![cfg(not(target_arch = "wasm32"))]
@@ -519,8 +524,8 @@ impl Ctx {
         self.post_to("seal/nudge", Vec::new(), token).await
     }
 
-    /// **TEST-ONLY** (`config.dev.json`'s `test_only_hooks`, with the TEST-ONLY dev genesis): a
-    /// seal whose record the Sequencer drops after the floor write.
+    /// **TEST-ONLY** (the `test-only-hooks` feature, `.dev/config.json`'s `test_only_hooks` and
+    /// the TEST-ONLY dev genesis): a seal whose record the Sequencer drops after the floor write.
     async fn lose_seal(&self, body: Vec<u8>) -> reqwest::Response {
         self.client
             .post(format!("{}/seal", self.base))

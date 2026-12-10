@@ -19,12 +19,14 @@ use tlog_entry::{PendingLogEntry as _, PendingLogEntryBlob, TlogTilesPendingLogE
 #[allow(clippy::wildcard_imports)]
 use worker::*;
 
+#[cfg(any(test, feature = "test-only-hooks"))]
+use crate::seal::TEST_ONLY_DROP_RECORD_HEADER;
 use crate::{
     CONFIG, RplLogEntry, RplSequenceMetadata,
     batch_writer::{BatchStore, Round, write_receipt_batch},
     seal::{
         Appender, Detach, FloorStore, Refusal, SEAL_ENDPOINT, SEAL_FLOOR_KEY, SEAL_NUDGE_ENDPOINT,
-        SealGate, SealOutcome, Sealer, TEST_ONLY_DROP_RECORD_HEADER, Task, parse_floor,
+        SealGate, SealOutcome, Sealer, Task, parse_floor,
     },
     signer::{RplCheckpointSource, RplSigner, build_signer},
 };
@@ -122,7 +124,6 @@ impl Running {
         &'a self,
         floor: &'a DoFloor<'a>,
         appender: &'a PoolAppender,
-        test_only_drop_record: bool,
     ) -> Sealer<'a, R2Store, DoFloor<'a>, PoolAppender, SpawnLocal, crate::signer::Rng> {
         Sealer {
             gate: &self.gate,
@@ -133,24 +134,30 @@ impl Running {
             signer: &self.signer,
             policy: &self.policy,
             max_entry_size: usize::try_from(CONFIG.max_entry_size).unwrap_or(usize::MAX),
-            test_only_drop_record,
+            #[cfg(any(test, feature = "test-only-hooks"))]
+            test_only_drop_record: false,
         }
     }
 
     /// `/seal`, inside the Durable Object: one at a time, floor first ([`crate::seal`]).
     async fn seal(&self, mut req: Request) -> Result<Response> {
-        // TEST-ONLY: honoured only when `crate::test_only_hooks` holds (the dev configuration's
-        // flag and a genesis pinning only TEST-ONLY authorities); the frontend forwards the
-        // header only then, and it is checked again here.
+        // TEST-ONLY (compiled only with the `test-only-hooks` feature): honoured only when
+        // `crate::test_only_hooks` holds (the configuration's flag and a genesis pinning only
+        // TEST-ONLY authorities); the frontend forwards the header only then, and it is checked
+        // again here.
+        #[cfg(any(test, feature = "test-only-hooks"))]
         let test_only_drop_record = crate::test_only_hooks()
             && req.headers().get(TEST_ONLY_DROP_RECORD_HEADER)?.as_deref() == Some("1");
         let body = req.bytes().await?;
         let floor = DoFloor(&self.storage);
         let appender = PoolAppender(Rc::clone(&self.seq));
-        let result = self
-            .sealer(&floor, &appender, test_only_drop_record)
-            .seal(&body)
-            .await;
+        let sealer = self.sealer(&floor, &appender);
+        #[cfg(any(test, feature = "test-only-hooks"))]
+        let sealer = Sealer {
+            test_only_drop_record,
+            ..sealer
+        };
+        let result = sealer.seal(&body).await;
         respond("seal record", result)
     }
 
@@ -158,7 +165,7 @@ impl Running {
     async fn nudge(&self) -> Result<Response> {
         let floor = DoFloor(&self.storage);
         let appender = PoolAppender(Rc::clone(&self.seq));
-        let result = self.sealer(&floor, &appender, false).nudge().await;
+        let result = self.sealer(&floor, &appender).nudge().await;
         respond("seal nudge", result)
     }
 }

@@ -5,7 +5,10 @@
 #    dev genesis pins the TEST-ONLY fixture authorities of rpl-tlog's tests
 #    (--test-only-tsa-dir), so the test can mint its own TEST-ONLY tokens for `POST /seal`;
 # 2. `wrangler -e dev dev` with local state in a new temporary directory, built against the
-#    dev genesis (RPL_GENESIS_FILE=.dev/genesis.bin);
+#    dev genesis (RPL_GENESIS_FILE=.dev/genesis.bin) and `.dev/config.json`, a copy of
+#    config.dev.json that asks for the TEST-ONLY hooks (RPL_CONFIG_FILE, for wrangler only; the
+#    dev environment's build has the `test-only-hooks` feature, and build.rs refuses that config
+#    without it);
 # 3. waits until it answers, runs `cargo test -p rpl-log-worker --test e2e -- --ignored`, then
 #    the seal publisher's end-to-end test against the same Worker
 #    (`cargo test -p rpl-publisher --features native --test e2e -- --ignored`: the
@@ -51,10 +54,18 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 export RPL_GENESIS_FILE=.dev/genesis.bin
+# TEST-ONLY: the dev config with the hooks on (the committed config.dev.json leaves them off),
+# for wrangler's build only (RPL_CONFIG_FILE below): the native `cargo test` builds below have no
+# `test-only-hooks` feature, and build.rs would rightly refuse this config for them.
+sed 's/"test_only_hooks": false/"test_only_hooks": true/' config.dev.json >.dev/config.json
+grep -q '"test_only_hooks": true' .dev/config.json || {
+    echo "could not turn the TEST-ONLY hooks on in .dev/config.json"
+    exit 1
+}
 export WRANGLER_SEND_METRICS=false
 set -m
-npx wrangler -e dev dev --port "$port" --persist-to "$state/state" --no-live-reload \
-    >"$log" 2>&1 &
+RPL_CONFIG_FILE=.dev/config.json npx wrangler -e dev dev --port "$port" \
+    --persist-to "$state/state" --no-live-reload >"$log" 2>&1 &
 wrangler_pid=$!
 set +m
 

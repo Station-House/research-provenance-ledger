@@ -13,6 +13,13 @@ readme = "README.md"
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+# **TEST-ONLY** fault injection for the local end-to-end test (`scripts/e2e.sh`): compiles in the
+# hook that `config.*.json`'s `test_only_hooks` turns on (see `src/lib.rs`). Never in a release
+# build: only the `dev` wrangler environment's build enables it, and `build.rs` refuses a
+# config that asks for the hooks without it.
+test-only-hooks = []
+
 [build-dependencies]
 # build.rs validates the per-environment config and genesis it embeds.
 rpl-tlog = { path = "../rpl-tlog", version = "0.4.2" }

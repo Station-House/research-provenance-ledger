@@ -287,7 +287,7 @@ field). The values in `config.dev.json` are **development values only**:
 | `batch_timeout_millis` | Azul's batcher timeout | `100` |
 | `clean_interval_secs` | Cleaner period | `60` |
 | `location_hint` | DO location hint | `null` |
-| `test_only_hooks` | **TEST-ONLY** hooks for `scripts/e2e.sh` (default `false`). They take effect only if the embedded genesis also pins nothing but TEST-ONLY authorities (`test-only-tsa-…`, as `rpl-ops dev-setup --test-only-tsa-dir` writes): `POST /seal` with `rpl-test-only-drop-seal-record: 1` then moves the floor and drops the record, as a crash before its round would. A real log's genesis names real authorities, so they stay off | `true` |
+| `test_only_hooks` | **TEST-ONLY** hooks for `scripts/e2e.sh` (default `false`). The hook code exists only in a build with the `test-only-hooks` cargo feature (only the `dev` wrangler environment's build enables it), and `build.rs` refuses a config that sets this without it. They take effect only if the embedded genesis also pins nothing but TEST-ONLY authorities (`test-only-tsa-…`, as `rpl-ops dev-setup --test-only-tsa-dir` writes): `POST /seal` with `rpl-test-only-drop-seal-record: 1` then moves the floor and drops the record, as a crash before its round would. A real log's genesis names real authorities, so they stay off. `scripts/e2e.sh` builds with `.dev/config.json`, a copy of this file with the hooks on | `false` |
 
 Not configurable: deduplication is always on; Azul's pool limit (2500 entries per round) is a
 constant of `generic_log_worker`.
@@ -313,8 +313,9 @@ RPL_GENESIS_FILE=.dev/genesis.bin npx wrangler -e dev dev       # local only (Mi
 ./scripts/e2e.sh                                                # the end-to-end test
 ```
 
-- **Genesis selection.** `build.rs` embeds `RPL_GENESIS_FILE` if set (relative to this crate),
-  else `genesis.<DEPLOY_ENV>.bin`. The committed `genesis.dev.bin` (from `genesis.dev.json`) is a
+- **Config and genesis selection.** `build.rs` embeds `RPL_CONFIG_FILE` if set (relative to
+  this crate), else `config.<DEPLOY_ENV>.json`, and `RPL_GENESIS_FILE` if set, else
+  `genesis.<DEPLOY_ENV>.bin`. The committed `genesis.dev.bin` (from `genesis.dev.json`) is a
   **build-only** genesis: nobody holds its log key, so a Worker built from it refuses to sign; it
   exists so the workspace builds and lints without a local setup. `rpl-ops dev-setup` writes a
   fresh key and matching genesis to `.dev/` and `.dev.vars`, all gitignored. The dev genesis is in

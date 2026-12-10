@@ -107,7 +107,9 @@ pub(crate) const SEAL_ENDPOINT: &str = "/rpl_seal";
 pub(crate) const SEAL_NUDGE_ENDPOINT: &str = "/rpl_seal_nudge";
 
 /// **TEST-ONLY.** The request header that, with `crate::test_only_hooks`, makes `/seal` drop
-/// its record after the floor write ([`Sealer::test_only_drop_record`]). Ignored otherwise.
+/// its record after the floor write ([`Sealer::test_only_drop_record`]). Ignored otherwise; only
+/// in a build with the `test-only-hooks` feature (or unit tests).
+#[cfg(any(test, feature = "test-only-hooks"))]
 pub(crate) const TEST_ONLY_DROP_RECORD_HEADER: &str = "rpl-test-only-drop-seal-record";
 
 /// The Durable Object storage key of the seal floor (a decimal string).
@@ -345,7 +347,9 @@ pub(crate) struct Sealer<'a, S, F, A, D, R> {
     pub max_entry_size: usize,
     /// **TEST-ONLY** (the dev configuration's `test_only_hooks`, with a TEST-ONLY genesis, and a
     /// request header; see `crate::test_only_hooks`): after the floor write, drop the record
-    /// instead of appending it, as a crash before its round would. Always `false` otherwise.
+    /// instead of appending it, as a crash before its round would. Always `false` otherwise;
+    /// only in a build with the `test-only-hooks` feature (or unit tests).
+    #[cfg(any(test, feature = "test-only-hooks"))]
     pub test_only_drop_record: bool,
 }
 
@@ -391,6 +395,14 @@ impl<S: BatchStore, F: FloorStore, A: Appender, D: Detach, R: CryptoRng> Sealer<
             .map_err(|e| refuse(500, e))?
             .unwrap_or(0);
         let head = current_head(self.store, self.policy).await?;
+        // A stuck floor is at least 1 (`/seal` refuses size 0) and the log is at it. No floor
+        // yet (0) or an empty log is nothing to unstick: no `rpl-seal-nudge/v1\n0\n`, ever.
+        if current == 0 {
+            return Err(refuse(409, "no seal floor is set: no nudge needed"));
+        }
+        if head.size == 0 {
+            return Err(refuse(409, "the log is empty: no nudge needed"));
+        }
         if head.size > current {
             return Err(refuse(
                 409,
@@ -449,6 +461,7 @@ impl<S: BatchStore, F: FloorStore, A: Appender, D: Detach, R: CryptoRng> Sealer<
             signer,
             policy,
             max_entry_size,
+            #[cfg(any(test, feature = "test-only-hooks"))]
             test_only_drop_record,
         } = *self;
         if policy.bootstrap() != BootstrapPhase::TimestampAuthority {
@@ -513,6 +526,7 @@ impl<S: BatchStore, F: FloorStore, A: Appender, D: Detach, R: CryptoRng> Sealer<
                 format!("writing the seal floor failed, nothing appended: {e}"),
             )
         })?;
+        #[cfg(any(test, feature = "test-only-hooks"))]
         if test_only_drop_record {
             // TEST-ONLY: the floor moved and the record is lost, as after a crash before its
             // round (an idle log is then stuck at the floor until a nudge).
@@ -1391,6 +1405,31 @@ mod tests {
         let r = block_on(g.sealer(5).nudge()).unwrap_err();
         assert_eq!(r.status, 413);
         assert_eq!(*g.appended.borrow(), Vec::<Vec<u8>>::new());
+    }
+
+    /// N2: no floor set (or a floor of 0) or an empty log: nothing to unstick, never a nudge for
+    /// floor 0, nothing appended, the floor untouched.
+    #[test]
+    fn a_nudge_is_refused_without_a_floor_or_on_an_empty_log() {
+        let f = Fake::new(BootstrapPhase::TimestampAuthority);
+        // An empty log (a size-0 checkpoint), as before the genesis is sequenced.
+        let empty = rpl_tlog::memlog::MemLog::new(f.policy.origin());
+        let note = f.signer.sign_checkpoint(&empty.checkpoint()).unwrap();
+        f.objects.borrow_mut().insert("checkpoint".into(), note);
+        for floor in [None, Some("0"), Some("5")] {
+            *f.floor.borrow_mut() = floor.map(str::to_owned);
+            let r = f.nudge().unwrap_err();
+            assert_eq!((r.status, r.floor), (409, None), "{floor:?}");
+            assert!(r.message.contains("no nudge needed"), "{}", r.message);
+            assert_eq!(f.appended.borrow().len(), 0, "{floor:?}");
+            assert_eq!(*f.floor.borrow(), floor.map(str::to_owned));
+        }
+        // No floor yet, on a non-empty log: refused for the floor, not for the size.
+        let g = Fake::new(BootstrapPhase::TimestampAuthority);
+        let r = g.nudge().unwrap_err();
+        assert_eq!(r.status, 409);
+        assert!(r.message.contains("no seal floor"), "{}", r.message);
+        assert_eq!(g.appended.borrow().len(), 0);
     }
 
     /// The gate: two concurrent nudges, one runs.

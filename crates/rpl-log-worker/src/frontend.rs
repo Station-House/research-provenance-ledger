@@ -34,13 +34,15 @@ use tower_service::Service as _;
 use worker::*;
 use zeroize::Zeroizing;
 
+#[cfg(any(test, feature = "test-only-hooks"))]
+use crate::seal::TEST_ONLY_DROP_RECORD_HEADER;
 use crate::{
     CONFIG, GENESIS, RplSequenceMetadata,
     batch::{
         BATCH_KEY_PREFIX, BatchObject, ListFrom, ListPage, batch_key, find_batch_start,
         parse_batch_key,
     },
-    seal::{SEAL_ENDPOINT, SEAL_NUDGE_ENDPOINT, SealOutcome, TEST_ONLY_DROP_RECORD_HEADER},
+    seal::{SEAL_ENDPOINT, SEAL_NUDGE_ENDPOINT, SealOutcome},
 };
 
 /// The Worker secret holding the interim submission token.
@@ -300,12 +302,19 @@ async fn seal(State(env): State<Env>, headers: HeaderMap, body: Body) -> AxumRes
             "the seal request must be 1 to 65535 bytes\n",
         );
     };
-    // TEST-ONLY: forwarded only when the hooks are on (`crate::test_only_hooks`).
-    let drop_record = crate::test_only_hooks()
+    let do_headers = Headers::new();
+    // TEST-ONLY (compiled only with the `test-only-hooks` feature): forwarded only when the
+    // hooks are on (`crate::test_only_hooks`).
+    #[cfg(any(test, feature = "test-only-hooks"))]
+    if crate::test_only_hooks()
         && headers
             .get(TEST_ONLY_DROP_RECORD_HEADER)
-            .is_some_and(|v| v.as_bytes() == b"1");
-    match seal_and_receipt(&env, SEAL_ENDPOINT, Some(data.to_vec()), drop_record).await {
+            .is_some_and(|v| v.as_bytes() == b"1")
+        && let Err(e) = do_headers.set(TEST_ONLY_DROP_RECORD_HEADER, "1")
+    {
+        return internal(e);
+    }
+    match seal_and_receipt(&env, SEAL_ENDPOINT, Some(data.to_vec()), do_headers).await {
         Ok(resp) => resp,
         Err(e) => internal(e),
     }
@@ -325,20 +334,20 @@ async fn seal_nudge(State(env): State<Env>, headers: HeaderMap) -> AxumResponse 
     if !authorized_by(&env, &headers, SEAL_TOKEN_SECRET) {
         return unauthorized();
     }
-    match seal_and_receipt(&env, SEAL_NUDGE_ENDPOINT, None, false).await {
+    match seal_and_receipt(&env, SEAL_NUDGE_ENDPOINT, None, Headers::new()).await {
         Ok(resp) => resp,
         Err(e) => internal(e),
     }
 }
 
-/// Forwards a seal (`body`) or a nudge to the Sequencer Durable Object's `endpoint`, and answers
-/// with the appended entry's receipt, or the refusal (its status, message and, on a floor
-/// refusal, the `rpl-seal-floor` header).
+/// Forwards a seal (`body`) or a nudge to the Sequencer Durable Object's `endpoint`, with
+/// `do_headers`, and answers with the appended entry's receipt, or the refusal (its status,
+/// message and, on a floor refusal, the `rpl-seal-floor` header).
 async fn seal_and_receipt(
     env: &Env,
     endpoint: &str,
     body: Option<Vec<u8>>,
-    test_only_drop_record: bool,
+    do_headers: Headers,
 ) -> Result<AxumResponse> {
     let stub = get_durable_object_stub(
         env,
@@ -347,10 +356,6 @@ async fn seal_and_receipt(
         generic_log_worker::SEQUENCER_BINDING,
         CONFIG.location_hint.as_deref(),
     )?;
-    let do_headers = Headers::new();
-    if test_only_drop_record {
-        do_headers.set(TEST_ONLY_DROP_RECORD_HEADER, "1")?;
-    }
     let req = Request::new_with_init(
         &format!("http://fake_url.com{endpoint}"),
         &RequestInit {
