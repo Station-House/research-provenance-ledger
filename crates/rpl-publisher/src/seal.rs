@@ -1,10 +1,12 @@
 //! One publisher run ([`seal_once`]) and the mirror's re-verification ([`check_mirror`]).
 
 use rpl_tlog::{
-    Checkpoint, CosignedCheckpoint, Hash, LeafIndex, Receipt, SealAttestedCheckpoint, SealRecord,
-    SealRequest, SealScanner, checkpoint_time, latest_time, record_hash,
+    Checkpoint, CosignedCheckpoint, Hash, LeafIndex, Receipt, SealAttestedCheckpoint, SealError,
+    SealRecord, SealRequest, SealScanState, SealScanner, WitnessPolicy, checkpoint_time,
+    latest_time, record_hash,
+    scan_state::scan_state_verifier,
     seal::{is_reserved_entry, token_hash},
-    tiles::{TileSet, inclusion_tiles},
+    tiles::{TileSet, consistency_tiles, inclusion_tiles},
 };
 
 use crate::{
@@ -13,6 +15,7 @@ use crate::{
     io::{Clock, Entropy, Http},
     log::{LogClient, tile_error},
     mirror::{HeadUpdate, Mirror, MirrorRefusal},
+    scan_state::{NoScanState, ScanStateEvent, ScanStateStore},
     tokens::{TokenSet, fetch_tokens},
 };
 
@@ -182,7 +185,11 @@ async fn publish<M: Mirror>(
 ///    ([`PublishError::TileRead`]) and nothing is mirrored. The same holds for every tile read
 ///    below (steps 3 and 7, the floor recovery);
 /// 3. scans every entry of `S` from leaf 0 ([`SealScanner`]; any alarm stops the run) and finds
-///    the latest counted seal `C` (size `s`, record index `i`);
+///    the latest counted seal `C` (size `s`, record index `i`); with a saved scan state
+///    ([`seal_once_with_state`]) the scan resumes from it instead, reading only the entries
+///    after its head, exactly as strictly. Either way, all from `S`'s tiles, the scan stops at
+///    `H` on the way: there its state is that of a complete, clean scan of `H`, which
+///    [`seal_once_with_state`] saves;
 /// 4. if the mirror doesn't cover `C`'s record (`size(H) ≤ i`), mirrors `S` (which covers it;
 ///    every check of step 7 has already passed for `S`): a run that stopped after appending a
 ///    record is completed here;
@@ -195,7 +202,8 @@ async fn publish<M: Mirror>(
 ///    the run, except a floor refusal (below); checks the receipt (it opens under the genesis,
 ///    and its index `i'` is at least `size(S)`);
 /// 7. polls `GET /checkpoint` (bounded) until it covers `i'`: `M`; checks that `M` extends `H`
-///    and `S`; scans every entry of `M` from leaf 0 (no alarm allowed), and requires the entry
+///    and `S`; scans `M`, resuming the scan of `S` with the proof from `S` to `M` (the same
+///    verdicts as a scan of `M` from leaf 0; no alarm allowed), and requires the entry
 ///    at `i'` to hash to the receipt's entry hash, to be a seal record of exactly `S` with the
 ///    tokens sent, and to be **counted**;
 /// 8. only then mirrors `M` over `H`.
@@ -216,9 +224,10 @@ async fn publish<M: Mirror>(
 ///    `M`), within this run, so the entries `S` covered are sealed before their merge deadlines
 ///    rather than a `P_seal` later. A second refusal stops the run ([`PublishError::SealRefused`]).
 ///
-/// The scan is redone from leaf 0 on every run (no scanner state is kept between runs): the
-/// cost is reading every entry bundle of the log (about `size / 256` requests and the log's
-/// bytes) once per run, with the tiles shared between the scans of `S` and `M`.
+/// `seal_once` keeps no state between runs ([`NoScanState`]): the scan of `S` reads every entry
+/// bundle of the log (about `size / 256` requests and the log's bytes) once per run, and the
+/// scan of `M` only the entries after `S`. [`seal_once_with_state`] keeps the scan's progress in
+/// a [`ScanStateStore`], so a run reads only the entries appended since the last.
 ///
 /// # Errors
 ///
@@ -228,6 +237,46 @@ pub async fn seal_once<H: Http, M: Mirror, C: Clock, E: Entropy>(
     config: &PublisherConfig,
     http: &H,
     mirror: &M,
+    clock: &C,
+    entropy: &E,
+) -> Result<SealOutcome, PublishError> {
+    seal_once_with_state(config, http, mirror, &NoScanState, clock, entropy).await
+}
+
+/// [`seal_once`], keeping the seal scan's progress in `store` between runs (see
+/// [`crate::scan_state`] for what is saved, when, and what a bad state costs).
+///
+/// A state is saved **only for a checkpoint the mirror holds**, from a complete scan of it
+/// with no alarm, and never for anything past the part of the run that went wrong:
+///
+/// - at the mirror's head `H`, once step 3's scan has reached it with no alarm (and the latest
+///   counted seal is known), before any token is fetched: a later error or alarm in the run
+///   leaves the state at `H`;
+/// - at `S`, once step 4 has mirrored it (a catch-up);
+/// - at `M`, once step 8 has mirrored it; a mirror failure there leaves the state at `H`.
+///
+/// With an empty mirror nothing is saved until the first checkpoint is mirrored. An unchanged
+/// state isn't written again, and a failed save is reported through
+/// [`ScanStateStore::event`], not returned.
+///
+/// Step 3 resumes from the saved state if it decodes, is this log's, this verifier's and this
+/// policy's ([`rpl_tlog::WitnessPolicy::policy_digest`]), and its head is at most `H`'s size:
+/// it proves that `S` extends the saved head from `S`'s tiles (else
+/// [`PublishError::ScanStateFork`], a safety stop; a tile that doesn't authenticate is
+/// [`PublishError::TileRead`]), reads only the entries after it, and re-verifies the latest
+/// counted seal from its entry if it counted before (if that fails, the state is discarded and
+/// the scan starts from leaf 0). Otherwise step 3 scans from leaf 0. Since the saved head is at
+/// most `H`, which `S` must extend anyway (step 2), a stale `GET /checkpoint` behaves as
+/// without state.
+///
+/// # Errors
+///
+/// As [`seal_once`], and [`PublishError::ScanStateFork`].
+pub async fn seal_once_with_state<H: Http, M: Mirror, S: ScanStateStore, C: Clock, E: Entropy>(
+    config: &PublisherConfig,
+    http: &H,
+    mirror: &M,
+    store: &S,
     clock: &C,
     entropy: &E,
 ) -> Result<SealOutcome, PublishError> {
@@ -246,10 +295,28 @@ pub async fn seal_once<H: Http, M: Mirror, C: Clock, E: Entropy>(
     } else {
         false
     };
+    let loaded = load_state(
+        config.log().policy(),
+        store,
+        head.as_ref().map(CosignedCheckpoint::checkpoint),
+    )
+    .await;
+    let (base, saved) = match loaded {
+        Some((state, bytes)) => (
+            Some(Base {
+                state,
+                latest: Latest::Unknown,
+                from_store: true,
+            }),
+            Some(bytes),
+        ),
+        None => (None, None),
+    };
     let mut run = Run {
         config,
         http,
         mirror,
+        store,
         clock,
         entropy,
         log: LogClient::new(config.log(), config.options(), http, clock),
@@ -257,25 +324,84 @@ pub async fn seal_once<H: Http, M: Mirror, C: Clock, E: Entropy>(
         head,
         caught_up: None,
         head_repaired,
+        base,
+        saved,
     };
-    let s = run.log.checkpoint().await?;
-    match run.attempt(s, None).await? {
-        Attempt::Done(outcome) => Ok(*outcome),
-        Attempt::Floor { floor, refused, .. } => {
-            let (next, recovery) = run.recover(&refused, floor).await?;
-            match run.attempt(next, Some(recovery)).await? {
-                Attempt::Done(outcome) => Ok(*outcome),
-                Attempt::Floor { error, .. } => Err(error),
-            }
-        }
-    }
+    run.run().await
 }
 
-/// One run's state: the I/O, the tiles fetched so far, and the mirror's head as it moves.
-struct Run<'a, H, M, C, E> {
+/// The saved state from `store`, with its bytes, if it decodes, is this log's, this verifier's
+/// and this policy's, and its head is at most the mirror's head `mirrored` (a state is saved
+/// only for a checkpoint the mirror holds); otherwise `None`, reported through
+/// [`ScanStateStore::event`].
+async fn load_state<S: ScanStateStore>(
+    policy: &WitnessPolicy,
+    store: &S,
+    mirrored: Option<&Checkpoint>,
+) -> Option<(SealScanState, Vec<u8>)> {
+    let discard = |reason: String| {
+        store.event(&ScanStateEvent::Discarded { reason });
+        None
+    };
+    let bytes = match store.load().await {
+        Ok(Some(b)) => b,
+        Ok(None) => return discard("nothing saved".into()),
+        Err(e) => return discard(format!("it couldn't be read: {e}")),
+    };
+    let state = match SealScanState::from_bytes(&bytes) {
+        Ok(s) => s,
+        Err(e) => return discard(e.to_string()),
+    };
+    if state.binding() != policy.binding() {
+        return discard("it is another log's".into());
+    }
+    if state.verifier() != scan_state_verifier() {
+        return discard(format!("it was reached by {}", state.verifier()));
+    }
+    if state.policy() != policy.policy_digest() {
+        return discard("it was reached under another policy".into());
+    }
+    match mirrored {
+        None => return discard("the mirror holds no checkpoint".into()),
+        Some(h) if state.head().size > h.size => {
+            return discard(format!(
+                "its head (size {}) is above the mirror's head (size {})",
+                state.head().size,
+                h.size
+            ));
+        }
+        Some(_) => {}
+    }
+    Some((state, bytes))
+}
+
+/// The latest counted seal at a [`Base`]'s head.
+#[derive(Clone)]
+enum Latest {
+    /// Not known yet: the state was loaded, and the seal is re-verified from its entry
+    /// ([`Run::latest_seal`]).
+    Unknown,
+    /// Known from this run's own scan (`None`: no seal yet).
+    Known(Option<SealSummary>),
+}
+
+/// A complete scan with no alarm of a checkpoint the mirror holds (the mirror's head, or at
+/// most it for a loaded state), which the scan of `S` resumes from.
+#[derive(Clone)]
+struct Base {
+    state: SealScanState,
+    latest: Latest,
+    /// Loaded from the store (not yet trusted), rather than reached in this run.
+    from_store: bool,
+}
+
+/// One run's state: the I/O, the tiles fetched so far, the mirror's head as it moves, the scan
+/// to resume from, and what the store holds.
+struct Run<'a, H, M, S, C, E> {
     config: &'a PublisherConfig,
     http: &'a H,
     mirror: &'a M,
+    store: &'a S,
     clock: &'a C,
     entropy: &'a E,
     log: LogClient<'a, H, C>,
@@ -283,6 +409,10 @@ struct Run<'a, H, M, C, E> {
     head: Option<CosignedCheckpoint>,
     caught_up: Option<Checkpoint>,
     head_repaired: bool,
+    /// The scan the scan of `S` resumes from: loaded, or this run's of the mirror's head.
+    base: Option<Base>,
+    /// The bytes the store holds, as loaded or last saved (an unchanged state isn't saved again).
+    saved: Option<Vec<u8>>,
 }
 
 /// How one sealing attempt ended.
@@ -297,7 +427,233 @@ enum Attempt {
     },
 }
 
-impl<H: Http, M: Mirror, C: Clock, E: Entropy> Run<'_, H, M, C, E> {
+impl<'a, H: Http, M: Mirror, S: ScanStateStore, C: Clock, E: Entropy> Run<'a, H, M, S, C, E> {
+    /// Steps 2 to 8 of [`seal_once`], with the floor recovery.
+    async fn run(&mut self) -> Result<SealOutcome, PublishError> {
+        let s = self.log.checkpoint().await?;
+        match self.attempt(s, None).await? {
+            Attempt::Done(outcome) => Ok(*outcome),
+            Attempt::Floor { floor, refused, .. } => {
+                let (next, recovery) = self.recover(&refused, floor).await?;
+                match self.attempt(next, Some(recovery)).await? {
+                    Attempt::Done(outcome) => Ok(*outcome),
+                    Attempt::Floor { error, .. } => Err(error),
+                }
+            }
+        }
+    }
+
+    /// `state`, of the checkpoint the mirror's head now is (a complete scan with no alarm whose
+    /// latest counted seal is `latest`), becomes the base to resume from, and is saved.
+    async fn mirrored_scan(&mut self, state: SealScanState, latest: Option<SealSummary>) {
+        self.persist(&state).await;
+        self.base = Some(Base {
+            state,
+            latest: Latest::Known(latest),
+            from_store: false,
+        });
+    }
+
+    /// Saves `state` unless the store already holds it. A failure is reported, not returned.
+    async fn persist(&mut self, state: &SealScanState) {
+        let bytes = state.to_bytes();
+        if self.saved.as_ref() == Some(&bytes) {
+            return;
+        }
+        match self.store.save(&bytes).await {
+            Ok(()) => {
+                self.store.event(&ScanStateEvent::Saved {
+                    size: state.head().size,
+                });
+                self.saved = Some(bytes);
+            }
+            Err(e) => self.store.event(&ScanStateEvent::SaveFailed {
+                error: e.to_string(),
+            }),
+        }
+    }
+
+    /// Step 3: the scan of `s` (with no alarm) and the latest counted seal, resumed from
+    /// [`Run::base`] if there is one. `proof_h_s` is the proof from the mirror's head to `s`
+    /// (step 2). A loaded state that fails ([`Run::latest_seal`]) is discarded and the scan
+    /// restarts from leaf 0; a log that doesn't extend it is a safety stop.
+    async fn scan_s(
+        &mut self,
+        s: &CosignedCheckpoint,
+        proof_h_s: &[Hash],
+    ) -> Result<(SealScanner<'a>, Option<SealSummary>), PublishError> {
+        let s_cp = s.checkpoint();
+        if let Some(base) = self.base.clone() {
+            let saved = base.state.head();
+            let fork = || PublishError::ScanStateFork {
+                saved: Box::new(saved.clone()),
+                served: Box::new(s_cp.clone()),
+            };
+            let proof = if self.head.as_ref().map(CosignedCheckpoint::checkpoint) == Some(saved) {
+                proof_h_s.to_vec()
+            } else {
+                // From `S`'s tiles, each authenticated against its signed root: a tile that
+                // doesn't authenticate is `TileRead`, never a fork.
+                match self.log.prove_extends(saved, s_cp, &mut self.tiles).await {
+                    Ok(p) => p,
+                    Err(PublishError::Rollback { .. } | PublishError::Inconsistent { .. }) => {
+                        return Err(fork());
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            let scan = SealScanner::resume(self.log.policy(), &base.state, s, &proof).map_err(
+                |e| match e {
+                    SealError::ResumeInconsistent { .. } => fork(),
+                    e => PublishError::Scan(e),
+                },
+            )?;
+            let resumed = base.from_store.then_some(saved.size);
+            match self
+                .scan_through(scan, s_cp, proof_h_s, base.latest, resumed)
+                .await?
+            {
+                Ok(done) => return Ok(done),
+                Err(reason) => {
+                    self.store.event(&ScanStateEvent::Discarded { reason });
+                    self.base = None;
+                }
+            }
+        }
+        let scan = SealScanner::new(self.log.policy(), s).map_err(PublishError::Scan)?;
+        self.scan_through(scan, s_cp, proof_h_s, Latest::Known(None), None)
+            .await?
+            .map_err(PublishError::ScanFailed)
+    }
+
+    /// Reads `scan` on to `S` (its trusted checkpoint) with no alarm, stopping on the way at the
+    /// mirror's head `H` (which `S` extends by `proof_h_s`): there, once the latest counted seal
+    /// is known (`latest` at the scan's start, re-verified from its entry if unknown), the state
+    /// at `H` is saved, since `H` is mirrored and its scan complete and clean. `resumed` is the
+    /// loaded state's head, reported once the state is trusted. The inner `Err` says why a
+    /// loaded state can't be trusted.
+    async fn scan_through(
+        &mut self,
+        mut scan: SealScanner<'a>,
+        s_cp: &Checkpoint,
+        proof_h_s: &[Hash],
+        mut latest: Latest,
+        resumed: Option<u64>,
+    ) -> Result<Result<(SealScanner<'a>, Option<SealSummary>), String>, PublishError> {
+        let mut report = resumed;
+        if let Some(h) = self.head.as_ref().map(|h| h.checkpoint().clone())
+            && h.size >= scan.observed()
+        {
+            self.log.scan_to(&mut scan, h.size, &mut self.tiles).await?;
+            no_alarms(&scan)?;
+            let at_h = match self.latest_seal(&scan, s_cp, &latest).await? {
+                Ok(l) => l,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            if let Some(from) = report.take() {
+                self.store.event(&ScanStateEvent::Resumed {
+                    from,
+                    to: s_cp.size,
+                });
+            }
+            let state_h = scan.state_at(&h, proof_h_s).map_err(PublishError::Scan)?;
+            latest = Latest::Known(at_h.clone());
+            self.mirrored_scan(state_h, at_h).await;
+        }
+        self.log
+            .scan_to(&mut scan, s_cp.size, &mut self.tiles)
+            .await?;
+        no_alarms(&scan)?;
+        let at_s = match self.latest_seal(&scan, s_cp, &latest).await? {
+            Ok(l) => l,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        if let Some(from) = report {
+            self.store.event(&ScanStateEvent::Resumed {
+                from,
+                to: s_cp.size,
+            });
+        }
+        Ok(Ok((scan, at_s)))
+    }
+
+    /// The latest counted seal of `scan` (against `s_cp`) so far: held by the scan if it
+    /// counted since the scan started, else `latest` (the latest at the start) if known, else
+    /// re-verified from its entry ([`SealScanner::reverify_counted`]). The inner `Err` says why
+    /// the loaded state can't be trusted (the record isn't what it says, or doesn't re-verify):
+    /// the caller discards it. A tile that doesn't authenticate is [`PublishError::TileRead`].
+    async fn latest_seal(
+        &mut self,
+        scan: &SealScanner<'_>,
+        s_cp: &Checkpoint,
+        latest: &Latest,
+    ) -> Result<Result<Option<SealSummary>, String>, PublishError> {
+        if let Some(c) = scan.counted().last() {
+            return Ok(Ok(Some(SealSummary::of(c))));
+        }
+        if let Latest::Known(l) = latest {
+            debug_assert_eq!(
+                l.as_ref().map(|c| c.leaf_index),
+                scan.latest_counted().map(|(_, i)| i)
+            );
+            return Ok(Ok(l.clone()));
+        }
+        let Some((size, leaf)) = scan.latest_counted() else {
+            return Ok(Ok(None));
+        };
+        let failed = |why: String| {
+            Ok(Err(format!(
+                "the latest counted seal (size {size}, record {leaf}) doesn't re-verify: {why}"
+            )))
+        };
+        let entry = self
+            .log
+            .entries(s_cp, leaf..leaf + 1, &mut self.tiles)
+            .await?
+            .pop()
+            .ok_or(PublishError::RecordMismatch {
+                index: leaf,
+                reason: "no entry",
+            })?;
+        let record_cp = match SealRecord::from_bytes(&entry) {
+            Ok(r) => r.checkpoint().clone(),
+            Err(e) => return failed(e.to_string()),
+        };
+        if record_cp.origin != s_cp.origin
+            || record_cp.size != size
+            || record_cp.size == 0
+            || record_cp.size > leaf
+        {
+            return failed("not a seal of this size of this log's tree before it".into());
+        }
+        self.log
+            .fetch_tiles(
+                &mut self.tiles,
+                inclusion_tiles(leaf, s_cp.size).map_err(PublishError::Tiles)?,
+            )
+            .await?;
+        let inclusion = self.tiles.inclusion_proof(s_cp, leaf).map_err(tile_error)?;
+        self.log
+            .fetch_tiles(
+                &mut self.tiles,
+                consistency_tiles(record_cp.size, s_cp.size).map_err(PublishError::Tiles)?,
+            )
+            .await?;
+        // Authenticated tiles that don't prove the record's root are a verdict (the state is
+        // wrong); a tile that doesn't authenticate is a read fault.
+        let consistency = match self.tiles.prove_consistency(&record_cp, s_cp) {
+            Ok(Some(p)) => p,
+            Ok(None) => return failed("its root isn't the log's".into()),
+            Err(e) => return Err(tile_error(e)),
+        };
+        Ok(
+            match scan.reverify_counted(leaf, &entry, &inclusion, &consistency) {
+                Ok(seal) => Ok(Some(SealSummary::of(&seal))),
+                Err(e) => return failed(e.to_string()),
+            },
+        )
+    }
+
     /// Steps 2 to 8 of [`seal_once`] for the log's checkpoint `s`.
     async fn attempt(
         &mut self,
@@ -315,10 +671,9 @@ impl<H: Http, M: Mirror, C: Clock, E: Entropy> Run<'_, H, M, C, E> {
             None => Vec::new(),
         };
 
-        // 3: the scan of S.
-        let scan_s = self.log.scan(&s, &mut self.tiles).await?;
-        no_alarms(&scan_s)?;
-        let latest = scan_s.counted().last().map(SealSummary::of);
+        // 3: the scan of S (resumed if there is a base), with no alarm; the state at H saved.
+        let (scan_s, latest) = self.scan_s(&s, &proof_h_s).await?;
+        let state_s = scan_s.state().map_err(PublishError::Scan)?;
 
         // 4: catch up the mirror with the latest counted seal.
         if let Some(c) = &latest
@@ -330,6 +685,8 @@ impl<H: Http, M: Mirror, C: Clock, E: Entropy> Run<'_, H, M, C, E> {
             publish(self.mirror, self.head.as_ref(), &s, &proof_h_s).await?;
             self.caught_up = Some(s_cp.clone());
             self.head = Some(s.clone());
+            // S is mirrored now: its state can be saved.
+            self.mirrored_scan(state_s.clone(), latest.clone()).await;
         }
 
         // 5: anything to seal?
@@ -390,10 +747,10 @@ impl<H: Http, M: Mirror, C: Clock, E: Entropy> Run<'_, H, M, C, E> {
 
         // 7: a checkpoint covering the record, consistent with H and S, in which it counts.
         let m = self.log.covering(index).await?;
-        let (seal, proof_h_m) = verify_sealed(
+        let (seal, proof_h_m, state_m) = verify_sealed(
             &self.log,
             self.head.as_ref(),
-            &s_cp,
+            (&s_cp, &state_s),
             &m,
             &receipt,
             &request,
@@ -401,8 +758,10 @@ impl<H: Http, M: Mirror, C: Clock, E: Entropy> Run<'_, H, M, C, E> {
         )
         .await?;
 
-        // 8: mirror M.
+        // 8: mirror M; only then is its state saved.
         publish(self.mirror, self.head.as_ref(), &m, &proof_h_m).await?;
+        self.head = Some(m.clone());
+        self.mirrored_scan(state_m, Some(seal.clone())).await;
         Ok(Attempt::Done(Box::new(SealOutcome::Sealed {
             seal,
             mirrored: m.checkpoint().clone(),
@@ -447,18 +806,20 @@ impl<H: Http, M: Mirror, C: Clock, E: Entropy> Run<'_, H, M, C, E> {
 }
 
 /// Step 7 of [`seal_once`]: `m` (a checkpoint covering the record at the receipt's index)
-/// extends the mirror's head and `S`; a scan of every entry of `m` raises no alarm; the entry at
-/// the index hashes to the receipt's entry hash, is a seal record of exactly `S` with the tokens
-/// sent, and **counts**. Returns the counted seal and the consistency proof from the head to `m`.
+/// extends the mirror's head and `S`; the scan of `m` raises no alarm (resumed from `state_s`,
+/// the complete scan of `S`, with the proof from `S` to `m`: the verdicts of a scan of `m` from
+/// leaf 0, reading only the entries after `S`); the entry at the index hashes to the receipt's
+/// entry hash, is a seal record of exactly `S` with the tokens sent, and **counts**. Returns the
+/// counted seal, the consistency proof from the head to `m`, and the scan's state.
 async fn verify_sealed<H: Http, C: Clock>(
     log: &LogClient<'_, H, C>,
     head: Option<&CosignedCheckpoint>,
-    s_cp: &Checkpoint,
+    (s_cp, state_s): (&Checkpoint, &SealScanState),
     m: &CosignedCheckpoint,
     receipt: &Receipt,
     request: &SealRequest,
     tiles: &mut TileSet,
-) -> Result<(SealSummary, Vec<Hash>), PublishError> {
+) -> Result<(SealSummary, Vec<Hash>, SealScanState), PublishError> {
     let index = receipt.leaf_index();
     let m_cp = m.checkpoint();
     let proof_h_m = match head {
@@ -466,7 +827,7 @@ async fn verify_sealed<H: Http, C: Clock>(
         None => Vec::new(),
     };
     let sealed_to_m = log.prove_extends(s_cp, m_cp, tiles).await?;
-    let scan_m = log.scan(m, tiles).await?;
+    let scan_m = log.scan_from(state_s, m, &sealed_to_m, tiles).await?;
     no_alarms(&scan_m)?;
     let entry = log
         .entries(m_cp, index..index + 1, tiles)
@@ -493,8 +854,10 @@ async fn verify_sealed<H: Http, C: Clock>(
             reason: "another checkpoint or other tokens",
         });
     }
+    // The record is after S (index ≥ size(S)), so a seal it counted is held by the resumed scan.
     if let Some(counted) = scan_m.counted().iter().find(|c| c.leaf_index() == index) {
-        return Ok((SealSummary::of(counted), proof_h_m));
+        let state_m = scan_m.state().map_err(PublishError::Scan)?;
+        return Ok((SealSummary::of(counted), proof_h_m, state_m));
     }
     // Not counted: say why, from the record's own validity against M.
     log.fetch_tiles(

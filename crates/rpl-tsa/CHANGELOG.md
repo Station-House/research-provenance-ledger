@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1 (2026-12-10)
+
+**Additive.**
+
+- `VERSION`: this crate's version. `rpl-tlog`'s saved seal-scan state records it (with its own),
+  so that a scan is never resumed from verdicts a different token verifier reached.
+
 ## 0.1.0 (2026-12-09)
 
 First release: RFC 3161 timestamp-token verification for the timestamp-authority phase

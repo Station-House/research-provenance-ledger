@@ -1500,10 +1500,19 @@ fn a_scan_is_fed_in_order_with_proven_roots() {
         SealVerdict::NotASealRecord
     );
     assert_eq!(scanner.observed(), size);
-    assert_eq!(scanner.seal_for(3).unwrap().leaf_index(), index);
-    assert!(scanner.seal_for(4).is_none());
-    assert_eq!(scanner.first_seal_including(2).unwrap().leaf_index(), index);
-    assert!(scanner.first_seal_including(3).is_none());
+    // 0.5.0: both answer a `Result` (a resumed scanner may not hold the seal); a full scan
+    // never errs.
+    assert_eq!(scanner.seal_for(3).unwrap().unwrap().leaf_index(), index);
+    assert!(scanner.seal_for(4).unwrap().is_none());
+    assert_eq!(
+        scanner
+            .first_seal_including(2)
+            .unwrap()
+            .unwrap()
+            .leaf_index(),
+        index
+    );
+    assert!(scanner.first_seal_including(3).unwrap().is_none());
 }
 
 /// B1: every entry is authenticated against `M`, from leaf 0 (the genesis), with no gaps, so

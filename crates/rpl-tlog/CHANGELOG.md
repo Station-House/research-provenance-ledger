@@ -1,5 +1,89 @@
 # Changelog
 
+## 0.5.0 (2026-12-10)
+
+Resumable seal scans. A seal scan reads every entry of the log from leaf 0 (SPEC §7.2, D59), so
+its cost grows with the log; the publisher runs one every `P_seal`. A complete scan with no alarm
+can now **save its progress** and a later scan **resume** from it, reading only the entries
+after it, with exactly the verdicts of a scan from leaf 0.
+
+**Breaking** (hence 0.5.0): `SealScanner::seal_for` and `SealScanner::first_seal_including`
+return `Result<Option<&SealAttestedCheckpoint>, SealError>` instead of an `Option`. A resumed
+scanner knows the seals counted before it resumed only by size and leaf index; the old
+signature could only answer `None` for one, silently wrong. On a full scan both are `Ok` as
+before (`.unwrap()` or `?` at a call site is the whole migration). Everything else is additive.
+
+### Added
+
+- **`scan_state`**: `SealScanState`, a seal scan's saved progress in the canonical, versioned
+  encoding `rpl-seal-scan-state/v1` (`SCAN_STATE_MAGIC`): the verifier that reached the
+  verdicts (`scan_state_verifier()`, this crate's and `rpl-tsa`'s versions), the digest of the
+  policy it ran under (`WitnessPolicy::policy_digest`), the log's `LogBinding`, the checkpoint
+  the scan completed, its floor, and every counted seal's size and leaf index.
+  `SealScanState::from_bytes` accepts only the canonical encoding (byte-identical round trip) of
+  an internally consistent state (counted sizes and leaf indices strictly increasing,
+  `1 ≤ size ≤ leaf index < head size`, the floor the last counted size, nothing trailing), and
+  caps a count and the origin's length by the input before allocating. The module
+  documentation gives the format and the equivalence argument.
+- `WitnessPolicy::policy_digest()`: SHA-256 over a canonical, documented encoding of every
+  parameter a verdict reads (the binding, the phase, the log keys, the witnesses and `k`, the
+  timestamp authorities with their pins, `k_tsa`). A method only: `WitnessPolicy` is otherwise
+  unchanged.
+- `SealScanner::state()`: the state of a complete scan (`observed() = size(M)`); refused with
+  the new `SealError::ScanAlarmed` if the scan raised any alarm (alarms are evidence: a log with
+  one gets a full scan every time), `SealError::ScanIncomplete` before the scan is complete, and
+  `SealError::UnencodableScanState` for a binding whose context prefix, key-ID domain or origin
+  is longer than `MAX_BINDING_FIELD_LEN` (255 bytes), so every exported state decodes.
+- `SealScanner::scan_tiles_to(tiles, end)`: reads the entries `observed()..end` from the trusted
+  checkpoint's tiles, one at a time, so a missing tile is fetched and the scan goes on from the
+  entry that asked; and `SealScanner::state_at(earlier, consistency)`: the state of an earlier
+  checkpoint the trusted one extends, once the scan has read exactly its entries (the same bytes
+  as a full scan of it exports). Together they let the publisher save the state of the mirror's
+  head on the way to the log's checkpoint, from the newer checkpoint's tiles only.
+- `SealScanner::resume(policy, state, mirrored, consistency)`: a scanner continuing from `state`
+  to a newer trusted checkpoint, after checking the consistency proof from the saved head
+  (`SealError::ResumeInconsistent`, a distinct error for a fork or a rollback, including a
+  smaller size, another root at the same size, or a non-empty proof where there is nothing to
+  prove); `SealError::ScanStateMismatch` for a state of another log (binding) or another
+  verifier, and `SealError::ScanStatePolicyMismatch` for one reached under a policy with another
+  digest (a pin distrusted locally, say). `observe` continues from the saved head's size.
+- `SealScanner::scan_tiles_from(policy, state, mirrored, consistency, tiles)`: the resumed scan
+  from tiles, reading only the entries after the saved head, each checked against the new root,
+  and judging records against the new head's roots exactly as `scan_tiles` does.
+- `SealScanner::reverify_counted(leaf_index, entry, inclusion, consistency)`: re-verifies a
+  counted seal (typically one counted before a resume) from its entry, returning its
+  `SealAttestedCheckpoint` only if the scan counted exactly that record for its size
+  (`SealError::NotCounted` otherwise) and it is valid now (an error, never an alarm, if a
+  stricter verifier now refuses it).
+- `SealScanner::latest_counted()`, `counted_at()`, `started_at()` and `head()`. On a resumed
+  scanner `counted()` holds only the seals counted since the resume (documented); `seal_for` and
+  `first_seal_including` answer `SealError::CountedBeforeResume` for an earlier one.
+- `SealError` variants (it is `#[non_exhaustive]`): `ScanAlarmed`, `ScanIncomplete`,
+  `MalformedScanState`, `ScanStateMismatch`, `ScanStatePolicyMismatch`, `UnencodableScanState`,
+  `ResumeInconsistent`, `CountedBeforeResume`, `NotCounted`.
+- `tests/v0_5_0.rs`: equivalence of a full scan and a split scan (full scan to `N`, `state()`,
+  encode, decode, resume to `M`, the rest) on every entry, the floor, the counted sizes, the
+  alarms and the saved state, at **every** split point of a clean log and of three random logs,
+  and for records before, at and after the split, a duplicate after the split of a record
+  counted before it (its alarm carries the old `counted_at`), a non-increasing record, an
+  inconsistent root, too few authorities, a nudge, a split at the genesis alone, at the same
+  size, and from an empty tree; a resumed scan reads only the new entry bundles; and the
+  refusals (another genesis or origin, another verifier, a fork, a fork in place, a rollback, a
+  wrong proof, export after an alarm or before the end, every inconsistency and non-canonical
+  encoding, trailing bytes). Also: chained resumes (`0 → N1 → N2 → M`) equal to a full scan;
+  `resume` refusing another phase (`NotTimestampAuthorityPhase`), another log's checkpoint
+  (`BindingMismatch`), another context prefix or key-ID domain (`ScanStateMismatch`), another
+  policy (`ScanStatePolicyMismatch`: a pin distrusted, after which a full scan counts nothing),
+  and a non-empty proof at equal sizes or from an empty tree; the policy digest changing with
+  each parameter; `reverify_counted` under a stricter policy giving
+  `InsufficientAuthorities`, never an alarm; `ScanIncomplete` on a partly observed resumed
+  scanner and `ScanAlarmed` before it; a 256-byte key-ID domain refused at export (255 round
+  trips); an overlong origin refused before the binding is built; and `scan_tiles_to` with
+  `state_at` exporting, at every size `N` of a log, the state a full scan of `N` exports.
+
+### Changed
+
+- `rpl-tsa` 0.1.1 (for `rpl_tsa::VERSION`).
 ## 0.4.3 (2026-12-10)
 
 A tampered tile is no longer a false fork alarm. **Additive, no breaking change:** no type,
