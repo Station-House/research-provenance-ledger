@@ -1,7 +1,14 @@
 //! Selects, validates and embeds the deployment's config and genesis, by `DEPLOY_ENV` (as Azul's
 //! workers select their per-environment config).
 //!
-//! - The config is `config.<DEPLOY_ENV>.json` (`DEPLOY_ENV` defaults to `dev`).
+//! - The config is `RPL_CONFIG_FILE` if set (a path relative to this crate, or absolute), else
+//!   `config.<DEPLOY_ENV>.json` (`DEPLOY_ENV` defaults to `dev`). `scripts/e2e.sh` sets it to a
+//!   copy of `config.dev.json` that asks for the TEST-ONLY hooks.
+//! - A config asking for the **TEST-ONLY** hooks (`test_only_hooks`) is refused unless the
+//!   build has the `test-only-hooks` feature, which only the `dev` wrangler environment's build
+//!   enables: a release build can't be configured into a hook it doesn't contain, and can't
+//!   silently ignore a config that expects one. The feature itself is refused for any
+//!   `DEPLOY_ENV` other than `dev`, so it can't be copied into a production build by mistake.
 //! - The genesis is `RPL_GENESIS_FILE` if set (a path relative to this crate, or absolute), else
 //!   `genesis.<DEPLOY_ENV>.bin`. It must decode as an `rpl_tlog::Genesis` whose origin is the
 //!   config's origin. The committed `genesis.dev.bin` is a **build-only** genesis: nobody holds
@@ -27,13 +34,24 @@ fn main() {
     let dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
 
-    let config_path = dir.join(format!("config.{deploy_env}.json"));
+    let config_path = match env::var("RPL_CONFIG_FILE") {
+        Ok(p) if !p.is_empty() => dir.join(p),
+        _ => dir.join(format!("config.{deploy_env}.json")),
+    };
     let config_text = fs::read_to_string(&config_path)
         .unwrap_or_else(|e| panic!("reading {}: {e}", config_path.display()));
     let config: config::Config = serde_json::from_str(&config_text)
         .unwrap_or_else(|e| panic!("parsing {}: {e}", config_path.display()));
     config
         .validate()
+        .unwrap_or_else(|e| panic!("{}: {e}", config_path.display()));
+    let hooks_feature = env::var_os("CARGO_FEATURE_TEST_ONLY_HOOKS").is_some();
+    assert!(
+        !hooks_feature || deploy_env == "dev",
+        "the TEST-ONLY `test-only-hooks` feature is allowed only with DEPLOY_ENV=dev, not {deploy_env}"
+    );
+    config
+        .check_hooks(hooks_feature)
         .unwrap_or_else(|e| panic!("{}: {e}", config_path.display()));
 
     let genesis_path = match env::var("RPL_GENESIS_FILE") {
@@ -58,6 +76,7 @@ fn main() {
     println!("cargo::rustc-env=DEPLOY_ENV={deploy_env}");
     println!("cargo::rerun-if-env-changed=DEPLOY_ENV");
     println!("cargo::rerun-if-env-changed=RPL_GENESIS_FILE");
+    println!("cargo::rerun-if-env-changed=RPL_CONFIG_FILE");
     println!("cargo::rerun-if-changed={}", config_path.display());
     println!("cargo::rerun-if-changed={}", genesis_path.display());
     println!("cargo::rerun-if-changed=src/config.rs");

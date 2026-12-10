@@ -14,7 +14,9 @@
 /// The submission endpoint, relative to the log's prefix.
 ///
 /// It refuses any entry that starts with [`crate::seal::SEAL_RECORD_PREFIX`]
-/// (`"rpl-seal-record/"`): only [`SEAL_PATH`] appends seal records.
+/// (`"rpl-seal-record/"`): only [`SEAL_PATH`] appends seal records. It also refuses any entry that
+/// starts with [`crate::seal::SEAL_NUDGE_PREFIX`] (`"rpl-seal-nudge/"`): only
+/// [`SEAL_NUDGE_PATH`] appends a nudge.
 pub const ADD_ENTRY_PATH: &str = "add-entry";
 
 /// The operator's seal endpoint, relative to the log's prefix (timestamp-authority phase only,
@@ -23,6 +25,18 @@ pub const ADD_ENTRY_PATH: &str = "add-entry";
 /// like [`ADD_ENTRY_PATH`]. It is operator-only, with its own credential; the sequencer
 /// (`crates/rpl-log-worker`) documents its statuses.
 pub const SEAL_PATH: &str = "seal";
+
+/// The response header on a `409` from [`SEAL_PATH`] that refused `size(S) ≤` the sequencer's
+/// seal floor: its value is the floor, in decimal. A `409` without it is another refusal (a seal
+/// in progress, or a seal record still in the pool).
+pub const SEAL_FLOOR_HEADER: &str = "rpl-seal-floor";
+
+/// The operator's seal-nudge endpoint, relative to the log's prefix (timestamp-authority phase
+/// only): `POST <prefix>/seal/nudge`, with the seal endpoint's credential and an empty body,
+/// appends one seal nudge ([`crate::seal::seal_nudge_entry`] of the sequencer's seal floor) and
+/// returns its receipt like [`SEAL_PATH`], but only while the log's size is at most the floor;
+/// otherwise `409`. It lets a seal be taken after a seal record was lost on an idle log.
+pub const SEAL_NUDGE_PATH: &str = "seal/nudge";
 
 /// The largest entry: `tlog-tiles` entry bundles prefix each entry with a big-endian `u16`
 /// length. Content belongs off the log (SPEC §7.1); entries carry metadata and digests.
