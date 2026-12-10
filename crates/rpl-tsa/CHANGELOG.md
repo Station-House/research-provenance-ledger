@@ -27,6 +27,8 @@ Review fix round 1 (before release): authorities may carry up to 4 pins and coun
 (`validate_authorities`); input limits (`limits`); explicit DEFAULTs in `RSASSA-PSS-params`
 rejected; local CMS structures instead of the `cms` release candidate; malformed key identifiers
 on other certificates no longer abort the signer search; a granted response's token must be a
-`SEQUENCE`; an empty expected nonce matches nothing.
+`SEQUENCE`; an empty expected nonce matches nothing. Confirmation minors: CMS versions above v5,
+`CertificateChoices` other than a `Certificate` or a constructed `[0]`..`[3]`, empty authority
+names, and empty `certificates`, `crls`, `unsignedAttrs` or attribute-value SETs are rejected.
 
 Not yet wired into `rpl-tlog`'s checkpoint verification.

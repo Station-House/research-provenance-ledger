@@ -278,6 +278,10 @@ pub struct Signer {
     pub attrs: Option<Vec<Vec<u8>>>,
     /// Keep the attributes in the given order instead of sorting the SET OF.
     pub unsorted_attrs: bool,
+    /// Unsigned attributes (`[1] IMPLICIT`), if any; `Some(vec![])` encodes an empty SET.
+    pub unsigned_attrs: Option<Vec<Vec<u8>>>,
+    /// Replaces the `SignerInfo` version.
+    pub version: Option<u8>,
 }
 
 impl Signer {
@@ -293,6 +297,8 @@ impl Signer {
             extra_attrs: Vec::new(),
             attrs: None,
             unsorted_attrs: false,
+            unsigned_attrs: None,
+            version: None,
         }
     }
 }
@@ -363,6 +369,7 @@ fn signer_info(signer: &Signer, tst: &[u8]) -> Vec<u8> {
     let (digest_alg, sig_alg) = signer.key.algorithms();
     let digest_alg = signer.digest_alg.clone().unwrap_or(digest_alg);
     let sig_alg = signer.sig_alg.clone().unwrap_or(sig_alg);
+    let version = signer.version.unwrap_or(version);
     let mut parts = vec![uint(&[version]), sid, digest_alg];
     let to_sign = if signer.signed_attrs {
         let mut attrs = signer
@@ -385,11 +392,29 @@ fn signer_info(signer: &Signer, tst: &[u8]) -> Vec<u8> {
     };
     parts.push(sig_alg);
     parts.push(octets(&signer.key.sign(&to_sign)));
+    if let Some(unsigned) = &signer.unsigned_attrs {
+        let mut sorted = unsigned.clone();
+        sorted.sort();
+        parts.push(ctx(1, &sorted.concat()));
+    }
     seq(&parts)
 }
 
 /// A token (`ContentInfo`) over `tst` signed by every signer, carrying `certs`.
 pub fn token(tst: &[u8], signers: &[&Signer], certs: &[Vec<u8>]) -> Vec<u8> {
+    let certs = (!certs.is_empty()).then(|| certs.concat());
+    token_with(tst, signers, 3, certs, None)
+}
+
+/// A token with the given `SignedData` version and raw `certificates` and `crls` contents
+/// (`Some(vec![])` encodes an empty SET).
+pub fn token_with(
+    tst: &[u8],
+    signers: &[&Signer],
+    version: u8,
+    certs: Option<Vec<u8>>,
+    crls: Option<Vec<u8>>,
+) -> Vec<u8> {
     let infos: Vec<Vec<u8>> = signers.iter().map(|s| signer_info(s, tst)).collect();
     let mut digest_algs: Vec<Vec<u8>> = signers
         .iter()
@@ -398,12 +423,15 @@ pub fn token(tst: &[u8], signers: &[&Signer], certs: &[Vec<u8>]) -> Vec<u8> {
     digest_algs.sort();
     digest_algs.dedup();
     let mut sd = vec![
-        uint(&[3]),
+        uint(&[version]),
         set(&digest_algs),
         seq(&[oid("1.2.840.113549.1.9.16.1.4"), ctx(0, &octets(tst))]),
     ];
-    if !certs.is_empty() {
-        sd.push(ctx(0, &certs.concat()));
+    if let Some(certs) = certs {
+        sd.push(ctx(0, &certs));
+    }
+    if let Some(crls) = crls {
+        sd.push(ctx(1, &crls));
     }
     sd.push(set(&infos));
     seq(&[oid("1.2.840.113549.1.7.2"), ctx(0, &seq(&sd))])

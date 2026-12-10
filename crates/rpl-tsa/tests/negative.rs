@@ -714,3 +714,114 @@ fn empty_nonce_matches_nothing() {
         Err(TsaError::NonceMismatch)
     );
 }
+
+// --- Neon's confirmation minors -----------------------------------------------------------------
+
+/// Confirm minor 1: CMS versions above v5.
+#[test]
+fn cms_version_above_5() {
+    let s = p384();
+    let certs = Some(s.cert.clone());
+    assert!(verify(&common::token_with(&tst(), &[&s], 5, certs.clone(), None)).is_ok());
+    assert_eq!(
+        verify(&common::token_with(&tst(), &[&s], 6, certs, None)),
+        Err(TsaError::Malformed {
+            what: "SignedData",
+            detail: "CMSVersion above v5".into()
+        })
+    );
+    let mut s = p384();
+    s.version = Some(6);
+    assert_eq!(
+        verify(&signed(&s, &tst())),
+        Err(TsaError::Malformed {
+            what: "SignerInfo",
+            detail: "CMSVersion above v5".into()
+        })
+    );
+}
+
+/// Confirm minor 2: `CertificateChoices` must be a SEQUENCE or a constructed `[0]`..`[3]`.
+#[test]
+fn certificate_choices_tags() {
+    let s = p384();
+    let with = |other: Vec<u8>| {
+        verify(&common::token_with(
+            &tst(),
+            &[&s],
+            3,
+            Some([s.cert.clone(), other].concat()),
+            None,
+        ))
+    };
+    // An `other` certificate format ([3]) is skipped.
+    assert!(with(ctx(3, &[oid("1.2.3.4.5"), null()].concat())).is_ok());
+    for bad in [null(), uint(&[1]), tlv(0x83, b"x"), ctx(4, &null())] {
+        assert!(matches!(
+            with(bad),
+            Err(TsaError::Malformed {
+                what: "CertificateChoices",
+                ..
+            })
+        ),);
+    }
+}
+
+/// Confirm minor 3: an empty authority name.
+#[test]
+fn empty_authority_name() {
+    assert_eq!(
+        validate_authorities(&[("", sha256(b"a"))]),
+        Err(TsaError::InvalidAuthorities(
+            "an authority has an empty name"
+        ))
+    );
+}
+
+/// Confirm minor 4: `SIZE (1..MAX)` on the SETs the verifier otherwise ignores.
+#[test]
+fn empty_ignored_sets() {
+    let s = p384();
+    let empty = |what: &'static str, detail: &str| {
+        Err(TsaError::Malformed {
+            what,
+            detail: detail.into(),
+        })
+    };
+    assert_eq!(
+        verify(&common::token_with(&tst(), &[&s], 3, Some(vec![]), None)),
+        empty("SignedData", "certificates is an empty SET")
+    );
+    assert_eq!(
+        verify(&common::token_with(
+            &tst(),
+            &[&s],
+            3,
+            Some(s.cert.clone()),
+            Some(vec![])
+        )),
+        empty("SignedData", "crls is an empty SET")
+    );
+    let mut u = p384();
+    u.unsigned_attrs = Some(vec![]);
+    assert_eq!(
+        verify(&signed(&u, &tst())),
+        empty("SignerInfo", "unsignedAttrs is an empty SET")
+    );
+    let mut u = p384();
+    u.unsigned_attrs = Some(vec![attr("1.2.3.4.6", &[])]);
+    assert_eq!(
+        verify(&signed(&u, &tst())),
+        empty("Attribute", "attrValues is an empty SET")
+    );
+    let mut a = p384();
+    a.extra_attrs.push(attr("1.2.3.4.6", &[]));
+    assert_eq!(
+        verify(&signed(&a, &tst())),
+        empty("Attribute", "attrValues is an empty SET")
+    );
+    // A non-empty unsigned attribute is fine.
+    let mut u = p384();
+    u.unsigned_attrs = Some(vec![attr("1.2.3.4.6", &[null()])]);
+    assert!(verify(&signed(&u, &tst())).is_ok());
+}

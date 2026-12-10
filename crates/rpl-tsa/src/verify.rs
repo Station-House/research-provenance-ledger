@@ -92,6 +92,11 @@ pub fn validate_authorities<A: PinnedAuthority>(authorities: &[A]) -> Result<(),
         ));
     }
     for (i, a) in authorities.iter().enumerate() {
+        if a.name().is_empty() {
+            return Err(TsaError::InvalidAuthorities(
+                "an authority has an empty name",
+            ));
+        }
         if a.cert_sha256s().is_empty() {
             return Err(TsaError::InvalidAuthorities("an authority has no pins"));
         }
@@ -223,6 +228,7 @@ pub fn verify_token_with_certificates<A: PinnedAuthority>(
         .to_der()
         .map_err(malformed("SignedData"))?;
     let signed_data: SignedData = decode_strict(&signed_data_der, "SignedData")?;
+    check_cms_shape(&signed_data)?;
 
     let encap = &signed_data.encap_content_info;
     if encap.econtent_type != oid::CT_TST_INFO {
@@ -238,6 +244,9 @@ pub fn verify_token_with_certificates<A: PinnedAuthority>(
         [signer] => signer,
         others => return Err(TsaError::SignerCount(others.len())),
     };
+    if signer.version > MAX_CMS_VERSION {
+        return Err(cms_malformed("SignerInfo", "CMSVersion above v5"));
+    }
 
     // The signer's certificate, and its pin.
     let cert = find_signer_certificate(&signed_data, signer, extra_certificates)?;
@@ -475,6 +484,57 @@ pub fn attestations<T: AsRef<[u8]>, A: PinnedAuthority>(
     (out, errors)
 }
 
+/// `CMSVersion ::= INTEGER { v0(0), v1(1), v2(2), v3(3), v4(4), v5(5) }` (RFC 5652 §10.2.5).
+const MAX_CMS_VERSION: u8 = 5;
+
+fn cms_malformed(what: &'static str, detail: &str) -> TsaError {
+    TsaError::Malformed {
+        what,
+        detail: detail.into(),
+    }
+}
+
+/// RFC 5652 shape rules the decoder alone doesn't enforce on the fields the verifier otherwise
+/// ignores: `SignedData`'s version is at most v5; every `CertificateChoices` is a `Certificate`
+/// (SEQUENCE) or a constructed `[0]`..`[3]` (§10.2.2); `certificates`, `crls`, `unsignedAttrs`
+/// and every attribute's values, when present, are non-empty (`SIZE (1..MAX)` for the last two;
+/// an empty optional SET should be omitted). The `SignerInfo` version is checked once there is
+/// exactly one.
+fn check_cms_shape(sd: &SignedData) -> Result<(), TsaError> {
+    if sd.version > MAX_CMS_VERSION {
+        return Err(cms_malformed("SignedData", "CMSVersion above v5"));
+    }
+    if let Some(certs) = &sd.certificates {
+        if certs.is_empty() {
+            return Err(cms_malformed("SignedData", "certificates is an empty SET"));
+        }
+        let allowed = |t: Tag| {
+            t == Tag::Sequence
+                || matches!(t, Tag::ContextSpecific { constructed: true, number }
+                    if number.value() <= 3)
+        };
+        if !certs.iter().all(|c| allowed(c.tag())) {
+            return Err(cms_malformed(
+                "CertificateChoices",
+                "neither a Certificate nor a constructed [0]..[3]",
+            ));
+        }
+    }
+    if sd.crls.as_ref().is_some_and(|c| c.is_empty()) {
+        return Err(cms_malformed("SignedData", "crls is an empty SET"));
+    }
+    for si in sd.signer_infos.iter() {
+        if si.unsigned_attrs.as_ref().is_some_and(|u| u.is_empty()) {
+            return Err(cms_malformed("SignerInfo", "unsignedAttrs is an empty SET"));
+        }
+        let attrs = si.signed_attrs.iter().chain(si.unsigned_attrs.iter());
+        if attrs.flat_map(|a| a.iter()).any(|a| a.values.is_empty()) {
+            return Err(cms_malformed("Attribute", "attrValues is an empty SET"));
+        }
+    }
+    Ok(())
+}
+
 fn check_len(what: &'static str, len: usize, max: usize) -> Result<(), TsaError> {
     if len > max {
         return Err(TsaError::TooLarge { what, len, max });
@@ -528,6 +588,8 @@ fn find_signer_certificate(
     extra: &[&[u8]],
 ) -> Result<Certificate, TsaError> {
     let mut candidates: Vec<Certificate> = Vec::new();
+    // check_cms_shape has already limited the choices to a Certificate (SEQUENCE) or a
+    // constructed [0]..[3]; only the first is used.
     for choice in signed_data.certificates.iter().flat_map(|c| c.iter()) {
         if choice.tag() == Tag::Sequence {
             let der = choice.to_der().map_err(malformed("certificate"))?;
