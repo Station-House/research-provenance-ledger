@@ -1,21 +1,26 @@
 //! Selects, validates and embeds the deployment's config and genesis, by `DEPLOY_ENV` (as Azul's
 //! workers select their per-environment config).
 //!
-//! - The config is `RPL_CONFIG_FILE` if set (a path relative to this crate, or absolute), else
-//!   `config.<DEPLOY_ENV>.json` (`DEPLOY_ENV` defaults to `dev`). `scripts/e2e.sh` sets it to a
-//!   copy of `config.dev.json` that asks for the TEST-ONLY hooks.
+//! - The config is `RPL_CONFIG_FILE` if set (`dev` only; a path relative to this crate, or
+//!   absolute), else `config.<DEPLOY_ENV>.json` (`DEPLOY_ENV` defaults to `dev`).
+//!   `scripts/e2e.sh` sets it to a copy of `config.dev.json` that asks for the TEST-ONLY hooks.
 //! - A config asking for the **TEST-ONLY** hooks (`test_only_hooks`) is refused unless the
 //!   build has the `test-only-hooks` feature, which only the `dev` wrangler environment's build
 //!   enables: a release build can't be configured into a hook it doesn't contain, and can't
 //!   silently ignore a config that expects one. The feature itself is refused for any
 //!   `DEPLOY_ENV` other than `dev`, so it can't be copied into a production build by mistake.
-//! - The genesis is `RPL_GENESIS_FILE` if set (a path relative to this crate, or absolute), else
-//!   `genesis.<DEPLOY_ENV>.bin`. It must decode as an `rpl_tlog::Genesis` whose origin is the
-//!   config's origin, and whose log keys are all code 1 (the only code the Worker signs with;
-//!   `rpl-ops genesis` refuses the others too). The committed `genesis.dev.bin` is a **build-only** genesis: nobody holds
-//!   its log key, so a Worker built with it refuses to sign. For local development,
-//!   `rpl-ops dev-setup` writes `.dev/genesis.bin` with a fresh key; build with
-//!   `RPL_GENESIS_FILE=.dev/genesis.bin`.
+//! - The genesis is `RPL_GENESIS_FILE` if set (`dev` only; a path relative to this crate, or
+//!   absolute), else `genesis.<DEPLOY_ENV>.bin`. It must decode as an `rpl_tlog::Genesis` whose
+//!   origin is the config's origin, and whose log keys are all code 1 (the only code the Worker
+//!   signs with; `rpl-ops genesis` refuses the others too). The committed `genesis.dev.bin` is a
+//!   **build-only** genesis: nobody holds its log key, so a Worker built with it refuses to
+//!   sign. For local development, `rpl-ops dev-setup` writes `.dev/genesis.bin` with a fresh
+//!   key; build with `RPL_GENESIS_FILE=.dev/genesis.bin`.
+//! - **The overrides are for local development only.** Outside `DEPLOY_ENV=dev`, the build
+//!   refuses, before it reads anything, if `RPL_CONFIG_FILE` or `RPL_GENESIS_FILE` is set to a
+//!   non-empty value (`config::check_overrides`): a deployed environment embeds exactly its
+//!   committed `config.<DEPLOY_ENV>.json` and `genesis.<DEPLOY_ENV>.bin`, so an override left in
+//!   the operator's shell can't ship another environment's config or genesis.
 //! - Outside `DEPLOY_ENV=dev`, the build refuses while `wrangler.jsonc` still holds a
 //!   placeholder for that environment: any `REPLACE_WITH_<ENV>_` (`<ENV>` the upper-cased
 //!   `DEPLOY_ENV`, `-` as `_`), the convention for resource IDs known only once the operator has
@@ -40,6 +45,12 @@ fn main() {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
         "DEPLOY_ENV must be ASCII letters, digits and '-'"
     );
+    // First, before reading anything: outside dev, no override of the committed config or
+    // genesis (a value that isn't UTF-8 counts as set).
+    config::check_overrides(&deploy_env, |name| {
+        env::var_os(name).is_some_and(|v| !v.is_empty())
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
     let dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     check_placeholders(&dir, &deploy_env);

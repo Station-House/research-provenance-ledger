@@ -62,8 +62,9 @@
                 // DEPLOY_ENV=staging: config.staging.json and ../rpl-log-worker/genesis.staging.bin
                 // (build.rs). No features: the TEST-ONLY fake GitHub is compiled out, and build.rs
                 // refuses the feature outside dev, any API base but https://api.github.com and a
-                // log URL that isn't https://. RPL_GENESIS_FILE and RPL_PUBLISHER_CONFIG_FILE
-                // must be unset.
+                // log URL that isn't https://. build.rs also refuses to build while
+                // RPL_GENESIS_FILE or RPL_PUBLISHER_CONFIG_FILE is set (overrides are for dev
+                // only).
                 "command": "(worker-build --version 2>/dev/null | grep -qx 0.8.5 || cargo install -q --locked worker-build@0.8.5) && DEPLOY_ENV=staging worker-build --release"
             },
             "workers_dev": false,
@@ -87,6 +88,14 @@
             "observability": {
                 "enabled": true
             },
+            // Paging: Cloudflare hands each invocation's logs and outcome to the alert Tail
+            // Worker (rpl-alert-staging), which posts the alert lines and abnormal outcomes to
+            // Slack. Deploy it before this Worker (docs/DEPLOY.md).
+            "tail_consumers": [
+                {
+                    "service": "rpl-alert-staging"
+                }
+            ],
             // A dedicated, private bucket for the publisher's state (the saved seal scan, the
             // rolling audit's progress, the mirror's verified commit, the safety latch, the
             // failure count). Never the log's tile bucket; no public access.
@@ -100,11 +109,12 @@
         "production": {
             "name": "rpl-publisher",
             "build": {
-                // DEPLOY_ENV=production: config.production.json and ../rpl-log-worker/genesis.production.bin
-                // (build.rs). No features: the TEST-ONLY fake GitHub is compiled out, and build.rs
-                // refuses the feature outside dev, any API base but https://api.github.com and a
-                // log URL that isn't https://. RPL_GENESIS_FILE and RPL_PUBLISHER_CONFIG_FILE
-                // must be unset.
+                // DEPLOY_ENV=production: config.production.json and
+                // ../rpl-log-worker/genesis.production.bin (build.rs). No features: the TEST-ONLY
+                // fake GitHub is compiled out, and build.rs refuses the feature outside dev, any
+                // API base but https://api.github.com and a log URL that isn't https://. build.rs
+                // also refuses to build while RPL_GENESIS_FILE or RPL_PUBLISHER_CONFIG_FILE is
+                // set (overrides are for dev only).
                 "command": "(worker-build --version 2>/dev/null | grep -qx 0.8.5 || cargo install -q --locked worker-build@0.8.5) && DEPLOY_ENV=production worker-build --release"
             },
             "workers_dev": false,
@@ -128,6 +138,14 @@
             "observability": {
                 "enabled": true
             },
+            // Paging: Cloudflare hands each invocation's logs and outcome to the alert Tail
+            // Worker (rpl-alert), which posts the alert lines and abnormal outcomes to
+            // Slack. Deploy it before this Worker (docs/DEPLOY.md).
+            "tail_consumers": [
+                {
+                    "service": "rpl-alert"
+                }
+            ],
             // A dedicated, private bucket for the publisher's state (the saved seal scan, the
             // rolling audit's progress, the mirror's verified commit, the safety latch, the
             // failure count). Never the log's tile bucket; no public access.

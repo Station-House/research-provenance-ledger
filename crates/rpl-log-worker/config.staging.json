@@ -11,6 +11,6 @@
     "max_batch_entries": 256,
     "batch_timeout_millis": 100,
     "clean_interval_secs": 600,
-    "location_hint": "enam",
+    "location_hint": "wnam",
     "test_only_hooks": false
 }

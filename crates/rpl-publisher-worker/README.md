@@ -143,7 +143,8 @@ object that can't be read) is logged at warning level, counted in `consecutive-f
 retried by the next trigger; from `alert_after_failures` (3) in a row the line is `ALERT` at error
 level.
 
-**Page on any error-level line from this Worker** (Workers Logs or Logpush). They are exactly:
+**Page on any error-level line from this Worker** (Workers Logs or Logpush; the deployed
+environments page through the alert Tail Worker, `docs/DEPLOY.md`). They are exactly:
 `SAFETY STOP`, `STOPPED`, `ALERT: N consecutive failed runs` (with `P_seal` = 10 min and
 `P_mmd` = 60 min, three failures leave about half of `P_mmd` to act), `ALERT: the state bucket
 can't be read`, and `ALERT: the rolling audit` (its state can't be read or doesn't decode, no
@@ -232,7 +233,8 @@ stall from; each failed step still logs a warning.
 `config.<DEPLOY_ENV>.json`, embedded by `build.rs` (`RPL_PUBLISHER_CONFIG_FILE` overrides the
 path), validated with the publisher's own checks against the genesis, which is the sequencer's
 `../rpl-log-worker/genesis.<DEPLOY_ENV>.bin` (`RPL_GENESIS_FILE` overrides it), so both Workers
-of one environment are built against the same genesis.
+of one environment are built against the same genesis. The two overrides are for local
+development only: a build for any `DEPLOY_ENV` but `dev` refuses while either is set.
 
 ```jsonc
 {

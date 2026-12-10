@@ -17,12 +17,18 @@ The staging and production environments (D61). No change to the Worker's code.
   (`tile_concurrency` 6, the runtime's simultaneous connections per invocation), and SPEC
   Appendix A's audit bounds and `alert_after_failures`. A unit test checks both against their
   geneses with the publisher's own checks.
+- `wrangler.jsonc`: each deployed environment names its alert Tail Worker in `tail_consumers`
+  (`rpl-alert-staging`, `rpl-alert`), which pages Slack (`docs/DEPLOY.md`).
 
 ### Changed
 
 - `build.rs` refuses a build for any `DEPLOY_ENV` but `dev` while `wrangler.jsonc` still holds a
   placeholder `REPLACE_WITH_<ENV>_...` for that environment (none today; the same rule as the
   sequencer's).
+- `build.rs` refuses, before reading anything, a build for any `DEPLOY_ENV` but `dev` while
+  `RPL_PUBLISHER_CONFIG_FILE` or `RPL_GENESIS_FILE` is set (`config::check_overrides`,
+  unit-tested): a deployed publisher embeds exactly its committed config and the sequencer's
+  committed genesis, never an override left in the operator's shell.
 
 ## 0.1.1 (2026-12-10)
 

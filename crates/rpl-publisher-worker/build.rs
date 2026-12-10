@@ -1,8 +1,8 @@
 //! Selects, validates and embeds the deployment's config and genesis, by `DEPLOY_ENV` (as
 //! `rpl-log-worker`'s `build.rs` does).
 //!
-//! - The config is `RPL_PUBLISHER_CONFIG_FILE` if set (a path relative to this crate, or
-//!   absolute), else `config.<DEPLOY_ENV>.json` (`DEPLOY_ENV` defaults to `dev`).
+//! - The config is `RPL_PUBLISHER_CONFIG_FILE` if set (`dev` only; a path relative to this
+//!   crate, or absolute), else `config.<DEPLOY_ENV>.json` (`DEPLOY_ENV` defaults to `dev`).
 //!   `scripts/e2e.sh` sets it to a copy that points at its local log, fake GitHub and TEST-ONLY
 //!   authorities.
 //! - Outside `DEPLOY_ENV=dev`, the mirror's API base must be exactly `https://api.github.com`
@@ -11,12 +11,18 @@
 //!   unless the build has the `test-only-fake-github` feature, which only the `dev` wrangler
 //!   environment's build enables; the feature itself is refused for any `DEPLOY_ENV` other than
 //!   `dev`.
-//! - The genesis is `RPL_GENESIS_FILE` if set (a path relative to this crate, or absolute), else
-//!   the sequencer's `../rpl-log-worker/genesis.<DEPLOY_ENV>.bin`, so the two Workers of one
-//!   environment can't be built against different geneses by accident. It must decode, name the
-//!   config's origin, be in the timestamp-authority phase, and accept the config's authorities
-//!   (`rpl_publisher::PublisherConfig::new`'s checks: every name in `P_tsa_list`, at most once,
-//!   at least `P_k_tsa`, well-formed URLs, options in range).
+//! - The genesis is `RPL_GENESIS_FILE` if set (`dev` only; a path relative to this crate, or
+//!   absolute), else the sequencer's `../rpl-log-worker/genesis.<DEPLOY_ENV>.bin`, so the two
+//!   Workers of one environment can't be built against different geneses by accident. It must
+//!   decode, name the config's origin, be in the timestamp-authority phase, and accept the
+//!   config's authorities (`rpl_publisher::PublisherConfig::new`'s checks: every name in
+//!   `P_tsa_list`, at most once, at least `P_k_tsa`, well-formed URLs, options in range).
+//! - **The overrides are for local development only.** Outside `DEPLOY_ENV=dev`, the build
+//!   refuses, before it reads anything, if `RPL_PUBLISHER_CONFIG_FILE` or `RPL_GENESIS_FILE` is
+//!   set to a non-empty value (`config::check_overrides`): a deployed environment embeds exactly
+//!   its committed `config.<DEPLOY_ENV>.json` and the sequencer's `genesis.<DEPLOY_ENV>.bin`, so
+//!   an override left in the operator's shell can't ship another environment's config or
+//!   genesis.
 //! - Outside `DEPLOY_ENV=dev`, the build refuses while `wrangler.jsonc` still holds a
 //!   placeholder for that environment: any `REPLACE_WITH_<ENV>_` (`<ENV>` the upper-cased
 //!   `DEPLOY_ENV`, `-` as `_`), the convention for resource IDs known only once the operator has
@@ -41,6 +47,12 @@ fn main() {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
         "DEPLOY_ENV must be ASCII letters, digits and '-'"
     );
+    // First, before reading anything: outside dev, no override of the committed config or
+    // genesis (a value that isn't UTF-8 counts as set).
+    config::check_overrides(&deploy_env, |name| {
+        env::var_os(name).is_some_and(|v| !v.is_empty())
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
     let dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     check_placeholders(&dir, &deploy_env);
