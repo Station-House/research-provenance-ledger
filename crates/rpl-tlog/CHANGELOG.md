@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.4.2 (2026-12-10)
+
+The seal nudge. **Additive:** nothing in 0.4.1 changes, so code written against 0.4.1 builds
+unchanged.
+
+The sequencer writes its seal floor before a seal record enters its pool. If the record is then
+lost (a crash before its sequencing round) and the log stays idle, the log's size stays at the
+floor and every later seal is refused (`size(S) ≤ floor`), while entries that already have
+receipts stay unsealed. A **seal nudge** is the one ordinary entry the operator appends, only in
+that state, so that a seal of the larger tree can be taken. The floor rule itself is unchanged.
+
+### Added
+
+- `seal::SEAL_NUDGE_MAGIC` (`"rpl-seal-nudge/v1\n"`), `seal::SEAL_NUDGE_PREFIX`
+  (`"rpl-seal-nudge/"`), `seal::seal_nudge_entry(floor)` (the canonical entry
+  `rpl-seal-nudge/v1\n<floor>\n`) and `seal::is_seal_nudge` (the prefix `add-entry` refuses, next
+  to `is_reserved_entry`). A nudge is **not** a reserved entry: the scan ignores it, it raises no
+  alarm and moves no floor, and it needs a seal like any other entry. The `seal` module
+  documentation describes it.
+- `api::SEAL_NUDGE_PATH` (`"seal/nudge"`, the operator's endpoint) and `api::SEAL_FLOOR_HEADER`
+  (`"rpl-seal-floor"`, the header on a `409` from `seal` that refused `size(S) ≤ floor`, naming
+  the floor).
+- `tests/v0_4_2.rs`: the format and prefixes, and a scan over a log holding a nudge between two
+  seal records (both count, no alarm).
+
 ## 0.4.1 (2026-12-10)
 
 Seal records (SPEC v0.3.4, D57, the CTO's A′): in the timestamp-authority phase a seal's time

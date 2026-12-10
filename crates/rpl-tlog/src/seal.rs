@@ -134,6 +134,28 @@
 //! with the same rules for each field, exactly `Σ len` bytes after the empty line, and at most
 //! [`MAX_SEAL_RECORD_LEN`] bytes in all ([`SealRequest::from_bytes`], [`SealRequest::to_bytes`]).
 //!
+//! # The seal nudge (`rpl-seal-nudge/v1`), an ordinary entry the operator appends
+//!
+//! ```text
+//! rpl-seal-nudge/v1
+//! <floor>
+//! ```
+//!
+//! Two lines, each ending with a newline; `<floor>` is unsigned decimal without leading zeros
+//! ([`seal_nudge_entry`]). The sequencer writes its **seal floor** (the size of the last seal it
+//! accepted) before the record enters its pool, and refuses any seal with `size(S) ≤ floor`. If
+//! the record is then lost (a crash before its sequencing round) and the log stays idle, the log's
+//! size stays at the floor and every later seal is refused. The operator's
+//! `POST <prefix>/seal/nudge` ([`crate::api::SEAL_NUDGE_PATH`]) appends this one entry, and only
+//! while the log's size is at most the floor, so that a seal of the larger tree can be taken.
+//!
+//! A nudge is **not** a seal record: it doesn't start with [`SEAL_RECORD_PREFIX`], it carries no
+//! signature, and the scan ([`SealScanner`]) treats it like any other entry. It never raises an
+//! alarm and moves no floor, and it needs a seal like any other entry. Readers ignore its content.
+//! The sequencer's `add-entry` refuses entries starting with [`SEAL_NUDGE_PREFIX`]
+//! ([`is_seal_nudge`]), so only the operator's endpoint appends one, and a nudge always means "the
+//! operator moved an idle log past a stuck seal floor".
+//!
 //! # The size budget
 //!
 //! The record must fit one entry, so its tokens share 65 535 bytes with the signature. With the
@@ -208,6 +230,34 @@ pub const MAX_SEAL_TOKEN_LEN: usize = rpl_tsa::limits::MAX_TOKEN_LEN;
 #[must_use]
 pub fn is_reserved_entry(entry: &[u8]) -> bool {
     entry.starts_with(SEAL_RECORD_PREFIX)
+}
+
+/// The first line of a seal nudge, with its newline (see the [module documentation](self)).
+pub const SEAL_NUDGE_MAGIC: &[u8] = b"rpl-seal-nudge/v1\n";
+
+/// What `add-entry` also refuses at the start of a submission: the seal nudge's magic without
+/// its version, so only the operator's `seal/nudge` endpoint appends a nudge.
+pub const SEAL_NUDGE_PREFIX: &[u8] = b"rpl-seal-nudge/";
+
+/// The canonical seal nudge for a stuck seal floor `floor`: `rpl-seal-nudge/v1\n<floor>\n`.
+///
+/// It is an ordinary entry (not [`is_reserved_entry`]): it doesn't start with
+/// [`SEAL_RECORD_PREFIX`], so the scan ignores it, and it needs a seal like any other entry.
+#[must_use]
+pub fn seal_nudge_entry(floor: u64) -> Vec<u8> {
+    let mut entry = SEAL_NUDGE_MAGIC.to_vec();
+    entry.extend_from_slice(floor.to_string().as_bytes());
+    entry.push(b'\n');
+    entry
+}
+
+/// Whether `entry` starts with [`SEAL_NUDGE_PREFIX`]: the sequencer's `add-entry` refuses such
+/// submissions (as it refuses [`is_reserved_entry`] ones), so only the operator appends a nudge.
+/// Unlike a seal record, a copy of a nudge would prove nothing; the refusal keeps a nudge's
+/// meaning clean.
+#[must_use]
+pub fn is_seal_nudge(entry: &[u8]) -> bool {
+    entry.starts_with(SEAL_NUDGE_PREFIX)
 }
 
 /// Why a seal request or record was refused, or a seal record isn't valid.
