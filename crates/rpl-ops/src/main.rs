@@ -1,24 +1,32 @@
 //! `rpl-ops`: operator tools for the Research Provenance Ledger's log.
 //!
 //! ```text
-//! rpl-ops keygen --out <file>
+//! rpl-ops keygen --origin <origin> --out <file>
 //! rpl-ops genesis --params <file.json> --out <genesis.bin> [--force]
 //! rpl-ops dev-setup [--dir <worker dir>] [--origin <origin>] [--force]
 //! ```
 //!
-//! - `keygen` generates a code-1 composite key (ML-DSA-87 + SLH-DSA-SHA2-128s) and writes the
-//!   hex of its secret-key bytes (`rpl_sig::SigningKey::to_bytes`) to a new file with mode 0600,
-//!   refusing to overwrite one. It prints the public key (base64) and its RPL key ID.
+//! - `keygen` generates a code-1 composite key (ML-DSA-87 + SLH-DSA-SHA2-128s) for the log
+//!   `origin` and writes the hex of its secret-key bytes (`rpl_sig::SigningKey::to_bytes`) to a
+//!   new file with mode 0600, refusing to overwrite one. It prints the public key (base64) and
+//!   its RPL key ID.
 //! - `genesis` builds a genesis from a JSON description ([`params`] documents the schema),
 //!   writes its canonical encoding (the log's entry 0) and prints its pin.
 //! - `dev-setup` generates, for the sequencer Worker's local development only, a dev key, a dev
 //!   genesis (the timestamp-authority phase with three placeholder authorities) and the Worker's
 //!   `.dev.vars` (`LOG_SIGNING_KEY` and a random `SUBMIT_TOKEN`), in `<dir>/.dev/` and
 //!   `<dir>/.dev.vars`. None of these files may be committed.
+//!
+//! **Grease collisions.** Azul's checkpoint signing adds a grease signature line under the log's
+//! origin whose signed-note key ID is one of 256 fixed values (`SHA-256("grease\n" ‖ b)[:4]`).
+//! A log key whose note key ID (which depends on the origin) is one of them would collide with
+//! that line and make some checkpoints fail to open, so `keygen` and `dev-setup` generate again
+//! (a 2^-24 chance per key), and `genesis` rejects such a key.
 
 mod params;
 
 use std::{
+    collections::BTreeSet,
     fs,
     io::{self, Write as _},
     path::{Path, PathBuf},
@@ -28,10 +36,11 @@ use std::{
 use base64::{Engine, prelude::BASE64_STANDARD};
 use getrandom::{SysRng, rand_core::UnwrapErr};
 use rpl_tlog::{
-    Genesis,
-    composite::rpl_key_id,
-    rpl_sig::{Algorithm, SigningKey},
+    Genesis, KeyName,
+    composite::{note_key_id, rpl_key_id},
+    rpl_sig::{Algorithm, PublicKey, SigningKey},
 };
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use params::{GenesisJson, dev_genesis_json, encode_hex};
@@ -39,8 +48,12 @@ use params::{GenesisJson, dev_genesis_json, encode_hex};
 /// The log's key algorithm: code 1, ML-DSA-87 + SLH-DSA-SHA2-128s.
 const LOG_KEY_ALG: Algorithm = Algorithm::MlDsa87SlhDsaSha2_128s;
 
+/// The first line of `.dev.vars`.
+const DEV_VARS_HEADER: &str =
+    "# Local development only (rpl-ops dev-setup). Never commit this file.\n";
+
 const USAGE: &str = "usage:
-  rpl-ops keygen --out <file>
+  rpl-ops keygen --origin <origin> --out <file>
   rpl-ops genesis --params <file.json> --out <genesis.bin> [--force]
   rpl-ops dev-setup [--dir <worker dir>] [--origin <origin>] [--force]";
 
@@ -103,8 +116,8 @@ fn run(args: &[String]) -> Result<(), String> {
     let (cmd, rest) = args.split_first().ok_or(USAGE)?;
     match cmd.as_str() {
         "keygen" => {
-            let o = Opts::parse(rest, &["--out"], &[])?;
-            keygen(Path::new(o.require("--out")?))
+            let o = Opts::parse(rest, &["--origin", "--out"], &[])?;
+            keygen(o.require("--origin")?, Path::new(o.require("--out")?))
         }
         "genesis" => {
             let o = Opts::parse(rest, &["--params", "--out"], &["--force"])?;
@@ -165,19 +178,66 @@ fn io_err(path: &Path) -> impl Fn(io::Error) -> String + '_ {
     }
 }
 
-/// A new code-1 log key from the OS's random source.
-fn new_log_key() -> SigningKey {
-    SigningKey::generate(LOG_KEY_ALG, &mut UnwrapErr(SysRng))
+/// The 256 signed-note key IDs of Azul's grease lines: `SHA-256("grease\n" ‖ b)[:4]`, read as
+/// a big-endian `u32`, for every byte `b` (`tlog_checkpoint::gen_grease_signatures`).
+fn grease_key_ids() -> BTreeSet<u32> {
+    (0..=u8::MAX)
+        .map(|b| {
+            let h = Sha256::new()
+                .chain_update(b"grease\n")
+                .chain_update([b])
+                .finalize();
+            u32::from_be_bytes([h[0], h[1], h[2], h[3]])
+        })
+        .collect()
 }
 
-/// The hex of `key`'s secret-key bytes, in zeroizing storage.
-fn secret_hex(key: &SigningKey) -> Zeroizing<String> {
-    Zeroizing::new(encode_hex(&key.to_bytes()))
+/// Whether `key`'s signed-note key ID as `origin`'s log key collides with a grease line's.
+fn collides_with_grease(origin: &str, key: &PublicKey) -> Result<bool, String> {
+    let name = KeyName::new(origin.to_owned()).map_err(|_| format!("bad origin {origin:?}"))?;
+    Ok(grease_key_ids().contains(&note_key_id(&name, key)))
 }
 
-fn keygen(out: &Path) -> Result<(), String> {
-    let key = new_log_key();
-    let mut contents = secret_hex(&key);
+/// A new code-1 log key for `origin` from `generate`, generating again while `bad` holds (at
+/// most 16 tries; a grease collision has probability 2^-24 per key).
+fn new_log_key_with(
+    mut generate: impl FnMut() -> SigningKey,
+    bad: impl Fn(&SigningKey) -> Result<bool, String>,
+) -> Result<SigningKey, String> {
+    for _ in 0..16 {
+        let key = generate();
+        if !bad(&key)? {
+            return Ok(key);
+        }
+    }
+    Err("no usable key after 16 tries".into())
+}
+
+/// A new code-1 log key for `origin` from the OS's random source, whose note key ID doesn't
+/// collide with Azul's grease lines.
+fn new_log_key(origin: &str) -> Result<SigningKey, String> {
+    new_log_key_with(
+        || SigningKey::generate(LOG_KEY_ALG, &mut UnwrapErr(SysRng)),
+        |k| collides_with_grease(origin, k.public_key()),
+    )
+}
+
+/// Appends the lowercase hex of `bytes` to `out` without reallocating (the caller reserves the
+/// capacity), so a secret never lands in an unzeroized buffer.
+fn push_hex(out: &mut Zeroizing<String>, bytes: &[u8]) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    debug_assert!(out.capacity() - out.len() >= 2 * bytes.len());
+    for b in bytes {
+        out.push(char::from(DIGITS[usize::from(b >> 4)]));
+        out.push(char::from(DIGITS[usize::from(b & 0x0f)]));
+    }
+}
+
+fn keygen(origin: &str, out: &Path) -> Result<(), String> {
+    let key = new_log_key(origin)?;
+    let secret = key.to_bytes();
+    let mut contents = Zeroizing::new(String::with_capacity(2 * secret.len() + 1));
+    push_hex(&mut contents, &secret);
     contents.push('\n');
     write_new_file(out, contents.as_bytes(), false, true).map_err(io_err(out))?;
     let pk = key.public_key();
@@ -197,7 +257,25 @@ fn read_genesis_json(path: &Path) -> Result<GenesisJson, String> {
 }
 
 fn build_genesis(json: &GenesisJson) -> Result<Genesis, String> {
-    Genesis::new(json.to_params()?).map_err(|e| e.to_string())
+    let genesis = Genesis::new(json.to_params()?).map_err(|e| e.to_string())?;
+    check_log_keys(&genesis, collides_with_grease)?;
+    Ok(genesis)
+}
+
+/// Rejects a genesis with a log key for which `bad` holds (a grease collision).
+fn check_log_keys(
+    genesis: &Genesis,
+    bad: impl Fn(&str, &PublicKey) -> Result<bool, String>,
+) -> Result<(), String> {
+    for (i, key) in genesis.log_keys().iter().enumerate() {
+        if bad(genesis.origin(), key)? {
+            return Err(format!(
+                "log_keys[{i}]: its signed-note key ID collides with one of Azul's grease lines \
+                 for this origin; generate another key"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn print_genesis(genesis: &Genesis, out: &Path) {
@@ -238,7 +316,7 @@ fn dev_setup(dir: &Path, origin: Option<&str>, force: bool) -> Result<(), String
     let dev_dir: PathBuf = dir.join(".dev");
     fs::create_dir_all(&dev_dir).map_err(io_err(&dev_dir))?;
 
-    let key = new_log_key();
+    let key = new_log_key(&origin)?;
     let json = dev_genesis_json(&origin, key.public_key());
     let genesis = build_genesis(&json)?;
 
@@ -251,12 +329,18 @@ fn dev_setup(dir: &Path, origin: Option<&str>, force: bool) -> Result<(), String
 
     let mut token = Zeroizing::new([0u8; 32]);
     getrandom::fill(token.as_mut()).map_err(|e| format!("random source: {e}"))?;
-    let vars = Zeroizing::new(format!(
-        "# Local development only (rpl-ops dev-setup). Never commit this file.\n\
-         LOG_SIGNING_KEY={}\nSUBMIT_TOKEN={}\n",
-        secret_hex(&key).as_str(),
-        encode_hex(token.as_ref()),
+    // Built in one zeroizing buffer reserved up front, so no secret is ever copied into a
+    // reallocated or temporary string.
+    let secret = key.to_bytes();
+    let mut vars = Zeroizing::new(String::with_capacity(
+        DEV_VARS_HEADER.len() + 16 + 2 * secret.len() + 14 + 2 * token.len() + 2,
     ));
+    vars.push_str(DEV_VARS_HEADER);
+    vars.push_str("LOG_SIGNING_KEY=");
+    push_hex(&mut vars, &secret);
+    vars.push_str("\nSUBMIT_TOKEN=");
+    push_hex(&mut vars, token.as_ref());
+    vars.push('\n');
     let vars_path = dir.join(".dev.vars");
     write_new_file(&vars_path, vars.as_bytes(), force, true).map_err(io_err(&vars_path))?;
 
@@ -287,6 +371,64 @@ mod tests {
     }
 
     #[test]
+    fn grease_key_ids_match_azul() {
+        let ids = grease_key_ids();
+        assert_eq!(ids.len(), 256);
+        // SHA-256("grease\n" ‖ 0x00)[:4].
+        let h = Sha256::digest(b"grease\n\x00");
+        assert!(ids.contains(&u32::from_be_bytes([h[0], h[1], h[2], h[3]])));
+    }
+
+    #[test]
+    fn colliding_keys_are_regenerated_or_rejected() {
+        let keys: Vec<SigningKey> = (1..=3u8)
+            .map(|i| {
+                SigningKey::from_seeds(LOG_KEY_ALG, &[i; 32], &[i; 16], &[i; 16], &[i; 16]).unwrap()
+            })
+            .collect();
+        let bad_ones = [keys[0].public_key().clone(), keys[1].public_key().clone()];
+        let mut next = 0;
+        let key = new_log_key_with(
+            || {
+                let k = &keys[next];
+                next += 1;
+                SigningKey::from_bytes(LOG_KEY_ALG, &k.to_bytes()).unwrap()
+            },
+            |k| Ok(bad_ones.contains(k.public_key())),
+        )
+        .unwrap();
+        assert_eq!(
+            key.public_key(),
+            keys[2].public_key(),
+            "generated again twice"
+        );
+        assert!(
+            new_log_key_with(
+                || SigningKey::from_bytes(LOG_KEY_ALG, &keys[0].to_bytes()).unwrap(),
+                |_| Ok(true)
+            )
+            .is_err()
+        );
+        // A genesis with a colliding key is rejected.
+        let json = dev_genesis_json("x.example/log", keys[0].public_key());
+        let genesis = Genesis::new(json.to_params().unwrap()).unwrap();
+        assert!(check_log_keys(&genesis, |_, _| Ok(false)).is_ok());
+        let err = check_log_keys(&genesis, |_, k| Ok(k == keys[0].public_key())).unwrap_err();
+        assert!(err.contains("grease"), "{err}");
+        // The real predicate on real keys (a collision has probability 2^-24).
+        assert!(!collides_with_grease("x.example/log", keys[2].public_key()).unwrap());
+    }
+
+    #[test]
+    fn hex_into_zeroizing_buffers_without_reallocating() {
+        let mut out = Zeroizing::new(String::with_capacity(6));
+        let cap = out.capacity();
+        push_hex(&mut out, &[0x00, 0xab, 0x7f]);
+        assert_eq!(out.as_str(), "00ab7f");
+        assert_eq!(out.capacity(), cap);
+    }
+
+    #[test]
     fn options_parse_strictly() {
         let a = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         let o = Opts::parse(&a(&["--out", "x", "--force"]), &["--out"], &["--force"]).unwrap();
@@ -303,7 +445,7 @@ mod tests {
     fn keygen_writes_a_0600_file_and_refuses_to_overwrite() {
         let dir = tmp_dir("keygen");
         let out = dir.join("key.hex");
-        keygen(&out).unwrap();
+        keygen("rpl-dev.example/log", &out).unwrap();
         let text = fs::read_to_string(&out).unwrap();
         let bytes = params::decode_hex(text.trim_end()).unwrap();
         let key = SigningKey::from_bytes(LOG_KEY_ALG, &bytes).unwrap();
@@ -316,7 +458,7 @@ mod tests {
                 0o600
             );
         }
-        let err = keygen(&out).unwrap_err();
+        let err = keygen("rpl-dev.example/log", &out).unwrap_err();
         assert!(err.contains("refusing to overwrite"), "{err}");
         assert_eq!(fs::read_to_string(&out).unwrap(), text);
         fs::remove_dir_all(&dir).unwrap();
@@ -371,7 +513,7 @@ mod tests {
     #[test]
     fn genesis_command_builds_from_json() {
         let dir = tmp_dir("genesis");
-        let key = new_log_key();
+        let key = new_log_key("x.example/log").unwrap();
         let json = dev_genesis_json("x.example/log", key.public_key());
         let params = dir.join("g.json");
         fs::write(&params, serde_json::to_string(&json).unwrap()).unwrap();

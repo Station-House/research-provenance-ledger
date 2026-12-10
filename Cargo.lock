@@ -1409,6 +1409,7 @@ dependencies = [
  "rpl-tlog",
  "serde",
  "serde_json",
+ "sha2",
  "zeroize",
 ]
 
