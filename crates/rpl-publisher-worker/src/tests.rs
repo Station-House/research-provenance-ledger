@@ -13,11 +13,12 @@ use std::{
 };
 
 use rpl_publisher::{
-    ErrorClass, HeadUpdate, Http, HttpError, HttpResponse, Mirror, MirrorRefusal, PublishError,
+    AuditState, ErrorClass, HeadUpdate, Http, HttpError, HttpResponse, Mirror, MirrorRefusal,
+    PublishError,
     mirror::note_checkpoint,
     worker_state::{MirrorTip, StateKey, open_object, seal_object},
 };
-use rpl_tlog::{Checkpoint, ConsistencyProofs, Hash, SealScanState};
+use rpl_tlog::{Checkpoint, ConsistencyProofs, Hash, SealScanState, WitnessPolicy};
 
 #[path = "../../rpl-publisher/tests/common/mod.rs"]
 mod common;
@@ -25,17 +26,17 @@ mod common;
 mod fake_github;
 
 use common::{CountingEntropy, MockClock, MockHttp, START_MS, World};
-use fake_github::FakeGitHub;
+use fake_github::{FakeGitHub, Race};
 
 use crate::{
-    config::Config,
+    config::{AuditConfig, Config},
     github::{
         ENTRIES_DIR, GitHubError, GitHubHttp, GitHubMirror, GitHubToken, HEAD_FILE,
         MAX_CATCHUP_COMMITS, Method, Repo, entry_path,
     },
     run::{
         AUDIT_STATE, Bucket, FAILURES, Level, Logger, MIRROR_TIP, SCAN_STATE, STOPPED, Setup,
-        Trigger, Verdict,
+        Trigger, Verdict, cycle_budget_hours,
     },
 };
 
@@ -45,6 +46,11 @@ const STATE_KEY: &[u8] = b"TEST-ONLY-state-hmac-key-0123456789abcdef";
 
 fn state_key() -> StateKey {
     StateKey::new(STATE_KEY).unwrap()
+}
+
+/// The genesis policy of `rpl-publisher`'s test log (every `World`'s: fixed keys).
+fn policy() -> WitnessPolicy {
+    WitnessPolicy::from_genesis(&common::genesis()).unwrap()
 }
 
 /// `GitHubHttp` over `reqwest` (no redirects, no proxy, the cap enforced while reading, the
@@ -158,7 +164,7 @@ fn mirror(fake: &FakeGitHub) -> GitHubMirror<Native> {
 /// A new mirror (a new run), verified from `saved`.
 async fn verified(fake: &FakeGitHub, saved: Option<&MirrorTip>) -> GitHubMirror<Native> {
     let m = mirror(fake);
-    m.verify_tip(saved).await.unwrap();
+    m.verify_tip(saved, &policy()).await.unwrap();
     m
 }
 
@@ -235,7 +241,7 @@ async fn two_published() -> (
 async fn refused(fake: &FakeGitHub, saved: Option<&MirrorTip>) -> GitHubError {
     let tip = fake.lock().tip(BRANCH);
     let m = mirror(fake);
-    let err = m.verify_tip(saved).await.unwrap_err();
+    let err = m.verify_tip(saved, &policy()).await.unwrap_err();
     assert!(err.is_safety(), "{err}");
     assert_eq!(m.safety_fault(), Some(err.to_string()));
     assert_eq!(m.verified_tip(), None);
@@ -256,7 +262,7 @@ async fn publishes_one_commit_per_checkpoint_in_the_mirror_format() {
     // The first run: an empty mirror, and its commit becomes the verified one.
     let m = mirror(&fake);
     assert_eq!(
-        m.verify_tip(None).await.unwrap(),
+        m.verify_tip(None, &policy()).await.unwrap(),
         MirrorTip {
             commit: initial.clone(),
             head_size: None
@@ -381,25 +387,33 @@ async fn a_run_at_the_verified_tip_costs_the_same_whatever_the_mirror_size() {
     assert!(costs[1] <= 14, "{costs:?}");
 }
 
+/// A mirror with `a` published by this mirror: `(world, fake, tip, a)`.
+async fn one_published() -> (World, FakeGitHub, MirrorTip, Checkpoint) {
+    let fake = fake().await;
+    let world = World::new();
+    let m = verified(&fake, None).await;
+    let (a, note_a) = next(&world, 3);
+    put(&m, None, &a, &note_a, &[]).await.unwrap();
+    let tip = m.verified_tip().unwrap();
+    (world, fake, tip, a)
+}
+
 #[tokio::test]
 async fn a_lost_compare_and_swap_is_head_moved_and_writes_nothing() {
-    let (world, fake, tip, a, note_a) = {
-        let fake = fake().await;
-        let world = World::new();
-        let m = verified(&fake, None).await;
-        let (a, note_a) = next(&world, 3);
-        put(&m, None, &a, &note_a, &[]).await.unwrap();
-        let tip = m.verified_tip().unwrap();
-        (world, fake, tip, a, note_a)
-    };
-    let (b, note_b) = next(&world, 10);
     for status in [None, Some(409)] {
-        // Someone pushes between this run's read and its ref update (a commit that changes
-        // nothing, which the history check allows), and GitHub answers 422 (or 409).
+        let (world, fake, tip, a) = one_published().await;
+        let (b, note_b) = next(&world, 10);
+        // Another run publishes `r` (an entry above the head, and the copy) between this run's
+        // read and its ref update, and GitHub answers 422 (or 409).
+        let r_size = a.size + 1;
+        let note_r = world.note_at(r_size);
         let m = verified(&fake, Some(&tip)).await;
         {
             let mut r = fake.lock();
-            r.race_next_patch = Some((HEAD_FILE.into(), note_a.clone()));
+            r.race_next_patch = Some(Race::Files(vec![
+                (entry_path(r_size), note_r.clone()),
+                (HEAD_FILE.into(), note_r.clone()),
+            ]));
             r.not_fast_forward_status = status;
         }
         let err = put(&m, Some(&a), &b, &note_b, &proof(&world, &a, &b))
@@ -409,7 +423,7 @@ async fn a_lost_compare_and_swap_is_head_moved_and_writes_nothing() {
             refusal(&err),
             Some(&MirrorRefusal::HeadMoved {
                 expected: Some(a.size),
-                found: Some(a.size)
+                found: Some(r_size)
             }),
             "{status:?}: {err}"
         );
@@ -427,6 +441,7 @@ async fn a_lost_compare_and_swap_is_head_moved_and_writes_nothing() {
     }
 
     // A stale `previous` is refused before anything is written.
+    let (world, fake, tip, a) = one_published().await;
     let m = verified(&fake, Some(&tip)).await;
     let commits = fake.lock().commits.len();
     let (c, note_c) = next(&world, 1);
@@ -437,23 +452,30 @@ async fn a_lost_compare_and_swap_is_head_moved_and_writes_nothing() {
     );
     assert_eq!(fake.lock().commits.len(), commits);
 
-    // The branch moving after the run verified it: the next read refuses (the next run
-    // verifies the new tip).
-    fake.lock()
-        .foreign_commit(BRANCH, &[(HEAD_FILE, Some(&note_a))]);
+    // The branch moving after the run verified it (another run's publish): the next read
+    // refuses (the next run verifies the new tip).
+    let (r, note_r) = next(&world, 1);
+    fake.lock().foreign_commit(
+        BRANCH,
+        &[
+            (&entry_path(r.size), Some(&note_r)),
+            (HEAD_FILE, Some(&note_r)),
+        ],
+    );
     assert!(matches!(
         m.head().await.unwrap_err(),
         GitHubError::TipMoved { .. }
     ));
 
-    // The next run walks the foreign (empty) commits and publishes over them.
+    // The next run walks the other run's commit and publishes over it.
     let m = verified(&fake, Some(&tip)).await;
     let (d, note_d) = next(&world, 1);
-    put(&m, Some(&a), &d, &note_d, &proof(&world, &a, &d))
+    assert!(d.size > a.size);
+    put(&m, Some(&r), &d, &note_d, &proof(&world, &r, &d))
         .await
         .unwrap();
-    let r = fake.lock();
-    assert_eq!(r.file_at(&r.tip(BRANCH), HEAD_FILE).unwrap(), note_d);
+    let rp = fake.lock();
+    assert_eq!(rp.file_at(&rp.tip(BRANCH), HEAD_FILE).unwrap(), note_d);
 }
 
 /// m4 (7): the mirror re-checks the update itself.
@@ -725,7 +747,7 @@ async fn a_truncated_listing_fails_closed_and_a_run_never_lists_checkpoints() {
     // With no verified commit, emptiness is judged from the root alone (truncated: an error to
     // retry, never "empty").
     fake.lock().truncate_trees = true;
-    let err = mirror(&fake).verify_tip(None).await.unwrap_err();
+    let err = mirror(&fake).verify_tip(None, &policy()).await.unwrap_err();
     assert!(matches!(err, GitHubError::Truncated { .. }), "{err}");
     assert!(!err.is_safety());
 }
@@ -763,6 +785,156 @@ async fn anything_else_in_checkpoints_is_corruption() {
     assert!(m.safety_fault().is_some());
 }
 
+/// `note` with its signature lines removed (the text and the blank line only).
+fn unsigned(note: &[u8]) -> Vec<u8> {
+    let end = note.windows(2).position(|w| w == b"\n\n").unwrap() + 2;
+    note[..end].to_vec()
+}
+
+/// F4 (open question 2): every entry a walked commit adds, not only the largest, must be a
+/// regular file whose note opens under the genesis policy as a checkpoint of its path's size. A
+/// GitHub-only writer can't plant junk, an unsigned or foreign-signed note, a note of another
+/// size, or a symlink at an intermediate size and then cover it with a real larger entry.
+#[tokio::test]
+async fn every_entry_the_walk_meets_must_open_under_the_genesis_policy() {
+    // Each case: the intermediate entry's commit, given `(repo, world, path, size)`, before a
+    // real larger entry with its copy.
+    type Plant = fn(&mut fake_github::Repo, &World, &str, u64);
+    let cases: &[(&str, Plant, &str)] = &[
+        (
+            "junk",
+            |r, _, path, _| {
+                r.foreign_commit(BRANCH, &[(path, Some(b"junk"))]);
+            },
+            "doesn't open under the genesis policy",
+        ),
+        (
+            "an unsigned note",
+            |r, w, path, size| {
+                let note = unsigned(&w.note_at(size));
+                r.foreign_commit(BRANCH, &[(path, Some(&note))]);
+            },
+            "doesn't open under the genesis policy",
+        ),
+        (
+            "a note signed by another key",
+            |r, w, path, size| {
+                let cp = w.state.borrow().log.checkpoint_at(size);
+                let note = w.foreign.sign_checkpoint(&cp).unwrap();
+                r.foreign_commit(BRANCH, &[(path, Some(&note))]);
+            },
+            "doesn't open under the genesis policy",
+        ),
+        (
+            "a log-signed note of another size",
+            |r, w, path, size| {
+                let note = w.note_at(size - 1);
+                r.foreign_commit(BRANCH, &[(path, Some(&note))]);
+            },
+            "its size is",
+        ),
+        (
+            "an oversize file",
+            |r, _, path, _| {
+                r.foreign_commit(BRANCH, &[(path, Some(&vec![b'x'; 1_200_000]))]);
+            },
+            "longer than any note",
+        ),
+        (
+            "a symlink to a real entry",
+            |r, w, path, size| {
+                // The real note of a smaller size, at its own path, then a link to it.
+                let real = entry_path(size - 1);
+                r.foreign_commit(BRANCH, &[(&real, Some(&w.note_at(size - 1)))]);
+                let name = real.rsplit_once('/').unwrap().1;
+                r.foreign_symlink(BRANCH, path, name);
+            },
+            "not a regular file",
+        ),
+    ];
+    for (name, plant, part) in cases {
+        let (world, fake, tip, _, _, b, _) = two_published().await;
+        world.add_entries(4);
+        world.publish();
+        let size = world.checkpoint().size;
+        assert!(size - 1 > b.size);
+        let path = entry_path(size);
+        plant(&mut fake.lock(), &world, &path, size);
+        // A real, larger entry and the copy on top.
+        let (c, note_c) = next(&world, 5);
+        fake.lock().foreign_commit(
+            BRANCH,
+            &[
+                (&entry_path(c.size), Some(&note_c)),
+                (HEAD_FILE, Some(&note_c)),
+            ],
+        );
+        let err = refused(&fake, Some(&tip)).await;
+        assert!(
+            matches!(&err, GitHubError::Corrupt(m) if m.contains(&path) && m.contains(part)),
+            "{name}: {err}"
+        );
+    }
+}
+
+/// F4: the largest entry opens under the genesis policy too, walked or at the verified commit;
+/// an empty commit is refused; each added entry is read once.
+#[tokio::test]
+async fn the_largest_entry_opens_too_and_each_entry_is_read_once() {
+    // The largest entry itself, with the copy byte-identical to it: unsigned, or signed by
+    // another key. Walked, or at the verified commit (read at the tip, no walk).
+    for forge in [
+        (|w: &World, cp: &Checkpoint| unsigned(&w.sign(cp))) as fn(&World, &Checkpoint) -> Vec<u8>,
+        |w: &World, cp: &Checkpoint| w.foreign.sign_checkpoint(cp).unwrap(),
+    ] {
+        let (world, fake, tip, _, _, _, _) = two_published().await;
+        world.add_entries(5);
+        let c = world.checkpoint();
+        let note = forge(&world, &c);
+        let t = fake.lock().foreign_commit(
+            BRANCH,
+            &[(&entry_path(c.size), Some(&note)), (HEAD_FILE, Some(&note))],
+        );
+        let err = refused(&fake, Some(&tip)).await;
+        assert!(
+            matches!(&err, GitHubError::Corrupt(m) if m.contains("genesis policy")),
+            "{err}"
+        );
+        let at_tip = MirrorTip {
+            commit: t,
+            head_size: Some(c.size),
+        };
+        let err = refused(&fake, Some(&at_tip)).await;
+        assert!(
+            matches!(&err, GitHubError::Corrupt(m) if m.contains("doesn't hold a checkpoint")),
+            "{err}"
+        );
+    }
+
+    // An empty commit (the publisher never writes one).
+    let (_, fake, tip, ..) = two_published().await;
+    fake.lock().empty_commits(BRANCH, 1);
+    let err = refused(&fake, Some(&tip)).await;
+    assert!(history(&err, "changes nothing"), "{err}");
+
+    // The cost: each added entry is read once, where it was added; a one-commit catch-up reads
+    // the new entry once and never again at the tip.
+    let (world, fake, tip, _, _, b, _) = two_published().await;
+    let m = verified(&fake, Some(&tip)).await;
+    let (c, note_c) = next(&world, 5);
+    put(&m, Some(&b), &c, &note_c, &proof(&world, &b, &c))
+        .await
+        .unwrap();
+    let before = fake.lock().count("GET", "/contents/");
+    let fresh = verified(&fake, Some(&tip)).await;
+    assert_eq!(fresh.verified_tip(), m.verified_tip());
+    assert_eq!(
+        fake.lock().count("GET", "/contents/") - before,
+        1,
+        "the new entry, read once"
+    );
+}
+
 #[tokio::test]
 async fn the_token_never_appears_in_errors_or_debug_output() {
     // A runtime whose errors quote the request's headers.
@@ -776,7 +948,7 @@ async fn the_token_never_appears_in_errors_or_debug_output() {
         },
         GitHubToken::new(TOKEN.into()).unwrap(),
     );
-    let err = m.verify_tip(None).await.unwrap_err();
+    let err = m.verify_tip(None, &policy()).await.unwrap_err();
     for text in [err.to_string(), format!("{err:?}"), format!("{m:?}")] {
         assert!(!text.contains(TOKEN), "{text}");
     }
@@ -809,7 +981,7 @@ async fn the_token_never_appears_in_errors_or_debug_output() {
         repo(&fake),
         GitHubToken::new("ghp_wrong".into()).unwrap(),
     );
-    let err = wrong.verify_tip(None).await.unwrap_err();
+    let err = wrong.verify_tip(None, &policy()).await.unwrap_err();
     assert!(
         matches!(err, GitHubError::Status { status: 401, .. }),
         "{err}"
@@ -818,7 +990,7 @@ async fn the_token_never_appears_in_errors_or_debug_output() {
 
     // m4 (3): a redirect is an error, and the credential never follows it.
     fake.lock().redirect_next = Some(format!("{}/elsewhere", fake.base()));
-    let err = mirror(&fake).verify_tip(None).await.unwrap_err();
+    let err = mirror(&fake).verify_tip(None, &policy()).await.unwrap_err();
     assert!(
         matches!(err, GitHubError::Status { status: 302, .. }),
         "{err}"
@@ -1384,11 +1556,9 @@ async fn mirror_write_failures_are_counted_and_leave_the_verified_commit() {
                     r.fail_next_patch = Some((422, "Protected branch update failed".into()));
                 }
                 "dropped" => r.fail_next_patch = Some((502, "Bad gateway".into())),
-                _ => {
-                    let t = r.tip(BRANCH);
-                    let copy = r.file_at(&t, HEAD_FILE).unwrap();
-                    r.race_next_patch = Some((HEAD_FILE.into(), copy));
-                }
+                // An overlapping run lands the same publish first (its commit, with the same
+                // tree, on the same parent).
+                _ => r.race_next_patch = Some(Race::SameTree),
             }
         }
         let n = u32::try_from(i).unwrap() + 1;
@@ -1479,11 +1649,11 @@ async fn the_rolling_audit_completes_cycles_and_catches_a_rewritten_state() {
 }
 
 #[tokio::test]
-async fn an_unreadable_or_stale_audit_alerts() {
+async fn an_unreadable_undecodable_or_stalled_audit_alerts() {
     let world = World::new();
     let mut cfg = worker_config();
     cfg.audit.max_entries = 256;
-    cfg.audit.alert_after_hours = 1;
+    cfg.audit.stall_alert_hours = 1;
     let rig = Rig::with_config(&world, cfg).await;
     world.add_entries(2000);
     assert_eq!(rig.trigger().await, Verdict::Done);
@@ -1501,13 +1671,22 @@ async fn an_unreadable_or_stale_audit_alerts() {
         "{lines:?}"
     );
     *rig.bucket.fail_key.borrow_mut() = None;
-    // Six more triggers (an hour): the cycle (2000 entries, 256 a step) isn't done: it pages.
-    let mut paged = false;
-    for _ in 0..6 {
+    // The stall timer: steps run but their progress can't be saved. Within the hour nothing
+    // pages; from an hour after the last saved progress, every trigger does.
+    assert_eq!(rig.trigger().await, Verdict::Done);
+    rig.lines.take();
+    *rig.bucket.fail_put_key.borrow_mut() = Some(AUDIT_STATE);
+    for i in 1..=7 {
         assert_eq!(rig.trigger().await, Verdict::Done);
-        paged |= has(&rig.lines.take(), Level::Error, "hasn't completed");
+        let lines = rig.lines.take();
+        let stalled = has(&lines, Level::Error, "has made no progress for 1 hours");
+        assert_eq!(stalled, i >= 6, "trigger {i}: {lines:?}");
     }
-    assert!(paged);
+    // Progress saved again: no page.
+    *rig.bucket.fail_put_key.borrow_mut() = None;
+    assert_eq!(rig.trigger().await, Verdict::Done);
+    let lines = rig.lines.take();
+    assert!(!lines.iter().any(|(l, _)| *l == Level::Error), "{lines:?}");
     // An authenticated audit state that doesn't decode: a page, and a new cycle.
     rig.bucket.put_auth(&rig.cfg, AUDIT_STATE, b"garbage");
     assert_eq!(rig.trigger().await, Verdict::Done);
@@ -1517,6 +1696,72 @@ async fn an_unreadable_or_stale_audit_alerts() {
         has(&lines, Level::Info, "audit: read entries 0..256"),
         "{lines:?}"
     );
+}
+
+/// F3: the cycle budget scales with the target's size: `max(alert_after_hours, 2 × the hours
+/// its steps need)`, so a large log never pages for its size alone and a small one isn't
+/// noticed a week late.
+#[tokio::test]
+async fn the_cycle_budget_scales_with_the_log() {
+    let world = World::new();
+    let mut cfg = worker_config();
+    cfg.audit.max_entries = 256;
+    cfg.audit.alert_after_hours = 1;
+    let rig = Rig::with_config(&world, cfg).await;
+    world.add_entries(2000);
+    assert_eq!(rig.trigger().await, Verdict::Done);
+    rig.lines.take();
+    let state =
+        AuditState::from_bytes(&rig.bucket.payload(&rig.cfg, AUDIT_STATE).unwrap()).unwrap();
+    let target = state.target().size;
+    // At least 8 steps of 256 entries, 10 minutes apart: 2 hours, so a budget of 4 hours (over
+    // the 1-hour floor).
+    assert!((2000..2048).contains(&target), "{target}");
+    assert_eq!(cycle_budget_hours(&rig.cfg.audit, target, 1), 4);
+    // The cycle restamped as started `ago` hours before the next trigger.
+    let restamp = |ago: u64| {
+        let next = START_MS + (rig.triggers.get() + 1) * 10 * 60_000;
+        let text = String::from_utf8(state.to_bytes()).unwrap();
+        let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
+        lines[3] = format!("{}\n", next - ago * 3_600_000);
+        rig.bucket
+            .put_auth(&rig.cfg, AUDIT_STATE, lines.concat().as_bytes());
+    };
+    restamp(3);
+    assert_eq!(rig.trigger().await, Verdict::Done);
+    let lines = rig.lines.take();
+    assert!(!lines.iter().any(|(l, _)| *l == Level::Error), "{lines:?}");
+    restamp(5);
+    assert_eq!(rig.trigger().await, Verdict::Done);
+    let lines = rig.lines.take();
+    assert!(
+        has(
+            &lines,
+            Level::Error,
+            "started 5 hours ago and hasn't completed"
+        ) && has(&lines, Level::Error, "its budget is 4 hours"),
+        "{lines:?}"
+    );
+
+    // The arithmetic: a size-bound and a seal-bound cycle, the floor, and no overflow.
+    let a = &rig.cfg.audit;
+    // One step: 10 minutes, rounded up to an hour, doubled; or the floor if it is more.
+    assert_eq!(cycle_budget_hours(a, 256, 0), 2);
+    let floor = AuditConfig {
+        alert_after_hours: 24,
+        ..a.clone()
+    };
+    assert_eq!(cycle_budget_hours(&floor, 256, 0), 24);
+    // 65 536 000 entries: 16 000 steps of 4 096, 2 667 hours, doubled.
+    let big = AuditConfig {
+        max_entries: 4096,
+        max_seal_records: 64,
+        ..a.clone()
+    };
+    assert_eq!(cycle_budget_hours(&big, 65_536_000, 0), 2 * 2667);
+    // 64 000 seals among 128 000 entries: 1 000 steps of 64 records, 167 hours, doubled.
+    assert_eq!(cycle_budget_hours(&big, 128_000, 64_000), 2 * 167);
+    assert!(cycle_budget_hours(&big, u64::MAX, u64::MAX) > 0);
 }
 
 #[tokio::test]
@@ -1546,7 +1791,7 @@ async fn the_core_and_check_mirror_over_the_github_mirror() {
     fake.lock()
         .foreign_commit(BRANCH, &[(HEAD_FILE, Some(&forged))]);
     let m = mirror(&fake);
-    let err = m.verify_tip(Some(&tip)).await.unwrap_err();
+    let err = m.verify_tip(Some(&tip), &policy()).await.unwrap_err();
     assert!(err.is_safety(), "{err}");
     // And the core, if it ran on an unverified mirror anyway, stops on a mirror fault.
     let err = common::run(&world, &config, &m).await.unwrap_err();

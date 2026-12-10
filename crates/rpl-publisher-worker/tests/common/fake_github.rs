@@ -38,7 +38,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-/// A tree: name to (kind, object), kind `blob` or `tree`.
+/// A tree: name to (kind, object), kind `blob`, `tree` or `symlink` (a blob holding the target,
+/// listed with mode `120000`).
 type Tree = BTreeMap<String, (String, String)>;
 
 /// One request as the fake saw it.
@@ -47,6 +48,15 @@ pub struct Seen {
     pub method: String,
     pub path: String,
     pub authorization: Option<String>,
+}
+
+/// A commit someone else pushes just before the next `PATCH`.
+pub enum Race {
+    /// A foreign commit setting these files (path, bytes).
+    Files(Vec<(String, Vec<u8>)>),
+    /// A commit with the same tree and parents as the one the `PATCH` names: an overlapping
+    /// run's identical publish.
+    SameTree,
 }
 
 /// A TEST-ONLY authority's answer to an `rpl-tsa` request body, or `None` to refuse it.
@@ -72,8 +82,9 @@ pub struct Repo {
     pub redirect_next: Option<String>,
     /// Set by `route` for `serve`: a `Link` header to send.
     link: Option<String>,
-    /// Before the next `PATCH`, push this foreign commit (path, bytes) to the branch.
-    pub race_next_patch: Option<(String, Vec<u8>)>,
+    /// Before the next `PATCH`, push this commit to the branch, so the `PATCH` loses the
+    /// compare-and-swap.
+    pub race_next_patch: Option<Race>,
     /// Answer the next `PATCH` with this status and message, without moving the ref.
     pub fail_next_patch: Option<(u16, String)>,
     /// Close the connection of the next `PATCH` without answering, after applying it.
@@ -143,7 +154,24 @@ impl Repo {
         self.put_tree(tree)
     }
 
-    /// The file at `path` in `commit`.
+    /// The tree item (kind, object) at `path` in `commit`.
+    fn item_at(&self, commit: &str, path: &str) -> Option<(String, String)> {
+        let mut tree = &self.trees[&self.commits[commit].0];
+        let mut parts = path.split('/').peekable();
+        while let Some(part) = parts.next() {
+            let (kind, sha) = tree.get(part)?;
+            if parts.peek().is_none() {
+                return Some((kind.clone(), sha.clone()));
+            }
+            if kind != "tree" {
+                return None;
+            }
+            tree = &self.trees[sha];
+        }
+        None
+    }
+
+    /// The file at `path` in `commit` (a regular file: not a symlink's target).
     pub fn file_at(&self, commit: &str, path: &str) -> Option<Vec<u8>> {
         let mut tree = &self.trees[&self.commits[commit].0];
         let mut parts = path.split('/').peekable();
@@ -230,6 +258,18 @@ impl Repo {
             out.push(c);
         }
         out
+    }
+
+    /// Someone else pushes a commit to `branch` adding a symlink at `path` to `target` (relative
+    /// to the link's directory, as Git stores it).
+    pub fn foreign_symlink(&mut self, branch: &str, path: &str, target: &str) -> String {
+        let parent = self.tip(branch);
+        let tree = self.commits[&parent].0.clone();
+        let blob = self.put_blob(target.as_bytes());
+        let tree = self.set_path(Some(&tree), path, Some(("symlink", &blob)));
+        let commit = self.put_commit(&tree, vec![parent], "a foreign symlink");
+        self.branches.insert(branch.to_owned(), commit.clone());
+        commit
     }
 
     /// Someone else pushes a commit to `branch` setting (or, with `None`, deleting) files.
@@ -475,7 +515,11 @@ impl FakeGitHub {
                         let items: Vec<Value> = tree
                             .iter()
                             .map(|(name, (kind, sha))| {
-                                let mode = if kind == "tree" { "040000" } else { "100644" };
+                                let (mode, kind) = match kind.as_str() {
+                                    "tree" => ("040000", "tree"),
+                                    "symlink" => ("120000", "blob"),
+                                    _ => ("100644", "blob"),
+                                };
                                 let mut item =
                                     json!({ "path": name, "mode": mode, "type": kind, "sha": sha });
                                 if kind == "blob" {
@@ -511,6 +555,26 @@ impl FakeGitHub {
                 if !repo.commits.contains_key(commit) {
                     return not_found;
                 }
+                // A symlink: GitHub serves its target's content under the target's path if that
+                // is a regular file, else the link itself.
+                let mut file = file.to_owned();
+                if let Some((kind, sha)) = repo.item_at(commit, &file)
+                    && kind == "symlink"
+                {
+                    let target = String::from_utf8_lossy(&repo.blobs[&sha]).into_owned();
+                    let resolved = match file.rsplit_once('/') {
+                        Some((dir, _)) => format!("{dir}/{target}"),
+                        None => target.clone(),
+                    };
+                    if repo.file_at(commit, &resolved).is_none() {
+                        return (
+                            200,
+                            json!({ "type": "symlink", "path": file, "target": target, "size": target.len() }),
+                        );
+                    }
+                    file = resolved;
+                }
+                let file = file.as_str();
                 match repo.file_at(commit, file) {
                     Some(bytes) if bytes.len() > 1_000_000 => (
                         403,
@@ -621,8 +685,25 @@ impl FakeGitHub {
             }
             ("PATCH", p) if p.starts_with("git/refs/heads/") => {
                 let branch = p["git/refs/heads/".len()..].to_owned();
-                if let Some((path, bytes)) = repo.race_next_patch.take() {
-                    repo.foreign_commit(&branch, &[(&path, Some(&bytes))]);
+                match repo.race_next_patch.take() {
+                    Some(Race::Files(files)) => {
+                        let files: Vec<(&str, Option<&[u8]>)> = files
+                            .iter()
+                            .map(|(p, b)| (p.as_str(), Some(b.as_slice())))
+                            .collect();
+                        repo.foreign_commit(&branch, &files);
+                    }
+                    Some(Race::SameTree) => {
+                        if let Some((tree, parents, _)) = body["sha"]
+                            .as_str()
+                            .and_then(|c| repo.commits.get(c))
+                            .cloned()
+                        {
+                            let c = repo.put_commit(&tree, parents, "an overlapping run's commit");
+                            repo.branches.insert(branch.clone(), c);
+                        }
+                    }
+                    None => {}
                 }
                 if let Some((status, message)) = repo.fail_next_patch.take() {
                     return (status, json!({ "message": message }));

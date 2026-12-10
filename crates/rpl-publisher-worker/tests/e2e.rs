@@ -278,7 +278,7 @@ async fn publisher_worker_end_to_end() {
         log: env("WRANGLER_LOG"),
         client: client.clone(),
     };
-    let key = StateKey::new(env("STATE_HMAC_KEY").as_bytes()).unwrap();
+    let key = StateKey::from_secret(env("STATE_HMAC_KEY").as_bytes()).unwrap();
     let scratch = std::path::PathBuf::from(env("PERSIST")).join("e2e-objects");
     std::fs::create_dir_all(&scratch).unwrap();
     let now = std::time::SystemTime::now()

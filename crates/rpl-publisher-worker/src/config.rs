@@ -53,7 +53,8 @@ pub struct Config {
     pub test_only_fake_github: bool,
 }
 
-/// The rolling audit's bounds per step, and its alert.
+/// The rolling audit's bounds per step, and its two alerts (`crate::run`): a stall timer and a
+/// size-scaled cycle budget.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AuditConfig {
@@ -64,9 +65,13 @@ pub struct AuditConfig {
     /// The tile fetches after which a step stops, at least 1, checked at each bundle boundary
     /// (`AuditBounds::max_tile_fetches`).
     pub max_tile_fetches: u32,
-    /// Page the operator (an `ALERT` line) on every trigger once a cycle has run this many
-    /// hours without completing, at least 1.
+    /// The cycle budget's floor, at least 1: page the operator (an `ALERT` line) on every
+    /// trigger once a cycle has run longer than `max(alert_after_hours, CYCLE_BUDGET_FACTOR ×
+    /// the hours its size needs)` without completing (`crate::run::cycle_budget_hours`).
     pub alert_after_hours: u32,
+    /// The stall timer, at least 1: page on every trigger once no audit step has made progress
+    /// for this many hours (every successful run makes one, whatever the log's size).
+    pub stall_alert_hours: u32,
 }
 
 impl AuditConfig {
@@ -313,6 +318,9 @@ impl Config {
         if self.audit.alert_after_hours == 0 {
             return Err("audit.alert_after_hours must be positive".into());
         }
+        if self.audit.stall_alert_hours == 0 {
+            return Err("audit.stall_alert_hours must be positive".into());
+        }
         if self.alert_after_failures == 0 {
             return Err("alert_after_failures must be positive".into());
         }
@@ -468,6 +476,10 @@ mod tests {
             },
             AuditConfig {
                 alert_after_hours: 0,
+                ..dev().audit
+            },
+            AuditConfig {
+                stall_alert_hours: 0,
                 ..dev().audit
             },
         ] {

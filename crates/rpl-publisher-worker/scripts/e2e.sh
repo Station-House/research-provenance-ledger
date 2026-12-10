@@ -85,7 +85,8 @@ cat >.dev/config.json <<JSON
         "max_entries": 4096,
         "max_seal_records": 64,
         "max_tile_fetches": 128,
-        "alert_after_hours": 168
+        "alert_after_hours": 24,
+        "stall_alert_hours": 6
     },
     "alert_after_failures": 3,
     "test_only_fake_github": true

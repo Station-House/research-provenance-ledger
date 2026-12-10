@@ -55,8 +55,9 @@
 //! or more consecutive failures (`ALERT: N consecutive failed runs`; with `P_seal` = 10 min and
 //! `P_mmd` = 60 min, 3 failures leave about half of `P_mmd` to act), an unreadable state bucket
 //! (`ALERT: the state bucket`), an audit state that can't be read or doesn't decode (`ALERT: the
-//! rolling audit`), and an audit cycle older than `audit.alert_after_hours` (`ALERT: the rolling
-//! audit`).
+//! rolling audit`), no audit progress for `audit.stall_alert_hours` (`ALERT: the rolling audit
+//! has made no progress`), and an audit cycle past its budget, [`cycle_budget_hours`], which
+//! scales with the log (`ALERT: the rolling audit's cycle`).
 //!
 //! **Overlapping triggers** (a run longer than `P_seal`) are safe: the mirror's compare-and-swap
 //! lets one publish win (the other fails with `HeadMoved` or `TipMoved`, counted as a failure),
@@ -85,7 +86,7 @@ use rpl_publisher::{
 use rpl_tlog::SealScanState;
 
 use crate::{
-    config::Config,
+    config::{AuditConfig, Config},
     github::{GitHubHttp, GitHubMirror},
 };
 
@@ -104,6 +105,30 @@ pub const FAILURES: &str = "consecutive-failures";
 const MAX_LATCH_QUOTE: usize = 512;
 
 const HOUR_MS: u64 = 3_600_000;
+
+/// The interval between triggers, so between rolling-audit steps: `P_seal`, the Cron Trigger
+/// `*/10 * * * *` (`wrangler.jsonc`). Only the cycle budget's estimate uses it.
+pub const STEP_INTERVAL_MS: u64 = 10 * 60_000;
+
+/// The slack on a cycle's expected duration before its budget pages ([`cycle_budget_hours`]):
+/// a cycle may take twice the steps its size needs (steps cut short by the tile-fetch bound, a
+/// seal record cutting a bundle, runs that failed) before it is late.
+pub const CYCLE_BUDGET_FACTOR: u64 = 2;
+
+/// A rolling-audit cycle's budget in hours, for a target of `target_size` entries of which
+/// `seals` are counted seal records (the saved state's, below the target):
+/// `max(audit.alert_after_hours, CYCLE_BUDGET_FACTOR × expected)`, where `expected` is the
+/// steps the cycle needs at least (`target_size / max_entries` or `seals / max_seal_records`,
+/// rounded up, whichever is more) times [`STEP_INTERVAL_MS`], in whole hours rounded up. A
+/// fixed budget would page forever on a log grown past it; this one grows with the log.
+#[must_use]
+pub fn cycle_budget_hours(audit: &AuditConfig, target_size: u64, seals: u64) -> u64 {
+    let steps = target_size
+        .div_ceil(audit.max_entries.max(1))
+        .max(seals.div_ceil(u64::from(audit.max_seal_records.max(1))));
+    let expected = steps.saturating_mul(STEP_INTERVAL_MS).div_ceil(HOUR_MS);
+    u64::from(audit.alert_after_hours).max(CYCLE_BUDGET_FACTOR.saturating_mul(expected))
+}
 
 /// The Worker's state bucket.
 #[allow(async_fn_in_trait)]
@@ -414,7 +439,10 @@ impl<B: Bucket, H: Http, C: Clock, E: Entropy, L: Logger> Trigger<'_, B, H, C, E
             },
             Err(e) => return self.state_error(e).await,
         };
-        if let Err(e) = mirror.verify_tip(saved_tip.as_ref()).await {
+        if let Err(e) = mirror
+            .verify_tip(saved_tip.as_ref(), publisher.log().policy())
+            .await
+        {
             return if e.is_safety() {
                 self.latch(&format!("Safety: {e}")).await
             } else {
@@ -583,20 +611,6 @@ impl<B: Bucket, H: Http, C: Clock, E: Entropy, L: Logger> Trigger<'_, B, H, C, E
             }
             Err(StateError::Tampered(e)) => return Some(format!("Safety: {e}")),
         };
-        if let Some(p) = progress.as_ref().filter(|p| !p.is_complete()) {
-            let hours = self.scheduled_ms.saturating_sub(p.started_ms()) / HOUR_MS;
-            if hours >= u64::from(self.config.audit.alert_after_hours) {
-                self.log.log(
-                    Level::Error,
-                    &format!(
-                        "ALERT: the rolling audit's cycle to size {} started {hours} hours ago \
-                         and hasn't completed (at size {})",
-                        p.target().size,
-                        p.scan().head().size
-                    ),
-                );
-            }
-        }
         let step = AuditStep {
             main: &main,
             progress: progress.as_ref(),
@@ -612,7 +626,7 @@ impl<B: Bucket, H: Http, C: Clock, E: Entropy, L: Logger> Trigger<'_, B, H, C, E
         )
         .await
         {
-            Ok(o) => o,
+            Ok(o) => Some(o),
             Err(e) if e.class() == ErrorClass::Safety => {
                 return Some(format!("the rolling audit: {}", failure_line(&e)));
             }
@@ -624,22 +638,71 @@ impl<B: Bucket, H: Http, C: Clock, E: Entropy, L: Logger> Trigger<'_, B, H, C, E
                         failure_line(&e)
                     ),
                 );
-                return None;
+                None
             }
         };
-        let (state, line) = audit_line(outcome, self.scheduled_ms);
-        self.log.log(Level::Info, &line);
-        if let Some(state) = state
-            && let Err(e) = self
-                .put_state(state_key, AUDIT_STATE, &state.to_bytes())
-                .await
-        {
-            self.log.log(
-                Level::Warn,
-                &format!("audit: its progress wasn't saved ({e}); the next step redoes it"),
-            );
+        // The progress as saved now: this step's if it was saved, else the last one.
+        let mut saved = progress;
+        if let Some(outcome) = outcome {
+            let (state, line) = audit_line(outcome, self.scheduled_ms);
+            self.log.log(Level::Info, &line);
+            if let Some(state) = state {
+                match self
+                    .put_state(state_key, AUDIT_STATE, &state.to_bytes())
+                    .await
+                {
+                    Ok(()) => saved = Some(state),
+                    Err(e) => self.log.log(
+                        Level::Warn,
+                        &format!("audit: its progress wasn't saved ({e}); the next step redoes it"),
+                    ),
+                }
+            }
+        }
+        if let Some(p) = &saved {
+            self.audit_alerts(p, &main);
         }
         None
+    }
+
+    /// The rolling audit's two alerts on the progress as saved: no step has made progress for
+    /// `audit.stall_alert_hours` (the stall timer), or the cycle has run past its budget
+    /// ([`cycle_budget_hours`], which scales with the target's size).
+    fn audit_alerts(&self, p: &AuditState, main: &SealScanState) {
+        let audit = &self.config.audit;
+        let idle = self.scheduled_ms.saturating_sub(p.last_progress_ms()) / HOUR_MS;
+        if idle >= u64::from(audit.stall_alert_hours) {
+            self.log.log(
+                Level::Error,
+                &format!(
+                    "ALERT: the rolling audit has made no progress for {idle} hours \
+                     (audit.stall_alert_hours {}): the cycle to size {} is at size {}",
+                    audit.stall_alert_hours,
+                    p.target().size,
+                    p.scan().head().size
+                ),
+            );
+        }
+        if !p.is_complete() {
+            let target = p.target().size;
+            let seals = main
+                .counted_at()
+                .values()
+                .filter(|leaf| **leaf < target)
+                .count();
+            let budget = cycle_budget_hours(audit, target, seals as u64);
+            let hours = self.scheduled_ms.saturating_sub(p.started_ms()) / HOUR_MS;
+            if hours >= budget {
+                self.log.log(
+                    Level::Error,
+                    &format!(
+                        "ALERT: the rolling audit's cycle to size {target} started {hours} hours \
+                         ago and hasn't completed (at size {}): its budget is {budget} hours",
+                        p.scan().head().size
+                    ),
+                );
+            }
+        }
     }
 
     /// The latch check every trigger starts with: `Some` (and the error line) if the run must

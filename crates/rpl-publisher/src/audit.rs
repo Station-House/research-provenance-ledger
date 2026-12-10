@@ -119,13 +119,14 @@ impl AuditBounds {
 }
 
 /// The rolling audit's progress between steps: the cycle's pinned target, when the cycle
-/// started, and the state of a scan from leaf 0 up to some size at most the target's (its head's
-/// root computed from the log's authenticated tiles). A complete cycle's state has its head at
-/// the target.
+/// started, when a step last made progress, and the state of a scan from leaf 0 up to some size
+/// at most the target's (its head's root computed from the log's authenticated tiles). A
+/// complete cycle's state has its head at the target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditState {
     target: Checkpoint,
     started_ms: u64,
+    last_progress_ms: u64,
     scan: SealScanState,
 }
 
@@ -189,6 +190,15 @@ impl AuditState {
         self.started_ms
     }
 
+    /// When a step last made progress (the host's clock, Unix ms; at least
+    /// [`AuditState::started_ms`]). Every step that returns a state read at least one entry
+    /// (or completed the cycle), so this is the step's time: a host alerts when it is old (the
+    /// audit stalled, whatever the log's size).
+    #[must_use]
+    pub fn last_progress_ms(&self) -> u64 {
+        self.last_progress_ms
+    }
+
     /// The audit's scan so far (its head is the size reached).
     #[must_use]
     pub fn scan(&self) -> &SealScanState {
@@ -202,14 +212,16 @@ impl AuditState {
     }
 
     /// The encoding: `rpl-publisher-audit-state/v1`, the target's size, its root (hex), the
-    /// cycle's start (decimal ms), one line each, then the scan's `rpl-seal-scan-state/v1`.
+    /// cycle's start and the last progress (decimal ms), one line each, then the scan's
+    /// `rpl-seal-scan-state/v1`.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = format!(
-            "{AUDIT_MAGIC}\n{}\n{}\n{}\n",
+            "{AUDIT_MAGIC}\n{}\n{}\n{}\n{}\n",
             self.target.size,
             hex(&self.target.root.0),
-            self.started_ms
+            self.started_ms,
+            self.last_progress_ms
         )
         .into_bytes();
         out.extend_from_slice(&self.scan.to_bytes());
@@ -217,7 +229,8 @@ impl AuditState {
     }
 
     /// Decodes [`AuditState::to_bytes`]'s encoding, strictly: the scan's head is at most the
-    /// target, and equal to it at the target's size.
+    /// target, and equal to it at the target's size; the last progress is no earlier than the
+    /// start.
     ///
     /// # Errors
     ///
@@ -240,6 +253,9 @@ impl AuditState {
         let size = parse_u64(line()?).ok_or_else(|| bad("target size"))?;
         let root = unhex32(line()?).ok_or_else(|| bad("target root"))?;
         let started_ms = parse_u64(line()?).ok_or_else(|| bad("start"))?;
+        let last_progress_ms = parse_u64(line()?)
+            .filter(|t| *t >= started_ms)
+            .ok_or_else(|| bad("last progress"))?;
         let scan = SealScanState::from_bytes(rest).map_err(|e| AuditStateError(e.to_string()))?;
         let target = Checkpoint {
             origin: scan.head().origin.clone(),
@@ -252,6 +268,7 @@ impl AuditState {
         Ok(Self {
             target,
             started_ms,
+            last_progress_ms,
             scan,
         })
     }
@@ -264,7 +281,7 @@ pub struct AuditStep<'s> {
     pub main: &'s SealScanState,
     /// The last step's progress (authenticated), `None` before the first.
     pub progress: Option<&'s AuditState>,
-    /// The host's clock (Unix ms): stamps a new cycle.
+    /// The host's clock (Unix ms): stamps a new cycle, and the progress this step makes.
     pub now_ms: u64,
     /// The step's bounds.
     pub bounds: AuditBounds,
@@ -444,12 +461,15 @@ pub async fn audit_step<H: Http, C: Clock>(
         return Err(PublishError::ScanAlarms(scan.alarms().to_vec()));
     }
 
+    // `read_bounded` reads at least one entry below the target: this step made progress.
+    let last_progress_ms = now_ms.max(started_ms);
     if to < target.size {
         let state = state_at(&log, &scan, &l_cp, to, &mut tiles).await?;
         return Ok(AuditOutcome::Progress {
             state: AuditState {
                 target,
                 started_ms,
+                last_progress_ms,
                 scan: state,
             },
             from,
@@ -472,6 +492,7 @@ pub async fn audit_step<H: Http, C: Clock>(
         state: AuditState {
             target,
             started_ms,
+            last_progress_ms,
             scan: state,
         },
         from,
@@ -556,7 +577,8 @@ async fn read_bounded<'a, H: Http, C: Clock>(
     counting: &Counting<'_, H>,
     tiles: &mut TileSet,
 ) -> Result<(u64, u32), PublishError> {
-    let end_cap = target.min((from / BUNDLE) * BUNDLE + bounds.max_entries);
+    // Saturating: a library caller's `max_entries` may be any multiple of 256, up to the top.
+    let end_cap = target.min(((from / BUNDLE) * BUNDLE).saturating_add(bounds.max_entries));
     let (mut at, mut records) = (from, 0u32);
     while at < end_cap {
         if at > from
@@ -565,7 +587,7 @@ async fn read_bounded<'a, H: Http, C: Clock>(
         {
             break;
         }
-        let bundle_end = end_cap.min((at / BUNDLE + 1) * BUNDLE);
+        let bundle_end = end_cap.min((at / BUNDLE + 1).saturating_mul(BUNDLE));
         let entries = log.entries(l.checkpoint(), at..bundle_end, tiles).await?;
         let mut stop = bundle_end;
         for (index, entry) in (at..).zip(&entries) {

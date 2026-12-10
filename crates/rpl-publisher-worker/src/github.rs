@@ -53,15 +53,24 @@
 //!   against a **strict allowlist**: at most one `checkpoints/<20-digit size>`, `added` (no
 //!   rename), of a size above every entry so far (the verified head's size, then each added
 //!   one); and `checkpoint`, `added` or `modified`. Anything else (a deletion, a modified entry, a
-//!   rename, any other path) is a `History` error, as is a file list that may be partial (a
-//!   `Link: rel="next"`, [`MAX_COMMIT_FILES`] files or more, or none) or a commit too large to
-//!   be one the publisher wrote. `/compare` is never used (it truncates its file list silently
-//!   and shows only the net diff);
+//!   rename, any other path, or no change at all) is a `History` error, as is a file list that
+//!   may be partial (a `Link` with relation `next`, [`MAX_COMMIT_FILES`] files or more, or none)
+//!   or a commit too large to be one the publisher wrote. `/compare` is never used (it truncates
+//!   its file list silently and shows only the net diff);
+//! - **every entry a walked commit adds** is then read where it was added and must be a regular
+//!   file holding a note that opens under the genesis policy (a log signature) as a checkpoint of
+//!   the size its path names: junk, an unsigned or foreign-signed note, a note of another size,
+//!   an oversize file or a symlink at any size, intermediate or largest, is a
+//!   [`GitHubError::Corrupt`]. Each costs one request, except the largest, whose bytes the tip's
+//!   check reuses (no later commit can have touched it), so a one-commit catch-up costs nothing
+//!   extra. What a writer without the log's key can still plant is a genuine log-signed
+//!   checkpoint that was never sealed (from `GET /checkpoint`); `rpl-publisher check-mirror`
+//!   reports that (`MirroredWithoutSeal`), SPEC §7.3's residual;
 //! - at the tip, with `max` the largest entry so tracked, `checkpoint` and `checkpoints/<max>`
-//!   must both be regular files and byte-identical (with no entries, `checkpoint` must be
-//!   absent): a copy that isn't the largest entry is refused
-//!   ([`MirrorRefusal::ForeignHeadCopy`]), and a missing largest entry or copy is a `History`
-//!   error.
+//!   must both be regular files and byte-identical, and the entry must open under the genesis
+//!   policy as a checkpoint of `max` (with no entries, `checkpoint` must be absent): a copy that
+//!   isn't the largest entry is refused ([`MirrorRefusal::ForeignHeadCopy`]), and a missing
+//!   largest entry or copy is a `History` error.
 //!
 //! Then the tip is the verified commit: every later read in the run checks that the branch is
 //! still there ([`GitHubError::TipMoved`] otherwise: the next run verifies the new tip), and a
@@ -84,6 +93,11 @@
 //!
 //! [`Mirror::history`] (audits only) lists `checkpoints/` with the trees API and fails closed on
 //! a truncated listing; audit a large mirror from a clone.
+//!
+//! A file read through the contents API whose answer isn't JSON (a truncated body, a proxy's
+//! page sent with `200`) is [`GitHubError::Malformed`], a fault to retry; only a well-formed
+//! answer that isn't a regular file at that path (a directory's array, a symlink, a submodule)
+//! is evidence.
 //!
 //! # The head copy
 //!
@@ -108,6 +122,7 @@ use rpl_publisher::{
     mirror::{check_update, note_checkpoint},
     worker_state::{MirrorTip, is_object_name},
 };
+use rpl_tlog::WitnessPolicy;
 use serde::Deserialize;
 use serde_json::json;
 use thiserror::Error;
@@ -438,6 +453,25 @@ struct RestCommit {
     files: Option<Vec<CommitFile>>,
 }
 
+/// Whether a `Link` header (RFC 8288) has a link with relation type `next`: the `rel`
+/// parameter's name and value compared case-insensitively, the value quoted or not, and one of
+/// its space-separated types.
+fn has_next_link(header: &str) -> bool {
+    header.split(',').any(|link| {
+        link.split(';').skip(1).any(|param| {
+            let Some((name, value)) = param.split_once('=') else {
+                return false;
+            };
+            name.trim().eq_ignore_ascii_case("rel")
+                && value
+                    .trim()
+                    .trim_matches('"')
+                    .split_ascii_whitespace()
+                    .any(|t| t.eq_ignore_ascii_case("next"))
+        })
+    })
+}
+
 /// Base64 with GitHub's line breaks.
 fn decode_base64(content: &str) -> Option<Vec<u8>> {
     let compact: String = content
@@ -477,6 +511,10 @@ fn check_files(
         verified: verified.to_owned(),
         why: format!("commit {commit}: {why}"),
     };
+    // The publisher never writes a commit that changes nothing.
+    if files.is_empty() {
+        return Err(history("it changes nothing".into()));
+    }
     let mut added = false;
     for f in files {
         let name: String = f.filename.chars().take(80).collect();
@@ -790,7 +828,16 @@ impl<T: GitHubHttp> GitHubMirror<T> {
             _ => return Err(self.status_error(what, &resp)),
         }
         let not_a_file = || GitHubError::Corrupt(format!("{file} is not a regular file"));
-        let c: ContentResponse = serde_json::from_slice(&resp.body).map_err(|_| not_a_file())?;
+        // A body that isn't JSON (truncated, or a proxy's error page sent with `200`) is a fault
+        // to retry; only a well-formed answer that isn't a file is evidence. A directory is a
+        // JSON array.
+        let value: serde_json::Value = serde_json::from_slice(&resp.body)
+            .map_err(|e| Self::malformed(&what, &self.redact(&format!("invalid JSON ({e})"))))?;
+        if value.is_array() {
+            return Err(not_a_file());
+        }
+        let c: ContentResponse = serde_json::from_value(value)
+            .map_err(|e| Self::malformed(&what, &self.redact(&e.to_string())))?;
         if c.kind != "file" || c.path != file {
             return Err(not_a_file());
         }
@@ -837,10 +884,7 @@ impl<T: GitHubHttp> GitHubMirror<T> {
         if resp.status != 200 {
             return Err(self.status_error(what, &resp));
         }
-        if resp
-            .header("link")
-            .is_some_and(|l| l.contains("rel=\"next\""))
-        {
+        if resp.header("link").is_some_and(has_next_link) {
             return Err(history(format!("commit {commit}'s file list is paginated")));
         }
         let c: RestCommit = self.parse(&what, &resp)?;
@@ -866,7 +910,9 @@ impl<T: GitHubHttp> GitHubMirror<T> {
 
     /// Proves the branch's history from `saved` (the verified commit of an earlier run, from
     /// the Worker's authenticated state; `None` on the first run) to its tip, and checks the
-    /// head copy there (see the [module documentation](self)). On success the tip is the
+    /// head copy there (see the [module documentation](self)). Every entry a walked commit adds,
+    /// and the largest entry at the tip, must open under `policy` (the genesis's: a log
+    /// signature) as a checkpoint of the size its path names. On success the tip is the
     /// verified commit the rest of the run reads from, and the result is what to save.
     ///
     /// # Errors
@@ -874,11 +920,21 @@ impl<T: GitHubHttp> GitHubMirror<T> {
     /// [`GitHubError::History`], [`GitHubError::NotBootstrapped`], [`GitHubError::Corrupt`] or
     /// [`MirrorRefusal::ForeignHeadCopy`] ([`GitHubError::is_safety`]: the Worker latches), or
     /// a request's error (retry).
-    pub async fn verify_tip(&self, saved: Option<&MirrorTip>) -> Result<MirrorTip, GitHubError> {
-        self.verify_now(saved).await.map_err(|e| self.note(e))
+    pub async fn verify_tip(
+        &self,
+        saved: Option<&MirrorTip>,
+        policy: &WitnessPolicy,
+    ) -> Result<MirrorTip, GitHubError> {
+        self.verify_now(saved, policy)
+            .await
+            .map_err(|e| self.note(e))
     }
 
-    async fn verify_now(&self, saved: Option<&MirrorTip>) -> Result<MirrorTip, GitHubError> {
+    async fn verify_now(
+        &self,
+        saved: Option<&MirrorTip>,
+        policy: &WitnessPolicy,
+    ) -> Result<MirrorTip, GitHubError> {
         let tip = self.read_ref().await?;
         let snap = match saved {
             None => {
@@ -898,11 +954,23 @@ impl<T: GitHubHttp> GitHubMirror<T> {
             }
             Some(saved) => {
                 let chain = self.walk(&tip, saved).await?;
+                // The allowlist first (no request), then every added entry opened, oldest first.
                 let mut max = saved.head_size;
+                let mut added = Vec::new();
                 for (commit, files) in chain.iter().rev() {
+                    let before = max;
                     max = check_files(commit, files, max, &saved.commit)?;
+                    if let Some(size) = max.filter(|_| max != before) {
+                        added.push((commit.as_str(), size));
+                    }
                 }
-                self.snapshot_at(&tip, max).await?
+                let mut largest = None;
+                for (commit, size) in added {
+                    largest = Some((size, self.open_entry(commit, size, policy).await?));
+                }
+                // The walk proves no later commit touched the largest entry, so the bytes read
+                // where it was added are the tip's: reused, not read again.
+                self.snapshot_at(&tip, max, largest, policy).await?
             }
         };
         let max = snap.head.as_ref().map(|(n, _)| *n);
@@ -949,10 +1017,47 @@ impl<T: GitHubHttp> GitHubMirror<T> {
         Ok(chain)
     }
 
+    /// The entry `checkpoints/<size>` at `commit`, where the walk saw it added: a regular file
+    /// holding a note that opens under `policy` (the genesis's) as a checkpoint of `size`.
+    /// Anything else (absent, oversize, a symlink or anything but a regular file, junk, a note
+    /// without the log's signature, another size) is corruption.
+    async fn open_entry(
+        &self,
+        commit: &str,
+        size: u64,
+        policy: &WitnessPolicy,
+    ) -> Result<Vec<u8>, GitHubError> {
+        let path = entry_path(size);
+        let corrupt = |why: &str| {
+            GitHubError::Corrupt(format!(
+                "{path} (added in {commit}) doesn't hold a checkpoint of size {size}: {why}"
+            ))
+        };
+        let bytes = match self.read_path(commit, &path).await? {
+            File::Bytes(b) => b,
+            File::Missing => return Err(corrupt("absent")),
+            File::Oversize(_) => return Err(corrupt("longer than any note")),
+        };
+        match policy.open(&bytes) {
+            Ok(cp) if cp.checkpoint().size == size => Ok(bytes),
+            Ok(cp) => Err(corrupt(&format!("its size is {}", cp.checkpoint().size))),
+            Err(e) => Err(corrupt(&format!(
+                "it doesn't open under the genesis policy ({e})"
+            ))),
+        }
+    }
+
     /// The mirror at `commit`, whose largest entry is `max` (proven by the walk): the head copy
     /// from the root tree (an oversize one judged by its size, unread), compared byte for byte
-    /// with `checkpoints/<max>`.
-    async fn snapshot_at(&self, commit: &str, max: Option<u64>) -> Result<Snapshot, GitHubError> {
+    /// with `checkpoints/<max>`, which must open under `policy` as a checkpoint of `max`. If the
+    /// walk added and opened that entry, `largest` holds it and it isn't read again.
+    async fn snapshot_at(
+        &self,
+        commit: &str,
+        max: Option<u64>,
+        largest: Option<(u64, Vec<u8>)>,
+        policy: &WitnessPolicy,
+    ) -> Result<Snapshot, GitHubError> {
         let root = self.list_tree(&self.commit_tree(commit).await?).await?;
         let copy_file = match root.iter().find(|i| i.path == HEAD_FILE) {
             None => File::Missing,
@@ -978,8 +1083,12 @@ impl<T: GitHubHttp> GitHubMirror<T> {
                 copy,
             });
         };
-        let entry = match self.read_path(commit, &entry_path(size)).await? {
-            File::Bytes(b) if note_checkpoint(&b).is_some_and(|c| c.size == size) => b,
+        let read = match largest {
+            Some((n, b)) if n == size => File::Bytes(b),
+            _ => self.read_path(commit, &entry_path(size)).await?,
+        };
+        let entry = match read {
+            File::Bytes(b) if policy.open(&b).is_ok_and(|c| c.checkpoint().size == size) => b,
             File::Missing => {
                 return Err(GitHubError::History {
                     verified: commit.to_owned(),
@@ -1322,7 +1431,11 @@ mod tests {
             check_files("c", &[file(HEAD_FILE, "added", None)], None, "v").unwrap(),
             None
         );
-        assert_eq!(check_files("c", &[], Some(3), "v").unwrap(), Some(3));
+        // A commit that changes nothing: the publisher never writes one.
+        assert!(matches!(
+            check_files("c", &[], Some(3), "v"),
+            Err(GitHubError::History { why, .. }) if why.contains("changes nothing")
+        ));
         for (files, max) in [
             (vec![file(&entry_path(12), "renamed", Some("x"))], Some(10)),
             (vec![file(&entry_path(12), "copied", None)], Some(10)),
@@ -1349,5 +1462,105 @@ mod tests {
         }
         assert_eq!(entry_size(&entry_path(7)), Some(7));
         assert_eq!(entry_size("checkpoints/7"), None);
+    }
+
+    /// N3: `rel=next` quoted or not, in any case, among other types or links.
+    #[test]
+    fn a_next_link_is_found_however_it_is_written() {
+        for yes in [
+            "<https://x/?page=2>; rel=\"next\"",
+            "<https://x/?page=2>; rel=next",
+            "<https://x/?page=2>; REL=NEXT",
+            "<https://x/?page=2> ; rel = \"Next\"",
+            "<https://x/?page=1>; rel=\"prev\", <https://x/?page=3>; rel=\"next\"",
+            "<https://x/?page=2>; title=\"t\"; rel=\"next last\"",
+        ] {
+            assert!(has_next_link(yes), "{yes}");
+        }
+        for no in [
+            "",
+            "<https://x/?page=1>; rel=\"prev\"",
+            "<https://x/?page=1>; rel=\"last\", <https://x/?page=1>; rel=\"first\"",
+            "<https://x/next>; rel=\"prev\"",
+        ] {
+            assert!(!has_next_link(no), "{no}");
+        }
+    }
+
+    /// Answers every request with `200` and a fixed body.
+    struct Canned(&'static [u8]);
+
+    #[allow(clippy::unused_async_trait_impl)] // answers at once
+    impl GitHubHttp for Canned {
+        async fn send(
+            &self,
+            _method: Method,
+            _url: &str,
+            _headers: &[(&str, &str)],
+            _body: Option<&[u8]>,
+            _max_len: usize,
+        ) -> Result<HttpResponse, HttpError> {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: self.0.to_vec(),
+            })
+        }
+    }
+
+    fn canned(body: &'static [u8]) -> GitHubMirror<Canned> {
+        GitHubMirror::new(
+            Canned(body),
+            Repo {
+                api_base: "https://api.github.example".into(),
+                owner: "o".into(),
+                repo: "r".into(),
+                branch: "main".into(),
+            },
+            GitHubToken::new("TEST-ONLY-token".into()).unwrap(),
+        )
+    }
+
+    /// F1: a `200` whose body isn't JSON (truncated, or a proxy's page) is a fault to retry, not
+    /// evidence; a directory (a JSON array) or a well-formed answer that isn't a regular file at
+    /// that path is.
+    #[tokio::test]
+    async fn read_path_latches_only_on_a_well_formed_answer_that_isnt_a_file() {
+        let commit = "ab".repeat(20);
+        let file = "checkpoints/00000000000000000004";
+        for body in [
+            &b"{\"type\": \"file\", \"path\": \"checkp"[..],
+            b"<html><body>502 Bad Gateway</body></html>",
+            b"",
+            // JSON, but not the contents API's answer (no `type`): malformed too.
+            b"{\"message\": \"x\"}",
+        ] {
+            let Err(err) = canned(body).read_path(&commit, file).await else {
+                panic!("{}: read", String::from_utf8_lossy(body));
+            };
+            assert!(
+                matches!(err, GitHubError::Malformed { .. }) && !err.is_safety(),
+                "{}: {err}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        for body in [
+            &b"[{\"type\": \"file\", \"path\": \"checkpoints/00000000000000000004/x\"}]"[..],
+            b"[]",
+            b"{\"type\": \"symlink\", \"path\": \"checkpoints/00000000000000000004\", \
+              \"size\": 8, \"target\": \"elsewhere\"}",
+            b"{\"type\": \"file\", \"path\": \"checkpoints/00000000000000000005\", \
+              \"size\": 0, \"encoding\": \"base64\", \"content\": \"\"}",
+        ] {
+            let Err(err) = canned(body).read_path(&commit, file).await else {
+                panic!("{}: read", String::from_utf8_lossy(body));
+            };
+            assert!(
+                matches!(&err, GitHubError::Corrupt(m) if m.contains("not a regular file"))
+                    && err.is_safety(),
+                "{}: {err}",
+                String::from_utf8_lossy(body)
+            );
+        }
     }
 }

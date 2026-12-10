@@ -88,8 +88,10 @@ fn secret(env: &Env, name: &str) -> Result<String, String> {
 /// The publisher's configuration, the mirror and the state key, from the embedded config and
 /// the secrets.
 fn setup(env: &Env, http: FetchHttp) -> Result<Setup<FetchHttp>, String> {
+    // One trailing line ending is dropped, as `bootstrap-worker-state` drops it.
     let raw = zeroize::Zeroizing::new(secret(env, STATE_HMAC_KEY)?);
-    let state_key = StateKey::new(raw.as_bytes()).map_err(|e| format!("{STATE_HMAC_KEY}: {e}"))?;
+    let state_key =
+        StateKey::from_secret(raw.as_bytes()).map_err(|e| format!("{STATE_HMAC_KEY}: {e}"))?;
     let seal = SecretToken::new(secret(env, SEAL_TOKEN)?).map_err(|e| e.to_string())?;
     let publisher = CONFIG
         .publisher(GENESIS_BYTES, seal)

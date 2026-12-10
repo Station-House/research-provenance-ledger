@@ -56,12 +56,35 @@ const DOMAIN: &[u8] = b"rpl-publisher-worker state object v1\0";
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// The key material of a secret as stored (`STATE_HMAC_KEY`, in a Worker secret, an environment
+/// variable or a key file): `raw` with **exactly one** trailing line ending, `\n` or `\r\n`,
+/// removed if it ends with one; nothing else is trimmed. A file written with `echo` or
+/// `openssl rand -hex 32 > file` and a secret pasted without the newline then give the same key;
+/// both the Worker and `bootstrap-worker-state` apply this rule ([`StateKey::from_secret`]).
+#[must_use]
+pub fn key_material(raw: &[u8]) -> &[u8] {
+    raw.strip_suffix(b"\r\n")
+        .or_else(|| raw.strip_suffix(b"\n"))
+        .unwrap_or(raw)
+}
+
 /// The state-authentication key (`STATE_HMAC_KEY`): at least [`MIN_STATE_KEY_LEN`] bytes, for
 /// example `openssl rand -hex 32`. Its `Debug` output is redacted and its buffer is wiped on
 /// drop.
 pub struct StateKey(Zeroizing<Vec<u8>>);
 
 impl StateKey {
+    /// The key from a stored secret: [`key_material`] of `raw` (one trailing `\n` or `\r\n`
+    /// removed), then [`StateKey::new`]. Every reader of `STATE_HMAC_KEY` uses this, so the
+    /// Worker and `bootstrap-worker-state` derive the same key.
+    ///
+    /// # Errors
+    ///
+    /// [`StateMacError::KeyTooShort`] (after the trim).
+    pub fn from_secret(raw: &[u8]) -> Result<Self, StateMacError> {
+        Self::new(key_material(raw))
+    }
+
     /// Wraps a key.
     ///
     /// # Errors
@@ -300,6 +323,42 @@ mod tests {
             StateMacError::KeyTooShort
         );
         assert_eq!(format!("{:?}", key()), "StateKey(<redacted>)");
+    }
+
+    /// F2: exactly one trailing `\n` or `\r\n` is removed from a stored secret, nothing else,
+    /// so a key file written with a newline and a secret pasted without one agree.
+    #[test]
+    fn a_stored_secret_loses_exactly_one_line_ending() {
+        let raw = b"TEST-ONLY state key, 32+ bytes long";
+        assert_eq!(key_material(raw), raw);
+        for stored in [
+            &b"TEST-ONLY state key, 32+ bytes long\n"[..],
+            b"TEST-ONLY state key, 32+ bytes long\r\n",
+        ] {
+            assert_eq!(key_material(stored), raw);
+            let k = StateKey::from_secret(stored).unwrap();
+            let sealed = seal_object(&k, "p/scan-state", b"x");
+            assert_eq!(open_object(&key(), "p/scan-state", &sealed).unwrap(), b"x");
+        }
+        // One only, and only a line ending.
+        assert_eq!(
+            key_material(b"TEST-ONLY state key, 32+ bytes long\n\n"),
+            b"TEST-ONLY state key, 32+ bytes long\n"
+        );
+        for kept in [
+            &b"TEST-ONLY state key, 32+ bytes long\r"[..],
+            b"TEST-ONLY state key, 32+ bytes long ",
+            b" TEST-ONLY state key, 32+ bytes long",
+        ] {
+            assert_eq!(key_material(kept), kept);
+        }
+        // The length is checked after the trim.
+        let mut short = vec![b'k'; MIN_STATE_KEY_LEN - 1];
+        short.push(b'\n');
+        assert_eq!(
+            StateKey::from_secret(&short).unwrap_err(),
+            StateMacError::KeyTooShort
+        );
     }
 
     #[test]

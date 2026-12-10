@@ -30,12 +30,23 @@ fn full_state(world: &World, size: u64) -> SealScanState {
         .unwrap()
 }
 
-/// One audit step.
+/// One audit step, at [`START`].
 async fn step(
     world: &World,
     main: &SealScanState,
     progress: Option<&AuditState>,
     bounds: AuditBounds,
+) -> Result<AuditOutcome, PublishError> {
+    step_at(world, main, progress, bounds, START).await
+}
+
+/// One audit step, at `now_ms`.
+async fn step_at(
+    world: &World,
+    main: &SealScanState,
+    progress: Option<&AuditState>,
+    bounds: AuditBounds,
+    now_ms: u64,
 ) -> Result<AuditOutcome, PublishError> {
     let cfg = config(world);
     audit_step(
@@ -46,7 +57,7 @@ async fn step(
         AuditStep {
             main,
             progress,
-            now_ms: START,
+            now_ms,
             bounds,
         },
     )
@@ -348,10 +359,10 @@ async fn a_fork_against_the_target_or_the_progress_is_a_safety_stop() {
         other => panic!("{other:?}"),
     };
     let text = String::from_utf8(progress.to_bytes()).unwrap();
-    // 4 header lines, then the scan state: its root is line 4 + 8.
+    // 5 header lines, then the scan state: its root is line 5 + 8.
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
-    let r = &lines[12];
-    lines[12] = format!("{}{}", if r.starts_with('A') { "B" } else { "A" }, &r[1..]);
+    let r = &lines[13];
+    lines[13] = format!("{}{}", if r.starts_with('A') { "B" } else { "A" }, &r[1..]);
     let bad_progress = AuditState::from_bytes(lines.concat().as_bytes()).unwrap();
     let err = step(&world, &main, Some(&bad_progress), AuditBounds::default())
         .await
@@ -414,7 +425,7 @@ async fn progress_of_another_verifier_restarts_and_another_policy_waits() {
     };
     let text = String::from_utf8(progress.to_bytes()).unwrap();
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
-    lines[5] = "rpl-tlog/0.4.2 rpl-tsa/0.1.0\n".into();
+    lines[6] = "rpl-tlog/0.4.2 rpl-tsa/0.1.0\n".into();
     let old = AuditState::from_bytes(lines.concat().as_bytes()).unwrap();
     match step(&world, &main, Some(&old), bounds).await.unwrap() {
         AuditOutcome::Progress {
@@ -441,7 +452,7 @@ fn audit_states_round_trip_strictly() {
     let state = AuditState::from_bytes(
         &[
             format!(
-                "rpl-publisher-audit-state/v1\n4\n{}\n17\n",
+                "rpl-publisher-audit-state/v1\n4\n{}\n17\n20\n",
                 scan.head().root.0.iter().fold(String::new(), |mut s, b| {
                     use std::fmt::Write as _;
                     let _ = write!(s, "{b:02x}");
@@ -456,6 +467,7 @@ fn audit_states_round_trip_strictly() {
     .unwrap();
     assert!(state.is_complete());
     assert_eq!(state.started_ms(), 17);
+    assert_eq!(state.last_progress_ms(), 20);
     assert_eq!(AuditState::from_bytes(&state.to_bytes()).unwrap(), state);
     let good = String::from_utf8(state.to_bytes()).unwrap();
     for bad in [
@@ -463,6 +475,11 @@ fn audit_states_round_trip_strictly() {
         good.replacen("\n4\n", "\n04\n", 1),
         good.replacen("\n4\n", "\n3\n", 1),
         good.replacen("\n17\n", "\n-1\n", 1),
+        good.replacen("\n17\n20\n", "\n17\n020\n", 1),
+        // The last progress before the cycle's start.
+        good.replacen("\n17\n20\n", "\n17\n16\n", 1),
+        // The line missing (the encoding before it existed).
+        good.replacen("\n17\n20\n", "\n17\n", 1),
         good[..good.len() - 5].to_owned(),
     ] {
         assert!(AuditState::from_bytes(bad.as_bytes()).is_err(), "{bad}");
@@ -514,4 +531,85 @@ async fn check_mirror_gives_the_state_at_the_mirrors_head() {
     .await
     .unwrap();
     assert_eq!(empty, None);
+}
+
+/// F3: every step that returns a state stamps it with its own time as the last progress; the
+/// cycle's start stays the first step's.
+#[tokio::test]
+async fn each_step_stamps_its_progress() {
+    let (world, _, store) = sealed(2, 300).await;
+    let main = main_state(&store);
+    let bounds = AuditBounds {
+        max_entries: 256,
+        ..AuditBounds::default()
+    };
+    let mut progress = None;
+    let mut now = START;
+    loop {
+        let o = step_at(&world, &main, progress.as_ref(), bounds, now)
+            .await
+            .unwrap();
+        let (AuditOutcome::Progress { state, .. } | AuditOutcome::Completed { state, .. }) = o
+        else {
+            panic!("{o:?}");
+        };
+        assert_eq!(state.started_ms(), START);
+        assert_eq!(state.last_progress_ms(), now);
+        let done = state.is_complete();
+        progress = Some(state);
+        if done {
+            break;
+        }
+        now += 600_000;
+    }
+    assert!(now > START, "more than one step");
+    // A step whose clock is behind the cycle's start (an overlapping trigger) never stamps a
+    // progress before it.
+    let (world, _, store) = sealed(2, 300).await;
+    let main = main_state(&store);
+    let first = match step_at(&world, &main, None, bounds, START + 10)
+        .await
+        .unwrap()
+    {
+        AuditOutcome::Progress { state, .. } => state,
+        other => panic!("{other:?}"),
+    };
+    match step_at(&world, &main, Some(&first), bounds, START)
+        .await
+        .unwrap()
+    {
+        AuditOutcome::Progress { state, .. } | AuditOutcome::Completed { state, .. } => {
+            assert_eq!(state.last_progress_ms(), START + 10);
+            AuditState::from_bytes(&state.to_bytes()).unwrap();
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// N1: an entries bound near `u64::MAX` (a library caller's) neither overflows nor reads past
+/// the target.
+#[tokio::test]
+async fn a_huge_entries_bound_saturates() {
+    let (world, _, store) = sealed(2, 300).await;
+    let main = main_state(&store);
+    let small = AuditBounds {
+        max_entries: 256,
+        ..AuditBounds::default()
+    };
+    let first = match step(&world, &main, None, small).await.unwrap() {
+        AuditOutcome::Progress { state, to: 256, .. } => state,
+        other => panic!("{other:?}"),
+    };
+    let huge = AuditBounds {
+        max_entries: u64::MAX - 255,
+        max_seal_records: u32::MAX,
+        max_tile_fetches: u32::MAX,
+    };
+    huge.check().unwrap();
+    match step(&world, &main, Some(&first), huge).await.unwrap() {
+        AuditOutcome::Completed {
+            from: 256, state, ..
+        } => assert_eq!(state.scan(), &main),
+        other => panic!("{other:?}"),
+    }
 }

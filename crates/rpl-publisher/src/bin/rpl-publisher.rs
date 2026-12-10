@@ -4,17 +4,22 @@
 //! rpl-publisher seal-once --config <file.toml> [--state <file>]
 //! rpl-publisher check-mirror --config <file.toml>
 //! rpl-publisher bootstrap-worker-state --config <file.toml> --state-prefix <prefix> --out <dir>
+//!     [--state-key-file <file>]
 //! ```
 //!
 //! `bootstrap-worker-state` is for the seal publisher Worker (`rpl-publisher-worker`): with
 //! `mirror_dir` a clean `git clone` of the GitHub mirror, it runs the whole `check-mirror`
 //! against it and the log, then writes the Worker's `mirror-tip` (the clone's `HEAD` and the
 //! head's size) and `scan-state` (the state of the scan from leaf 0 at the mirror's head)
-//! objects into `<dir>`, authenticated with the key in the environment variable
-//! `STATE_HMAC_KEY` for the keys `<prefix>mirror-tip` and `<prefix>scan-state`, for the operator
-//! to upload with `wrangler r2 object put`. It needs `git` on the `PATH`. Exit codes as for
-//! `check-mirror`, and 1 if the clone isn't clean, the key is missing or too short, or a file in
-//! `<dir>` already exists (nothing is overwritten).
+//! objects into `<dir>`, authenticated with the Worker's `STATE_HMAC_KEY` for the keys
+//! `<prefix>mirror-tip` and `<prefix>scan-state`, for the operator to upload with `wrangler r2
+//! object put`. The key is read from `--state-key-file` (preferred: nothing in the shell's
+//! history or the process's environment; at most 4096 bytes), else from the environment variable
+//! `STATE_HMAC_KEY`; either way exactly one trailing `\n` or `\r\n` is dropped, as the Worker
+//! drops it (`rpl_publisher::worker_state::key_material`). It needs `git` on the `PATH`. Exit
+//! codes as for `check-mirror`, and 1 if the clone isn't clean (an untracked or ignored file
+//! included), the key is missing, unreadable or too short, or a file in `<dir>` already exists
+//! (nothing is overwritten).
 //!
 //! With `--state`, `seal-once` keeps its seal scan's progress in that file between runs, so a
 //! run reads only the entries appended since the last (a missing, undecodable or foreign file
@@ -43,14 +48,21 @@ use rpl_publisher::{
     worker_state::{self, MirrorTip, StateKey, is_object_name, seal_object},
 };
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 const USAGE: &str = "usage:
   rpl-publisher seal-once --config <file.toml> [--state <file>]
   rpl-publisher check-mirror --config <file.toml>
-  rpl-publisher bootstrap-worker-state --config <file.toml> --state-prefix <prefix> --out <dir>";
+  rpl-publisher bootstrap-worker-state --config <file.toml> --state-prefix <prefix> --out <dir>
+      [--state-key-file <file>]";
 
-/// The environment variable holding the Worker's state-authentication key.
+/// The environment variable holding the Worker's state-authentication key (without
+/// `--state-key-file`).
 const STATE_KEY_ENV: &str = "STATE_HMAC_KEY";
+
+/// The most bytes read from `--state-key-file`: a key is 32 bytes to a few hundred (64 hex
+/// digits from `openssl rand -hex 32`); a longer file is the wrong file.
+const MAX_STATE_KEY_FILE: usize = 4096;
 
 /// The configuration file (TOML). Relative paths are relative to the file's directory.
 #[derive(Deserialize)]
@@ -113,11 +125,16 @@ enum Command {
     /// With the saved scan state's file, if any.
     SealOnce(Option<PathBuf>),
     CheckMirror,
-    /// The Worker's state objects, for keys under `prefix`, into the directory `out`.
-    BootstrapWorkerState {
-        prefix: String,
-        out: PathBuf,
-    },
+    /// The Worker's state objects.
+    BootstrapWorkerState(Bootstrap),
+}
+
+/// `bootstrap-worker-state`'s arguments: the Worker's state objects, for keys under `prefix`,
+/// into the directory `out`, with the key from `key_file` (else the environment).
+struct Bootstrap {
+    prefix: String,
+    out: PathBuf,
+    key_file: Option<PathBuf>,
 }
 
 /// Whether `p` is a valid Worker `state_prefix` (as the Worker's config checks it): at most 64
@@ -135,13 +152,14 @@ fn parse_args(args: &[String]) -> Result<(Command, PathBuf), String> {
         k @ ("seal-once" | "check-mirror" | "bootstrap-worker-state") => k,
         other => return Err(format!("unknown command {other:?}")),
     };
-    let (mut config, mut state, mut prefix, mut out) = (None, None, None, None);
+    let (mut config, mut state, mut prefix, mut out, mut key_file) = (None, None, None, None, None);
     while let [flag, value, more @ ..] = rest {
         let slot = match (kind, flag.as_str()) {
             (_, "--config") => &mut config,
             ("seal-once", "--state") => &mut state,
             ("bootstrap-worker-state", "--state-prefix") => &mut prefix,
             ("bootstrap-worker-state", "--out") => &mut out,
+            ("bootstrap-worker-state", "--state-key-file") => &mut key_file,
             (_, other) => return Err(format!("unexpected argument {other:?}")),
         };
         if slot.replace(value.clone()).is_some() {
@@ -164,10 +182,11 @@ fn parse_args(args: &[String]) -> Result<(Command, PathBuf), String> {
                         .into(),
                 );
             }
-            Command::BootstrapWorkerState {
+            Command::BootstrapWorkerState(Bootstrap {
                 prefix,
                 out: PathBuf::from(out.ok_or("expected --out <dir>")?),
-            }
+                key_file: key_file.map(PathBuf::from),
+            })
         }
     };
     Ok((cmd, config))
@@ -391,9 +410,7 @@ async fn run(cmd: Command, loaded: Loaded) -> ExitCode {
                 Err(e) => fail(&e),
             }
         }
-        Command::BootstrapWorkerState { prefix, out } => {
-            bootstrap(&log, &options, &http, &mirror_dir, &prefix, &out).await
-        }
+        Command::BootstrapWorkerState(b) => bootstrap(&log, &options, &http, &mirror_dir, &b).await,
         Command::CheckMirror => {
             // Reads only: creates nothing, and a missing mirror is an error, never "0 entries".
             let mirror = match DirMirror::open_existing(&mirror_dir) {
@@ -453,29 +470,46 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The Worker's state key: from `key_file` if given, else from the environment variable
+/// [`STATE_KEY_ENV`]; one trailing line ending dropped ([`StateKey::from_secret`]), as the
+/// Worker drops it. Every buffer holding it is wiped on drop.
+fn state_key(key_file: Option<&Path>) -> Result<StateKey, String> {
+    use std::io::Read as _;
+    let Some(path) = key_file else {
+        let raw = Zeroizing::new(std::env::var(STATE_KEY_ENV).map_err(|_| {
+            format!("no --state-key-file, and the environment variable {STATE_KEY_ENV} is not set")
+        })?);
+        return StateKey::from_secret(raw.as_bytes()).map_err(|e| format!("{STATE_KEY_ENV}: {e}"));
+    };
+    let what = |e: &dyn std::fmt::Display| format!("--state-key-file {}: {e}", path.display());
+    let file = std::fs::File::open(path).map_err(|e| what(&e))?;
+    // Allocated once, never grown (the read is bounded below it): no copy is left unwiped.
+    let mut raw = Zeroizing::new(Vec::with_capacity(MAX_STATE_KEY_FILE + 1));
+    file.take(MAX_STATE_KEY_FILE as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| what(&e))?;
+    if raw.len() > MAX_STATE_KEY_FILE {
+        return Err(what(&format!("longer than {MAX_STATE_KEY_FILE} bytes")));
+    }
+    StateKey::from_secret(&raw).map_err(|e| what(&e))
+}
+
 /// `bootstrap-worker-state` (see the module documentation).
 async fn bootstrap(
     log: &LogConfig,
     options: &Options,
     http: &ReqwestHttp,
     clone: &Path,
-    prefix: &str,
-    out: &Path,
+    args: &Bootstrap,
 ) -> ExitCode {
+    let (prefix, out) = (args.prefix.as_str(), args.out.as_path());
     let usage = |e: String| {
         eprintln!("{e}");
         ExitCode::from(1)
     };
-    let key = match std::env::var(STATE_KEY_ENV) {
-        Ok(k) => match StateKey::new(k.as_bytes()) {
-            Ok(k) => k,
-            Err(e) => return usage(format!("{STATE_KEY_ENV}: {e}")),
-        },
-        Err(_) => {
-            return usage(format!(
-                "the environment variable {STATE_KEY_ENV} is not set"
-            ));
-        }
+    let key = match state_key(args.key_file.as_deref()) {
+        Ok(k) => k,
+        Err(e) => return usage(e),
     };
     // The commit the Worker will verify the branch's history from: the clone's HEAD, which the
     // check below reads only if the working tree is exactly that commit.
@@ -484,7 +518,17 @@ async fn bootstrap(
         Ok(c) => return usage(format!("git rev-parse: not a commit name: {c:?}")),
         Err(e) => return usage(e),
     };
-    match git(clone, &["status", "--porcelain", "--untracked-files=all"]) {
+    // Untracked and ignored files too: `DirMirror` would read a stray file in checkpoints/ that
+    // a `.gitignore` hides from a plain `git status`.
+    match git(
+        clone,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignored",
+        ],
+    ) {
         Ok(s) if s.is_empty() => {}
         Ok(s) => {
             return usage(format!(
@@ -615,7 +659,12 @@ mod tests {
         assert!(args(&["seal-once", "--config", "a", "extra"]).is_err());
         assert!(args(&["frobnicate", "--config", "a"]).is_err());
         assert!(args(&[]).is_err());
-        // bootstrap-worker-state: a config, a valid prefix and an output directory.
+    }
+
+    #[test]
+    fn bootstrap_arguments() {
+        // bootstrap-worker-state: a config, a valid prefix and an output directory, and
+        // optionally a key file.
         let (cmd, _) = args(&[
             "bootstrap-worker-state",
             "--config",
@@ -628,7 +677,23 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cmd,
-            Command::BootstrapWorkerState { prefix, out } if prefix == "rpl-publisher/" && out == Path::new("o")
+            Command::BootstrapWorkerState(Bootstrap { prefix, out, key_file: None }) if prefix == "rpl-publisher/" && out == Path::new("o")
+        ));
+        let (cmd, _) = args(&[
+            "bootstrap-worker-state",
+            "--config",
+            "c.toml",
+            "--state-key-file",
+            "k",
+            "--state-prefix",
+            "p/",
+            "--out",
+            "o",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cmd,
+            Command::BootstrapWorkerState(Bootstrap { key_file: Some(k), .. }) if k == Path::new("k")
         ));
         let (cmd, _) = args(&[
             "bootstrap-worker-state",
@@ -640,7 +705,9 @@ mod tests {
             "o",
         ])
         .unwrap();
-        assert!(matches!(cmd, Command::BootstrapWorkerState { prefix, .. } if prefix.is_empty()));
+        assert!(
+            matches!(cmd, Command::BootstrapWorkerState(Bootstrap { prefix, .. }) if prefix.is_empty())
+        );
         for bad in [
             &["bootstrap-worker-state", "--config", "c", "--out", "o"][..],
             &[
@@ -671,6 +738,20 @@ mod tests {
                 "s",
             ][..],
             &["check-mirror", "--config", "c", "--out", "o"][..],
+            &["seal-once", "--config", "c", "--state-key-file", "k"][..],
+            &[
+                "bootstrap-worker-state",
+                "--config",
+                "c",
+                "--state-prefix",
+                "p/",
+                "--out",
+                "o",
+                "--state-key-file",
+                "k",
+                "--state-key-file",
+                "k",
+            ][..],
             &["seal-once", "--config", "c", "--state-prefix", "p/"][..],
         ] {
             assert!(args(bad).is_err(), "{bad:?}");
