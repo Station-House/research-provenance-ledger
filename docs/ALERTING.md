@@ -19,9 +19,10 @@ periods (D69), and neither rule asks how old the newest seal is.
 
 ## The two webhooks and their secrets
 
-The CTO creates **two** Slack incoming webhooks, one for the staging channel and one for the
-production channel (the URL is the credential), and sets them as three secrets; none is ever in
-git, a log line or an error text.
+The CTO creates Slack incoming webhooks, one for the staging channel and one for the
+production channel, or one webhook for both (one channel; the first deployment's choice, the
+CTO's on 2026-12-11), since every message names its environment. The URL is the credential; it
+is set as three secrets, and is never in git, a log line or an error text.
 
 | Secret | Holds | Set with |
 |---|---|---|

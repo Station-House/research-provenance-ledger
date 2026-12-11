@@ -276,7 +276,12 @@ isn't `https://`.
 ## GitHub settings (for the CTO to apply)
 
 **The push token** is a fine-grained personal access token of a dedicated machine account with
-the repository's **Write** role (not Maintain or Admin):
+the repository's **Write** role (not Maintain or Admin). For the first deployment it is one of
+the CTO's own account (the CTO's decision, 2026-12-11: no machine account exists yet, and an
+outside collaborator can't use a fine-grained token on an organization's repositories); a
+fine-grained token gets only the permissions below, whatever its account's role. The planned
+replacement is one GitHub App per environment, installed on its mirror alone, whose key the
+Worker would use to mint a short-lived installation token each run (a code change). Either way:
 
 - Resource owner: the mirror's owner; Repository access: **Only select repositories**, the mirror
   repository alone;
