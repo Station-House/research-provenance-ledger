@@ -138,11 +138,19 @@ creates it.
    Integrity Check (which blocks requests with missing or suspicious headers, such as no
    `User-Agent`) would answer them with a challenge page or a `403` instead of the log. The log's
    reads are public and its writes are gated by tokens, so these checks protect nothing on its
-   two hostnames. One **configuration rule** (phase `http_config_settings`), matching **only**
-   `rpl.stationhouse.ai` and `rpl-staging.stationhouse.ai`, sets Security Level to `off` and
-   Browser Integrity Check off for them; the rest of the zone is unchanged. **Bot Fight Mode is
-   already off on the zone** (checked below, read-only); keep it off, since it can't be scoped to
-   hostnames.
+   two hostnames. One **WAF custom rule** (phase `http_request_firewall_custom`) with the **Skip**
+   action, matching **only** `rpl.stationhouse.ai` and `rpl-staging.stationhouse.ai`, skips the
+   Security Level and Browser Integrity Check products for them (including I'm Under Attack
+   mode, should the zone ever turn it on); the rest of the zone is unchanged, and nothing else
+   is skipped: DDoS protection, the Free Managed Ruleset, the zone's other custom rules and any
+   rate-limiting rule still apply. **Bot Fight Mode is already off on the zone** (checked below, read-only); keep it off,
+   since it can't be scoped to hostnames.
+
+   (Why not a configuration rule with `"security_level": "off"`: on the zone's Free plan the API
+   refuses it, `not entitled to use the config rule security level off`. The plan goes no lower
+   than `essentially_off`, which still challenges the worst-reputation IPs, such as some datacenter
+   ranges automated readers run from. The Skip rule skips Security Level entirely, which is what
+   `off` would do, and uses one of the Free plan's five custom rules.)
 
    First, read-only:
 
@@ -150,20 +158,25 @@ creates it.
    cf bot-management get --zone stationhouse.ai          # fight_mode: false (Bot Fight Mode off)
    cf zones settings get security_level --zone stationhouse.ai   # the zone's own: unchanged by the rule
    cf zones settings get browser_check --zone stationhouse.ai    # the zone's own: unchanged by the rule
-   cf rulesets entrypoint get http_config_settings --zone stationhouse.ai
-   #   the zone's configuration rules: a ruleset (note its id), or "not found" if it has none
+   cf rulesets entrypoint get http_request_firewall_custom --zone stationhouse.ai
+   #   the zone's custom rules: a ruleset (note its id), or "not found" if it has none
    ```
 
-   The rule (not a secret; written where the other files are):
+   The rule (not a secret; written where the other files are). Its expression names the two
+   hostnames exactly (`http.host` is the full host, so no other subdomain matches; `lower()`
+   because the comparison is case-sensitive and a client may send a mixed-case `Host`); its
+   logging is off (a Skip rule logs by default), so every read of the log doesn't become a
+   Security Event:
 
    ```sh
-   cat > "$SECRETS/rpl-config-rule.json" <<'EOF'
+   cat > "$SECRETS/rpl-skip-rule.json" <<'EOF'
    {
-     "ref": "rpl_log_hosts_no_challenge",
-     "description": "RPL log hostnames: public reads, token-gated writes; no challenge, no Browser Integrity Check",
-     "expression": "http.host in {\"rpl.stationhouse.ai\" \"rpl-staging.stationhouse.ai\"}",
-     "action": "set_config",
-     "action_parameters": { "security_level": "off", "bic": false },
+     "ref": "rpl_log_hosts_skip_sl_bic",
+     "description": "RPL log hostnames: public reads, token-gated writes; skip Security Level and Browser Integrity Check",
+     "expression": "lower(http.host) in {\"rpl.stationhouse.ai\" \"rpl-staging.stationhouse.ai\"}",
+     "action": "skip",
+     "action_parameters": { "products": ["securityLevel", "bic"] },
+     "logging": { "enabled": false },
      "enabled": true
    }
    EOF
@@ -172,27 +185,30 @@ creates it.
    **With the CTO's go**, apply it in one of two ways, depending on the read above. Each command
    takes `--validate-only` first, which checks the request without applying it.
 
-   - The zone already has a `http_config_settings` ruleset: add the rule at its end (the other
-     rules stay as they are; a later rule's settings win over an earlier one's):
+   - The zone already has a `http_request_firewall_custom` ruleset: check it has fewer than five
+     rules (the Free plan's limit), then add the rule at its **start**, so that an earlier Skip
+     rule that skips the remaining custom rules can't stop evaluation before it. (Its position
+     doesn't exempt the two hostnames from the other custom rules: a rule that blocks or
+     challenges them still applies, before or after it.)
 
      ```sh
      cf rulesets rules create <the ruleset's id> --zone stationhouse.ai \
-       --body "$(cat "$SECRETS/rpl-config-rule.json")"
+       --body "$(jq '. + {position: {before: ""}}' "$SECRETS/rpl-skip-rule.json")"
      ```
 
-   - It has none: create it with this one rule:
+   - It has none: create it with this one rule. Read it again right before (still "not found"):
 
      ```sh
-     cf rulesets entrypoint update http_config_settings --zone stationhouse.ai \
-       --body "{\"rules\": [$(cat "$SECRETS/rpl-config-rule.json")]}"
+     cf rulesets entrypoint update http_request_firewall_custom --zone stationhouse.ai \
+       --body "{\"rules\": [$(cat "$SECRETS/rpl-skip-rule.json")]}"
      ```
 
      **Never** run `entrypoint update` on an existing ruleset: it replaces all of its rules.
 
-   Verify, read-only: `cf rulesets entrypoint get http_config_settings --zone stationhouse.ai`
-   lists the rule with that expression, enabled, and nothing else in it changed; once a log is
-   deployed (S5, P5), a request without a `User-Agent` reaches the log rather than a `403` (see
-   there).
+   Verify, read-only: `cf rulesets entrypoint get http_request_firewall_custom --zone
+   stationhouse.ai` lists the rule with that expression and those two products, enabled, and
+   nothing else in it changed; once a log is deployed (S5, P5), a request without a
+   `User-Agent` reaches the log rather than a `403` (see there).
 8. **Alerts: two Slack webhooks and the freshness check's secret.** Paging is a Tail Worker per
    environment (`rpl-alert-staging`, `rpl-alert`, `crates/rpl-alert-worker`) that posts the RPL
    Workers' alert lines to Slack, and a scheduled GitHub Actions workflow in this repository,
@@ -296,7 +312,7 @@ that staged alerts reach the staging channel.
 ### S5. Deploy the log
 
 Before it: the zone rule of step 0.7 is in place (`cf rulesets entrypoint get
-http_config_settings --zone stationhouse.ai`, read-only).
+http_request_firewall_custom --zone stationhouse.ai`, read-only).
 
 **[CF: creates]** the Worker `rpl-log-staging`, its Durable Object classes (migration `v1`) and
 the Custom Domain `rpl-staging.stationhouse.ai` (its DNS record and certificate):
@@ -755,7 +771,7 @@ nothing names it as a Tail Worker), then empty and delete `rpl-log-tiles-staging
 `rpl-publisher-state-staging`, delete the KV namespace, and revoke staging's GitHub token
 **[GH: changes]**. The mirror repository stays (its ruleset blocks deleting `main`). The zone
 rule of step 0.7 may keep `rpl-staging.stationhouse.ai` in its expression; it matches nothing
-once the hostname is gone.
+once the hostname is gone. Never reuse that hostname for anything else while the rule names it.
 
 ## What is public
 
