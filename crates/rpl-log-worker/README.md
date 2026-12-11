@@ -347,7 +347,10 @@ against the active key alone:
   seal works on a checkpoint the previous key signed.
 
 **Failover.** If the active key is lost without being exposed, the operator puts the standby
-key into `LOG_SIGNING_KEY` and the Worker restarts: it loads the checkpoint the old key signed,
+key into `LOG_SIGNING_KEY` and the Worker restarts (about five minutes later, not at once: an
+active Durable Object keeps its old version, and so its old key, until Cloudflare's code-update
+deferral ends, 300 s by default, and the Sequencer's alarm keeps it active; `docs/DEPLOY.md`, S12,
+shows how to check which key signs): it loads the checkpoint the old key signed,
 and its next checkpoint, signed by the standby key, extends it under the same genesis. Receipts,
 checkpoints and seal records of both keys keep verifying (`rpl-tlog` accepts every genesis key),
 and the log's Durable Object logs a warning on a load whose checkpoint is another genesis key's.

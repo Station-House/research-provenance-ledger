@@ -126,10 +126,14 @@ creates it.
 5. **The mirror repositories** exist (public, one README commit on `main`, a ruleset on `main`
    with deletion and force-push blocked and no bypass actors). The Worker's first run needs a
    mirror with no checkpoint in it; the README is fine.
-6. **The GitHub push tokens.** For each mirror, a fine-grained personal access token of the
-   dedicated machine account (the repository's **Write** role): resource owner `Station-House`,
-   **only** that mirror repository, **Contents: Read and write** and nothing else, with an
-   expiry and a calendar reminder to rotate it (`wpub secret put GITHUB_TOKEN -e <env>`) before
+6. **The GitHub push tokens.** For each mirror, a fine-grained personal access token (for the
+   first deployment, decided by the CTO on 2026-12-11, one of the CTO's own account; later a
+   dedicated machine account or, preferably, one GitHub App per environment, which needs the
+   publisher to mint installation tokens): resource owner `Station-House`,
+   **only** that mirror repository, **Contents: Read and write** and nothing else (a
+   fine-grained token gets only the permissions ticked on it, whatever its account's own role,
+   and the mirror's ruleset has no bypass actors, so an owner's token can't force-push or delete
+   either; the mirror commits show that account as their author), with an expiry and a calendar reminder to rotate it (`wpub secret put GITHUB_TOKEN -e <env>`) before
    it lapses **[GH: creates]**. Keep the two tokens apart: staging's never reaches production.
    See `crates/rpl-publisher-worker/README.md` ("GitHub settings").
 7. **The zone rule for the two log hostnames** **[CF: zone]**, before the first log is deployed
@@ -217,8 +221,10 @@ creates it.
    still be met), so an outage of the Workers or of the cron still pages; its scheduled runs
    also post a weekly heartbeat (Mondays, the first run from 09:00 UTC), so a schedule that
    stopped shows up as a missing post. Both ship in the same pull request as these steps. The CTO
-   creates **two** Slack **incoming webhooks** **[Slack: creates]**, one for a **staging**
-   channel and one for a **production** channel. Each URL (it starts with
+   creates Slack **incoming webhooks** **[Slack: creates]**: one for a **staging** channel and
+   one for a **production** channel, or, as for the first deployment (the CTO, 2026-12-11), **one
+   webhook for both**, posting to one channel; every message names its environment
+   (`[RPL staging]`, `[RPL production]`). Each URL (it starts with
    `https://hooks.slack.com/services/`; neither the alert Worker nor the freshness check posts to
    any other) is a secret: keep it out of files, history and chat, and paste it at each prompt
    below. Staging's goes only into `rpl-alert-staging` (S4); production's into `rpl-alert` (P4)
@@ -543,8 +549,28 @@ code.
   staging channel gets it, as in S11), then clear it with the README's runbook
   (`crates/rpl-publisher-worker/README.md`, "Clearing the latch").
 - The failover (SPEC D61): `wlog secret put LOG_SIGNING_KEY -e staging < <the staging standby
-  key file>`, append an entry, check that the next seal is mirrored and
-  `check-mirror` passes; then put the active key back.
+  key file>`, then **wait about five minutes** (see the note below), check that the checkpoint
+  is now signed by the standby key, append an entry, check that the next seal is mirrored and
+  `check-mirror` passes; then put the active key back, and wait and check the same way.
+
+  **The key changes about five minutes after `secret put`, not at once** (rehearsed on staging,
+  2026-12-11: both switches took effect 5 min 5 s later). Each `secret put` deploys a new
+  version, but Cloudflare defers a code update for an active Durable Object by up to 300 s by
+  default (`code_update_strategy` `deferred`), and the Sequencer is never idle long enough to
+  hibernate (its `P_batch` alarm), so it keeps running the old version, with the old key, until
+  the deferral ends; then it resets, loads the log and logs the warning `the stored checkpoint is
+  signed by genesis log key <n>, not the active key (LOG_SIGNING_KEY): a failover`. The same
+  holds for the Sequencer's other secrets. Until then the old key keeps signing, which is
+  harmless for a lost key. To see which key signs, compare the checkpoint's signature line's key
+  ID with each key's:
+
+  ```sh
+  curl -fsS "$LOG/checkpoint" | awk '/^— /{print $3}' |
+      while read -r s; do printf '%s' "$s" | base64 -d | head -c 4 | xxd -p; done
+  #   one of these is the log key's (the others are Azul's grease and timestamp lines); each key's:
+  python3 -c 'import sys,hashlib,base64,re; o=sys.argv[1]; pk=base64.b64decode(re.search(r"public_key: (\S+)",open(sys.argv[2]).read()).group(1)); print(hashlib.sha256(o.encode()+b"\n\xffstationhouse.ai/rpl/composite-v1/1\n"+pk).hexdigest()[:8])' \
+      rpl-staging.stationhouse.ai/log <the key's .pub.txt>
+  ```
 
 ## Production
 
@@ -850,8 +876,8 @@ the KV namespace, the alert Worker and the mirror.
 | `workers_dev`, `preview_urls` | `false` | no `workers.dev` or preview URL: the log answers only at its Custom Domain, the publisher nowhere |
 | Log `routes` | the Custom Domain | the log is the hostname's origin, reachable by the publisher's same-zone `fetch` |
 | Publisher `triggers.crons` | `*/10 * * * *` | `P_seal` = 10 min (D61), within `P_seal_max` = 15 min; the Worker's `STEP_INTERVAL_MS` assumes it |
-| Log `limits.cpu_ms` | `30000` | the heaviest request is a seal (up to six token verifications and one code-1 signature, about 0.3 s in wasm) and the heaviest alarm a round signing twice; 30 s (the paid plan's default, stated) is wide headroom |
-| Publisher `limits.cpu_ms` | `60000` | one run is a seal (token verifications, a scan of the entries since the saved state) plus one audit step (at most 64 seal records, each a composite verification of about 0.6 ms in wasm and up to six token and issuing-CA verifications, and 4096 entries): a few seconds; 60 s is about tenfold headroom under the 5 min ceiling. Waiting on fetches isn't CPU; the cron's wall-clock limit is 15 min |
+| Log `limits.cpu_ms` | `30000` | measured on staging (2026-12-11): a round that signs (a checkpoint, and a receipt batch when there are entries) uses 2.2 to 2.6 s of CPU, the heaviest; a seal 1.4 s; initialization 1.4 s; an idle `P_batch` alarm about 10 ms; front-end requests under 50 ms. 30 s (the paid plan's default, stated) leaves more than ten times the heaviest |
+| Publisher `limits.cpu_ms` | `60000` | measured on staging (2026-12-11): 0.27 to 0.58 s of CPU per run (17 to 20 s of wall time, mostly waiting on the authorities). One run is a seal (token verifications, a scan of the entries since the saved state) plus one audit step (at most 64 seal records, each a composite verification of about 0.6 ms in wasm and up to six token and issuing-CA verifications, and 4096 entries): a few seconds; 60 s is about tenfold headroom under the 5 min ceiling. Waiting on fetches isn't CPU; the cron's wall-clock limit is 15 min |
 | `observability.enabled` | `true` | Workers Logs keeps the error-level lines the alerts depend on |
 | `tail_consumers` | `rpl-alert-staging`, `rpl-alert` | the alert Tail Worker of the same environment receives each invocation's logs and outcome and posts the alerts to that environment's Slack channel (step 0.8); deployed before the Workers that name it (S4, P4) |
 | Buckets | `rpl-log-tiles-staging`, `rpl-log-tiles`; `rpl-publisher-state-staging`, `rpl-publisher-state` | the log's tile bucket, and the publisher's dedicated private bucket (never the tile bucket); final once created |
