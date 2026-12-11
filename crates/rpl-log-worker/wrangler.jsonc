@@ -200,7 +200,7 @@
             "kv_namespaces": [
                 {
                     "binding": "cache_production",
-                    "id": "REPLACE_WITH_PRODUCTION_KV_ID"
+                    "id": "53a45446e3d54eba91d9caf64498ec8a"
                 }
             ],
             // The tile bucket: R2 binding public_<config name> (Azul's name). Clients read it
