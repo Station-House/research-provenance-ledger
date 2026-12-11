@@ -1,0 +1,46 @@
+[package]
+name = "rpl-alert-worker"
+description = "The Research Provenance Ledger's alerting Tail Worker: forwards the sequencer's and the seal publisher's ALERT and error lines and abnormal outcomes to a Slack incoming webhook, de-duplicated"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+readme = "README.md"
+
+[lib]
+# cdylib for worker-build; rlib so the native replay test (tests/replay.rs) can use the pure core.
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# **TEST-ONLY**: a `fetch` handler, `POST /__test/tail`, that runs a JSON array of recorded tail
+# events through the same path as the `tail` handler, for the local end-to-end test
+# (`scripts/e2e.sh`). Only the `dev` wrangler environment's build enables it.
+test-only-hooks = []
+
+# worker-macros 0.8.5 uses syn items gated behind syn's `full` feature without enabling it; the
+# other Workers get it from another proc-macro in their graph, this crate has none, so its
+# (empty) build script turns it on for the host. Remove with a worker-macros that declares it.
+[build-dependencies]
+syn = { version = "2.0.17", default-features = false, features = ["full"] }
+
+[dependencies]
+# `select` only: the webhook request's timeout.
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+js-sys = "0.3.102"
+serde.workspace = true
+serde_json = "1.0"
+wasm-bindgen = "0.2.125"
+# The async `tail` export's glue.
+wasm-bindgen-futures = "0.4.75"
+worker = "0.8.5"
+
+# The end-to-end test (`tests/e2e.rs`, ignored by default) runs natively against `wrangler dev`.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+reqwest = { version = "0.12", default-features = false }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

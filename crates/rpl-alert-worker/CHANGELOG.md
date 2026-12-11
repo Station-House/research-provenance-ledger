@@ -1,0 +1,27 @@
+# Changelog
+
+## 0.1.0 (2026-12-10)
+
+The alerting Tail Worker for the sequencer and the seal publisher. Not deployed.
+
+### Added
+
+- The `tail` handler (a `#[wasm_bindgen]` export that worker-build 0.8.5 makes the entrypoint's
+  `tail` method; `env` from `cloudflare:workers`): parses each batch of trace items and, only
+  for a batch with an alert or a clean publisher run, hands the observation to the state object.
+- Classification (`src/classify.rs`): every error-level line, a line starting with `ALERT`,
+  `SAFETY STOP` or `STOPPED` at any level, uncaught exceptions and abnormal outcomes, minus the
+  deployment's `IGNORED_KINDS`; a stable kind per line.
+- De-duplication (`src/dedup.rs`) in the `AlertState` Durable Object: `FIRING` once,
+  `STILL FIRING` at most every 6 hours, `CLEARED` after a clean publisher run, silent expiry
+  after 24 quiet hours, a rate cap of 20 messages an hour per script (the publisher's
+  `SAFETY STOP` and `STOPPED` never capped) and at most 128 records; a failed or capped post
+  restores each record as it was before its notice.
+- The Slack payload (`src/slack.rs`): escaped, line breaks kept inside quotes, bounded (always
+  listing the first notice), one message per batch; the post has a timeout, follows no
+  redirect, and never logs the webhook's URL (redacted before any error text is cut).
+- `wrangler.jsonc` with `dev`, `staging` (`rpl-alert-staging`) and `production` (`rpl-alert`).
+- Tests: unit tests, a fixture replay (`tests/replay.rs`), and an end-to-end test under
+  `wrangler dev` with a TEST-ONLY producer and a fake webhook (`scripts/e2e.sh`,
+  `tests/e2e.rs`); the TEST-ONLY `test-only-hooks` feature (`POST /__test/tail`), in the `dev`
+  build only.

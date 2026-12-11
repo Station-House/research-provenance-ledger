@@ -1,0 +1,130 @@
+// The RPL alerting Tail Worker (README.md). Three environments:
+// - `dev`: local only (`wrangler dev`, Miniflare); its build has the TEST-ONLY `test-only-hooks`
+//   feature (`POST /__test/tail`) and posts only to a loopback fake webhook (scripts/e2e.sh).
+// - `staging` (`rpl-alert-staging`) and `production` (`rpl-alert`): the Tail Workers of the
+//   staging and production sequencer and seal publisher, attached by the `tail_consumers` of
+//   those Workers' own wrangler.jsonc (README.md lists the lines). No routes, no workers.dev URL:
+//   nothing can call this Worker but Cloudflare's tail delivery.
+//
+// Secret (staging and production: `wrangler -e <env> secret put SLACK_WEBHOOK_URL`; dev: the
+// gitignored `.dev.vars` scripts/e2e.sh writes): SLACK_WEBHOOK_URL, the Slack incoming webhook.
+// It must start with the environment's WEBHOOK_PREFIX, or nothing is posted.
+//
+// Deploy this Worker before adding the `tail_consumers` lines to the producers: a producer whose
+// tail consumer doesn't exist can't be deployed.
+{
+    "name": "rpl-alert",
+    "main": "build/worker/shim.mjs",
+    "compatibility_date": "2025-09-25",
+    "workers_dev": false,
+    "build": {
+        "command": "echo 'No default environment. Use -e dev (local only), -e staging or -e production.' && exit 1"
+    },
+    "env": {
+        "dev": {
+            "name": "rpl-alert-dev",
+            "build": {
+                // The TEST-ONLY hook, in this local-only environment and no other. worker-build
+                // 0.8.5 is installed only if it isn't already.
+                "command": "(worker-build --version 2>/dev/null | grep -qx 0.8.5 || cargo install -q --locked worker-build@0.8.5) && worker-build --release --features test-only-hooks"
+            },
+            "workers_dev": false,
+            "vars": {
+                "RPL_ENV": "dev",
+                "IGNORED_KINDS": "SUBMIT_TOKEN is unset",
+                // The deployed-shape fixtures' publisher (tests/fixtures, fed by scripts/e2e.sh).
+                "PUBLISHER_SCRIPT": "rpl-publisher",
+                // TEST-ONLY: the e2e test's fake webhook on loopback.
+                "WEBHOOK_PREFIX": "http://127.0.0.1:"
+            },
+            "durable_objects": {
+                "bindings": [
+                    {
+                        "name": "ALERT_STATE",
+                        "class_name": "AlertState"
+                    }
+                ]
+            },
+            "migrations": [
+                {
+                    "tag": "v1",
+                    "new_sqlite_classes": [
+                        "AlertState"
+                    ]
+                }
+            ]
+        },
+        "staging": {
+            "name": "rpl-alert-staging",
+            "build": {
+                // No features: the TEST-ONLY hook is compiled out.
+                "command": "(worker-build --version 2>/dev/null | grep -qx 0.8.5 || cargo install -q --locked worker-build@0.8.5) && worker-build --release"
+            },
+            "workers_dev": false,
+            "preview_urls": false,
+            "vars": {
+                "RPL_ENV": "staging",
+                "PUBLISHER_SCRIPT": "rpl-publisher-staging",
+                "IGNORED_KINDS": "",
+                "WEBHOOK_PREFIX": "https://hooks.slack.com/services/"
+            },
+            // A batch is parsed and classified in memory; a Durable Object request and one
+            // webhook post at most: 5 s of CPU is wide headroom.
+            "limits": {
+                "cpu_ms": 5000
+            },
+            "durable_objects": {
+                "bindings": [
+                    {
+                        "name": "ALERT_STATE",
+                        "class_name": "AlertState"
+                    }
+                ]
+            },
+            "migrations": [
+                {
+                    "tag": "v1",
+                    "new_sqlite_classes": [
+                        "AlertState"
+                    ]
+                }
+            ]
+        },
+        "production": {
+            "name": "rpl-alert",
+            "build": {
+                // No features: the TEST-ONLY hook is compiled out.
+                "command": "(worker-build --version 2>/dev/null | grep -qx 0.8.5 || cargo install -q --locked worker-build@0.8.5) && worker-build --release"
+            },
+            "workers_dev": false,
+            "preview_urls": false,
+            "vars": {
+                "RPL_ENV": "production",
+                "PUBLISHER_SCRIPT": "rpl-publisher",
+                // Production leaves SUBMIT_TOKEN unset on purpose (SPEC §7.9, D69), and the
+                // sequencer logs that at error level on every POST /add-entry: not a page.
+                "IGNORED_KINDS": "SUBMIT_TOKEN is unset",
+                "WEBHOOK_PREFIX": "https://hooks.slack.com/services/"
+            },
+            "limits": {
+                "cpu_ms": 5000
+            },
+            "durable_objects": {
+                "bindings": [
+                    {
+                        "name": "ALERT_STATE",
+                        "class_name": "AlertState"
+                    }
+                ]
+            },
+            "migrations": [
+                {
+                    "tag": "v1",
+                    "new_sqlite_classes": [
+                        "AlertState"
+                    ]
+                }
+            ]
+        }
+    }
+}

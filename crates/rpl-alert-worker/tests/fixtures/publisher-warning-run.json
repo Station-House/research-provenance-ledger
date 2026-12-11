@@ -1,0 +1,29 @@
+[
+  {
+    "wallTime": 2400,
+    "cpuTime": 180,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "scriptName": "rpl-publisher",
+    "scriptVersion": {
+      "id": "00000000-0000-4000-8000-000000000000"
+    },
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [
+      {
+        "message": [
+          "rpl-publisher-worker: run failed (1 in a row; alert at 3): transient: fetching the log's checkpoint: timeout"
+        ],
+        "level": "warn",
+        "timestamp": 1796946000005
+      }
+    ],
+    "eventTimestamp": 1796946000000,
+    "event": {
+      "cron": "*/10 * * * *",
+      "scheduledTime": 1796946000000
+    }
+  }
+]

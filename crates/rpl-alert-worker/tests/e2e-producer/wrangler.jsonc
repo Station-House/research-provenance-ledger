@@ -1,0 +1,25 @@
+// TEST-ONLY stand-in producer for scripts/e2e.sh (local `wrangler dev` only; never deployed):
+// the primary Worker of the e2e's `wrangler dev`, with the alert Worker as its tail consumer and
+// a service binding to it (`/__test/tail` is forwarded there).
+{
+    "name": "rpl-alert-e2e-producer",
+    "main": "index.mjs",
+    "compatibility_date": "2025-09-25",
+    "workers_dev": false,
+    "env": {
+        "dev": {
+            "name": "rpl-alert-e2e-producer",
+            "tail_consumers": [
+                {
+                    "service": "rpl-alert-dev"
+                }
+            ],
+            "services": [
+                {
+                    "binding": "ALERT",
+                    "service": "rpl-alert-dev"
+                }
+            ]
+        }
+    }
+}

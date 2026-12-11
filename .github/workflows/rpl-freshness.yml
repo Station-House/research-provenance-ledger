@@ -1,0 +1,107 @@
+name: rpl-freshness
+
+# The RPL log's independent freshness check (tools/rpl-freshness/README.md): from outside
+# Cloudflare, so an outage of the Workers, the seal publisher's Cron Trigger or the alerting Tail
+# Worker still pages. It pages Slack (the repository secret RPL_SLACK_WEBHOOK_URL) when the log
+# has an entry left unsealed for 30 minutes (or past its merge deadline, P_mmd), serves a
+# checkpoint behind or different from the mirror's, or can't be read on consecutive runs; an idle
+# log never pages. Scheduled runs also post a weekly heartbeat (Mondays, the first run from 09:00
+# UTC), so a schedule that stopped shows up as a missing heartbeat.
+#
+# Scheduled runs do nothing until the repository variable RPL_FRESHNESS_SCHEDULE is `on` (set it
+# once production is deployed); a manual run always runs. Only this repository's own code runs
+# (no pull_request trigger, no third-party code but the pinned actions).
+
+on:
+  schedule:
+    # Every 15 minutes, off the hour (GitHub delays the busiest minutes most).
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Which deployment to check (staging runs are always dry runs, so only production pages)
+        type: choice
+        options:
+          - production
+          - staging
+        default: production
+      dry_run:
+        description: Print the Slack message instead of posting it (the state isn't updated)
+        type: boolean
+        default: false
+
+# Read-only token: the check only reads this repository's script and public endpoints.
+permissions:
+  contents: read
+
+concurrency:
+  group: rpl-freshness-${{ inputs.environment || 'production' }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.event_name == 'workflow_dispatch' || vars.RPL_FRESHNESS_SCHEDULE == 'on'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RPL_ENV: ${{ inputs.environment || 'production' }}
+      STATE: .rpl-freshness/state.json
+    steps:
+      # Actions are pinned to a commit; the tag is in the comment.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/rpl-freshness
+      - name: Endpoints
+        id: endpoints
+        run: |
+          case "$RPL_ENV" in
+            production)
+              echo "log=https://rpl.stationhouse.ai" >>"$GITHUB_OUTPUT"
+              echo "mirror=Station-House/rpl-checkpoints" >>"$GITHUB_OUTPUT"
+              ;;
+            staging)
+              echo "log=https://rpl-staging.stationhouse.ai" >>"$GITHUB_OUTPUT"
+              echo "mirror=Station-House/rpl-checkpoints-staging" >>"$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::unknown environment"
+              exit 2
+              ;;
+          esac
+      # The de-duplication state (a few hundred bytes) between runs: the newest cache of this
+      # environment's prefix. A missing cache only means a duplicate notice or one more run
+      # before an unreachable log pages.
+      - name: Restore the state
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.STATE }}
+          key: rpl-freshness-${{ env.RPL_ENV }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: rpl-freshness-${{ env.RPL_ENV }}-
+      - name: Check
+        env:
+          LOG_URL: ${{ steps.endpoints.outputs.log }}
+          MIRROR: ${{ steps.endpoints.outputs.mirror }}
+          # RPL_SLACK_WEBHOOK_URL is production's channel: a staging check only prints its message.
+          DRY_RUN: ${{ (inputs.dry_run || inputs.environment == 'staging') && 'yes' || '' }}
+          # The weekly heartbeat proves the schedule runs, so only scheduled runs post it.
+          HEARTBEAT: ${{ github.event_name == 'schedule' && 'yes' || '' }}
+          # Production's channel webhook (staging's alert Worker has its own, in Cloudflare).
+          # Masked by GitHub in the log; the script never prints it. Absent: nothing is posted
+          # and the job fails.
+          RPL_SLACK_WEBHOOK_URL: ${{ secrets.RPL_SLACK_WEBHOOK_URL }}
+          # Only for the GitHub API's rate limit (reading the public mirror).
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          args=(--env "$RPL_ENV" --log-url "$LOG_URL" --mirror-repo "$MIRROR" --state "$STATE")
+          if [ -n "$DRY_RUN" ]; then args+=(--dry-run); fi
+          if [ -n "$HEARTBEAT" ]; then args+=(--heartbeat); fi
+          python3 -I tools/rpl-freshness/rpl_freshness.py "${args[@]}"
+      # Not when the run was cancelled (by hand, or the job's timeout): its state may be the
+      # restored, stale one.
+      - name: Save the state
+        if: (success() || failure()) && !inputs.dry_run && inputs.environment != 'staging' && hashFiles(env.STATE) != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.STATE }}
+          key: rpl-freshness-${{ env.RPL_ENV }}-${{ github.run_id }}-${{ github.run_attempt }}

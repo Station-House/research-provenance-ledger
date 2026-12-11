@@ -1,0 +1,28 @@
+[
+  {
+    "wallTime": 0,
+    "cpuTime": 0,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "exception",
+    "scriptName": null,
+    "diagnosticsChannelEvents": [],
+    "exceptions": [
+      {
+        "stack": "    at emit (file:///<build>/index.js:21:13)\n    at Object.scheduled (file:///<build>/index.js:47:5)",
+        "name": "Error",
+        "message": "boom",
+        "timestamp": 1796943524730
+      }
+    ],
+    "logs": [],
+    "eventTimestamp": 1796943524729,
+    "event": {
+      "request": {
+        "url": "http://127.0.0.1:8850/__scheduled?cron=*/10+*+*+*+*",
+        "method": "GET",
+        "headers": {}
+      }
+    }
+  }
+]

@@ -1602,6 +1602,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpl-alert-worker"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "syn 2.0.119",
+ "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "worker",
+]
+
+[[package]]
 name = "rpl-log-worker"
 version = "0.4.3"
 dependencies = [

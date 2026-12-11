@@ -1,0 +1,33 @@
+[
+  {
+    "wallTime": 0,
+    "cpuTime": 0,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "scriptName": null,
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [
+      {
+        "message": [
+          "[rpl-alert-e2e-producer]",
+          "rpl-publisher-worker: idle"
+        ],
+        "level": "info",
+        "timestamp": 1796943524753
+      }
+    ],
+    "eventTimestamp": 1796943524753,
+    "event": {
+      "request": {
+        "url": "http://127.0.0.1:8850/__scheduled?cron=*/10+*+*+*+*",
+        "method": "GET",
+        "headers": {}
+      },
+      "response": {
+        "status": 200
+      }
+    }
+  }
+]
