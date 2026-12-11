@@ -120,7 +120,7 @@
             "kv_namespaces": [
                 {
                     "binding": "cache_staging",
-                    "id": "REPLACE_WITH_STAGING_KV_ID"
+                    "id": "24beaa75913c4aeba0d7c1c7d14dff7a"
                 }
             ],
             // The tile bucket: R2 binding public_<config name> (Azul's name). Clients read it
