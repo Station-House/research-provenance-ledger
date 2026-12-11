@@ -76,4 +76,4 @@ count), or Actions had an outage; re-enable the workflow (the Actions tab) and r
 
 Locally, without Slack or Cloudflare: `cargo test -p rpl-alert-worker`,
 `crates/rpl-alert-worker/scripts/e2e.sh`, and
-`python3 -I tools/rpl-freshness/test_rpl_freshness.py`.
+`python3 -m unittest discover -s tools/rpl-freshness -p 'test_*.py'` (as CI runs them).

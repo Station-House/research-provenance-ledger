@@ -67,7 +67,7 @@ each with one small storage write. Every other producer invocation (the sequence
 `P_batch` = 5 s, about 17,280 a day, the Cleaner's alarms, every tile or checkpoint read) costs
 one Tail Worker invocation of about a millisecond of CPU and nothing else. Tail Workers are a
 Workers Paid feature, billed as invocations; about 20,000 to 30,000 a day is well inside the
-paid plan's included requests (to be confirmed against the account's plan).
+paid plan's included requests (the account is on Workers Paid, confirmed 2026-12-10).
 
 ## Fail-safe
 
