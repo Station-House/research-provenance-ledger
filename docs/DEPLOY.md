@@ -140,14 +140,15 @@ creates it.
    reads are public and its writes are gated by tokens, so these checks protect nothing on its
    two hostnames. One **WAF custom rule** (phase `http_request_firewall_custom`) with the **Skip**
    action, matching **only** `rpl.stationhouse.ai` and `rpl-staging.stationhouse.ai`, skips the
-   Security Level and Browser Integrity Check products for them; the rest of the zone is
-   unchanged, and nothing else is skipped (managed rules, rate limiting, DDoS protection still
-   apply). **Bot Fight Mode is already off on the zone** (checked below, read-only); keep it off,
+   Security Level and Browser Integrity Check products for them (including I'm Under Attack
+   mode, should the zone ever turn it on); the rest of the zone is unchanged, and nothing else
+   is skipped: DDoS protection, the Free Managed Ruleset, the zone's other custom rules and any
+   rate-limiting rule still apply. **Bot Fight Mode is already off on the zone** (checked below, read-only); keep it off,
    since it can't be scoped to hostnames.
 
    (Why not a configuration rule with `"security_level": "off"`: on the zone's Free plan the API
-   refuses it, `not entitled to use the config rule security level off`. The plan allows only
-   `essentially_off`, which still challenges the worst-reputation IPs, such as some datacenter
+   refuses it, `not entitled to use the config rule security level off`. The plan goes no lower
+   than `essentially_off`, which still challenges the worst-reputation IPs, such as some datacenter
    ranges automated readers run from. The Skip rule skips Security Level entirely, which is what
    `off` would do, and uses one of the Free plan's five custom rules.)
 
@@ -162,15 +163,17 @@ creates it.
    ```
 
    The rule (not a secret; written where the other files are). Its expression names the two
-   hostnames exactly (`http.host` is the full host, so no other subdomain matches); its logging
-   is off, so every read of the log doesn't become a Security Event:
+   hostnames exactly (`http.host` is the full host, so no other subdomain matches; `lower()`
+   because the comparison is case-sensitive and a client may send a mixed-case `Host`); its
+   logging is off (a Skip rule logs by default), so every read of the log doesn't become a
+   Security Event:
 
    ```sh
    cat > "$SECRETS/rpl-skip-rule.json" <<'EOF'
    {
      "ref": "rpl_log_hosts_skip_sl_bic",
      "description": "RPL log hostnames: public reads, token-gated writes; skip Security Level and Browser Integrity Check",
-     "expression": "http.host in {\"rpl.stationhouse.ai\" \"rpl-staging.stationhouse.ai\"}",
+     "expression": "lower(http.host) in {\"rpl.stationhouse.ai\" \"rpl-staging.stationhouse.ai\"}",
      "action": "skip",
      "action_parameters": { "products": ["securityLevel", "bic"] },
      "logging": { "enabled": false },
@@ -182,13 +185,15 @@ creates it.
    **With the CTO's go**, apply it in one of two ways, depending on the read above. Each command
    takes `--validate-only` first, which checks the request without applying it.
 
-   - The zone already has a `http_request_firewall_custom` ruleset: add the rule at its **start**
-     (a Skip rule only skips what comes after it; other custom rules still run, and a rule that
-     blocks or challenges before it would still apply):
+   - The zone already has a `http_request_firewall_custom` ruleset: check it has fewer than five
+     rules (the Free plan's limit), then add the rule at its **start**, so that an earlier Skip
+     rule that skips the remaining custom rules can't stop evaluation before it. (Its position
+     doesn't exempt the two hostnames from the other custom rules: a rule that blocks or
+     challenges them still applies, before or after it.)
 
      ```sh
      cf rulesets rules create <the ruleset's id> --zone stationhouse.ai \
-       --body "$(jq '. + {position: {index: 1}}' "$SECRETS/rpl-skip-rule.json")"
+       --body "$(jq '. + {position: {before: ""}}' "$SECRETS/rpl-skip-rule.json")"
      ```
 
    - It has none: create it with this one rule. Read it again right before (still "not found"):
