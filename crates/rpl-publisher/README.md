@@ -107,14 +107,15 @@ or move the floor. If the "lost" record was in fact sequenced (a stale checkpoin
 only adds one ordinary entry after it, the run counts that record (catching the mirror up), and
 the next seal is for a larger size: no alarm.
 
-**Status: local development only. Nothing is deployed**, and nothing here calls a real
-timestamp authority in a test.
+**Status:** the library runs in production inside `crates/rpl-publisher-worker` (since
+2026-12-11), and the native CLI is the operator's (`check-mirror`, the bootstrap); nothing here
+calls a real timestamp authority in a test.
 
 ## Host-agnostic
 
-Where the publisher runs (a Cloudflare Cron Worker, a scheduled CI job, a VM) and where the
-mirror lives (a Git repository, an R2 bucket, both) are not decided, so the library does all its
-I/O through traits:
+The first deployment runs the publisher as a Cloudflare Cron Worker that mirrors to a Git
+repository (D61); the library stays independent of that choice (a scheduled CI job, a VM, an R2
+mirror), so it does all its I/O through traits:
 
 | Trait | What the host supplies |
 |---|---|

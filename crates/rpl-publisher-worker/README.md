@@ -7,10 +7,11 @@ repository** in one atomic commit, and keeps the seal scan's state in a dedicate
 each run reads only the new entries. It is an adapter: every safety decision stays in
 `rpl-publisher`'s host-agnostic core.
 
-**Status: not yet deployed.** `wrangler.jsonc` defines a local `dev` environment (its
+**Status: in production since 2026-12-11** (`rpl-publisher`, first seal 2026-12-12 00:00 UTC;
+[`docs/DEPLOYMENTS.md`](../../docs/DEPLOYMENTS.md)). `wrangler.jsonc` defines a local `dev` environment (its
 `config.dev.json` names placeholder endpoints and a placeholder repository) and the two deployed
 ones: `staging` (`rpl-publisher-staging`, sealing the staging log into
-`Station-House/rpl-checkpoints-staging`) and `production` (`rpl-publisher`, sealing
+`Station-House/rpl-checkpoints-staging`; torn down after its rehearsal) and `production` (`rpl-publisher`, sealing
 `https://rpl.stationhouse.ai` into `Station-House/rpl-checkpoints`), each with its committed
 config, no route, the `*/10 * * * *` cron and its own private state bucket.
 [`docs/DEPLOY.md`](../../docs/DEPLOY.md) is the operator's runbook; nothing in this repository

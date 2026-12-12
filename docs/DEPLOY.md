@@ -794,7 +794,9 @@ Staging is disposable. **[CF: deletes]** in this order, and never with `-e produ
 `wpub delete -e staging` (the publisher), `wlog delete -e staging` (the log: this destroys its
 Durable Objects, so the staging log), then `walert delete -e staging` (the alert Worker, once
 nothing names it as a Tail Worker), then empty and delete `rpl-log-tiles-staging` and
-`rpl-publisher-state-staging`, delete the KV namespace, and revoke staging's GitHub token
+`rpl-publisher-state-staging`, delete the KV namespace and **[repo: commit]** put
+`REPLACE_WITH_STAGING_KV_ID` back in `crates/rpl-log-worker/wrangler.jsonc` (so a later staging
+build refuses until S2 creates a new one), and revoke staging's GitHub token
 **[GH: changes]**. The mirror repository stays (its ruleset blocks deleting `main`). The zone
 rule of step 0.7 may keep `rpl-staging.stationhouse.ai` in its expression; it matches nothing
 once the hostname is gone. Never reuse that hostname for anything else while the rule names it.

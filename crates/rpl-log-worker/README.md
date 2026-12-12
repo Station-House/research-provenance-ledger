@@ -6,9 +6,9 @@ the same rev as the workspace's other Azul crates). It signs checkpoints and per
 with the log's composite post-quantum key (`rpl-tlog`, `rpl-sig`; SPEC D51), and its entry 0 is
 the deployment's genesis.
 
-**Status: not yet deployed.** `wrangler.jsonc` defines a local `dev` environment and the two
-deployed ones, `staging` (`rpl-staging.stationhouse.ai`, a disposable log with its own throwaway
-keys) and `production` (`rpl.stationhouse.ai`, origin `rpl.stationhouse.ai/log`), each with its
+**Status: in production since 2026-12-11** (`rpl-log`, [`docs/DEPLOYMENTS.md`](../../docs/DEPLOYMENTS.md)).
+`wrangler.jsonc` defines a local `dev` environment and the two deployed ones, `staging` (`rpl-staging.stationhouse.ai`, a disposable log with its own throwaway
+keys; deployed and verified on 2026-12-11, then torn down) and `production` (`rpl.stationhouse.ai`, origin `rpl.stationhouse.ai/log`), each with its
 committed config and genesis; [`docs/DEPLOY.md`](../../docs/DEPLOY.md) is the operator's runbook.
 Nothing in this repository deploys or touches a Cloudflare account. Key custody is D61's (below).
 
