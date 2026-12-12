@@ -6,8 +6,9 @@ it; it forwards their alerts to a Slack incoming webhook, de-duplicated. Its ind
 counterpart outside Cloudflare is the freshness check, `tools/rpl-freshness` with
 `.github/workflows/rpl-freshness.yml`; `docs/ALERTING.md` describes both together.
 
-**Status: not deployed.** `wrangler.jsonc` defines `dev` (local only), `staging`
-(`rpl-alert-staging`) and `production` (`rpl-alert`), with no routes and no `workers.dev` URL.
+**Status: in production since 2026-12-11** (`rpl-alert`; [`docs/DEPLOYMENTS.md`](../../docs/DEPLOYMENTS.md)).
+`wrangler.jsonc` defines `dev` (local only), `staging` (`rpl-alert-staging`, torn down after
+its end-to-end test) and `production` (`rpl-alert`), with no routes and no `workers.dev` URL.
 
 ## What pages
 
