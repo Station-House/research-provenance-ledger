@@ -7,6 +7,7 @@ use worker::{Env, ScheduleContext, ScheduledEvent, event};
 
 mod config;
 pub mod github;
+pub mod heartbeat;
 mod host;
 pub mod run;
 
@@ -126,6 +127,7 @@ pub async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         }
     };
     let http = FetchHttp::new(CONFIG.fetch_backstop_ms());
+    let ping_http = http;
     // A scheduled time is a whole number of ms since the epoch, well inside f64's exact range.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let scheduled_ms = event.schedule().max(0.0) as u64;
@@ -138,5 +140,18 @@ pub async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         log: &log,
         scheduled_ms,
     };
-    trigger.run(setup(&env, http)).await;
+    let verdict = trigger.run(setup(&env, http)).await;
+    // The outside heartbeat, after a completed run only (`heartbeat`). The secret is optional.
+    let ping_url = env
+        .secret(heartbeat::PING_URL_SECRET)
+        .ok()
+        .map(|s| zeroize::Zeroizing::new(s.to_string()));
+    heartbeat::after_run(
+        &ping_http,
+        ping_url.as_ref().map(|u| u.as_str()),
+        CONFIG.test_only_fake_github,
+        &verdict,
+        &log,
+    )
+    .await;
 }

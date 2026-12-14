@@ -152,6 +152,28 @@ can't be read`, and `ALERT: the rolling audit` (its state can't be read or doesn
 step has made progress for `audit.stall_alert_hours`, or a cycle has run past its size-scaled
 budget; see the rolling audit below).
 
+### The outside heartbeat (`src/heartbeat.rs`)
+
+The alerts above travel through Cloudflare (Workers Logs and the alert Tail Worker), so they can't
+report a Worker that no longer runs, or Cloudflare itself failing. For that, every **completed**
+run (sealed, caught up or idle: `Verdict::Done`) ends with one `POST` (empty body) to the Worker
+secret `HEALTHCHECK_PING_URL`, the ping URL of a check on an outside dead-man's switch
+(Healthchecks.io). The service pages (Slack and email) when no ping arrives within the check's
+period plus grace. A safety stop, a latched run, a failed run or a run that couldn't read its
+state doesn't ping, so a publisher that stops sealing pages from outside Cloudflare too, with no
+dependence on GitHub Actions' schedule (the freshness workflow, `docs/DEPLOY.md`).
+
+- The URL is a secret (anyone holding it can ping the check): it never appears in a log line. It
+  must be `https://` with no query, fragment or user info (loopback `http://` only in the
+  TEST-ONLY build); otherwise the Worker logs `ALERT: heartbeat: ...` at error level and sends
+  nothing.
+- Unset, the Worker doesn't ping and logs a warning after each completed run.
+- A failed ping (a non-`2xx` answer, a timeout) is a warning; it never changes the run's outcome,
+  and the next completed run pings again.
+- The check: period 10 min (`P_seal`), grace 40 min, `POST` only; the service then pages about
+  50 min after the last completed run, before an unsealed entry can pass `P_mmd` (60 min) by
+  much. One check per deployed environment.
+
 Overlapping triggers (a run longer than `P_seal`) are safe: the mirror's compare-and-swap lets
 one publish win, either run saves only a scan state for a checkpoint the mirror holds, and a
 verified commit saved by the slower run is an ancestor the next run walks from.
@@ -272,7 +294,7 @@ Secrets (`wrangler secret put`): `SEAL_TOKEN` (the sequencer's `POST /seal` and
 bytes after the key rule above, for example `openssl rand -hex 32`; keep a copy, in a file with
 mode `0600`, for the bootstrap). Outside
 `DEPLOY_ENV=dev`, `build.rs` refuses any API base but `https://api.github.com` and a log URL that
-isn't `https://`.
+isn't `https://`. Optional: `HEALTHCHECK_PING_URL`, the outside heartbeat's ping URL (below).
 
 ## GitHub settings (for the CTO to apply)
 

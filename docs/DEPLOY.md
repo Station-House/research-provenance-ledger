@@ -14,6 +14,7 @@ Steps that create or change something outside your machine are marked:
   **needs the CTO's go** before it is applied;
 - **[GH: creates]** / **[GH: changes]**: a GitHub resource;
 - **[Slack: creates]**: a Slack resource;
+- **[HC: creates]**: a check on the outside heartbeat service (Healthchecks.io, P10);
 - **[repo: commit]**: a commit to this repository (through a pull request, as usual).
 
 Everything else only reads (`curl`, `git clone`, the local CLIs, `get` and `list` commands).
@@ -753,6 +754,57 @@ genesis and the production clone; exit `0`.
   don't count): re-enable it in the Actions tab and run it by hand.
 - Workers Logs (on for both Workers) keeps every line for queries; it doesn't page by itself.
 
+### P10. The outside heartbeat
+
+Both paging paths above depend on something that can fail silently: the Tail Worker runs on
+Cloudflare, and GitHub fires the freshness schedule unreliably (the first deployment saw one
+scheduled run in about 25 hours). The publisher (0.2.0 on) therefore pings a check on an outside
+dead-man's switch, **Healthchecks.io**, after every completed run (its README, "The outside
+heartbeat"); the service pages the project's integrations (Slack and email) when the pings stop.
+The account's project read-write API key and the integrations are the CTO's; integrations can be
+added only in the service's web UI.
+
+1. **[HC: creates]** the check, through the REST API, with the API key read from its file (`-H @`
+   a process substitution, so the key never reaches the command line or the shell's history). It
+   writes the check's ping URL, a secret, to a file with mode `0600` without printing it:
+
+   ```sh
+   HC_KEY_FILE=...   # the project's read-write API key, a file with mode 0600
+   (umask 077 && curl -fsS https://healthchecks.io/api/v3/checks/ \
+       -H @<(printf 'X-Api-Key: %s\n' "$(cat "$HC_KEY_FILE")") \
+       --data '{"name": "rpl-publisher", "slug": "rpl-publisher", "timeout": 600, "grace": 2400,
+                "methods": "POST", "channels": "*", "unique": ["name"]}' |
+     jq -r .ping_url > "$SECRETS/production-hc-ping-url")
+   grep -c '^https://hc-ping.com/' "$SECRETS/production-hc-ping-url"   # 1
+   ```
+
+   Period 10 min (`P_seal`), grace 40 min, `POST` only (a `GET` from a link preview or a crawler
+   can't ping it), every integration of the project (`"channels": "*"`). With `"unique"`, running
+   it again returns the existing check instead of a second one.
+2. **[CF: changes]** the secret, then the new code (in this order, so no run logs "not set"):
+
+   ```sh
+   wpub secret put HEALTHCHECK_PING_URL -e production < "$SECRETS/production-hc-ping-url"
+   wpub deploy -e production
+   wpub secret list -e production   # HEALTHCHECK_PING_URL listed
+   ```
+
+3. Verify, read-only: the next run's log ends with `heartbeat: pinged`
+   (`wpub tail -e production --format pretty`), and the check is `up`:
+
+   ```sh
+   curl -fsS https://healthchecks.io/api/v3/checks/ \
+       -H @<(printf 'X-Api-Key: %s\n' "$(cat "$HC_KEY_FILE")") |
+     jq '.checks[] | select(.slug == "rpl-publisher") | {status, last_ping, n_pings}'
+   ```
+
+   A new check is `new` until its first ping, and pages only once pings have started and then
+   stop.
+4. The freshness workflow (P9) stays as it is unless the CTO decides otherwise: it checks the
+   log's reachability and unsealed entries from GitHub, which the heartbeat covers only through
+   the publisher's runs; with the heartbeat live, a missed GitHub schedule is no longer the only
+   outside signal.
+
 ## Stopping, and rolling back
 
 - **Stop the publisher (the latch).** **[CF: changes]** The next trigger reads it first and stops
@@ -899,4 +951,5 @@ the KV namespace, the alert Worker and the mirror.
 | `MAX_POSTS_PER_HOUR` | `20` per script | a noisy log can't use up the publisher's budget |
 | Freshness schedule | every 15 min (`7,22,37,52 * * * *`), on when `RPL_FRESHNESS_SCHEDULE` = `on` (P9) | off until production is deployed, so an undeployed log doesn't page |
 | `EARLY_PAGE_MINUTES` | `30` | 3 × `P_seal`: pages while `P_mmd` can still be met (or at the merge deadline, if earlier) |
+| Outside heartbeat check (P10) | `rpl-publisher`: period 600 s, grace 2400 s, `POST` only, every integration | pings after each completed publisher run; the service pages about 50 min after the last one, independently of Cloudflare and GitHub |
 | Heartbeat (`HEARTBEAT_WEEKDAY`, `HEARTBEAT_HOUR_UTC`) | Monday, `9` | the first scheduled run from Monday 09:00 UTC posts "freshness check alive"; a missing one means the schedule stopped |

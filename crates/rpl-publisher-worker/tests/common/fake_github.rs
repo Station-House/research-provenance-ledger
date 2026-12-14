@@ -18,7 +18,8 @@
 //! branch, `Repo::foreign_merge` a merge) and can inject faults: truncated tree listings, a
 //! commit pushed just before the next `PATCH` (a lost compare-and-swap), a failed or dropped
 //! `PATCH`, a paginated commit, a redirect. Optionally it also serves TEST-ONLY RFC 3161
-//! authorities at `POST /tsa/<name>` (the end-to-end test).
+//! authorities at `POST /tsa/<name>` and the outside heartbeat at `POST /hc/<check>` (the
+//! end-to-end test).
 //!
 //! Nothing here talks to a real GitHub.
 
@@ -70,6 +71,9 @@ pub struct Repo {
     pub commits: BTreeMap<String, (String, Vec<String>, String)>,
     pub branches: BTreeMap<String, String>,
     pub seen: Vec<Seen>,
+    /// `POST /hc/<check>` requests: the outside heartbeat's pings (no credential; never
+    /// recorded in `seen`, which is GitHub's traffic).
+    pub heartbeat_pings: usize,
     /// Answer every tree listing with `truncated: true`.
     pub truncate_trees: bool,
     /// Answer tree listings of more than this many items with `truncated: true`.
@@ -398,13 +402,16 @@ impl FakeGitHub {
         }
         let body = buf[header_end..header_end + len].to_vec();
         let mut extra = String::new();
-        let redirect = if target.starts_with("/tsa/") {
+        let redirect = if target.starts_with("/tsa/") || target.starts_with("/hc/") {
             None
         } else {
             self.lock().redirect_next.take()
         };
         let (status, reply, content_type) = if let Some(name) = target.strip_prefix("/tsa/") {
             self.tsa_reply(name, &body)
+        } else if target.starts_with("/hc/") && method == "POST" {
+            self.lock().heartbeat_pings += 1;
+            (200, b"OK".to_vec(), "text/plain")
         } else if let Some(to) = redirect {
             let authorization = header("authorization");
             self.lock().seen.push(Seen {

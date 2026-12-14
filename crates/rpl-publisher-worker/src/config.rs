@@ -217,7 +217,22 @@ fn is_branch(s: &str) -> bool {
 /// `http://` to a loopback host), with no user info, query, fragment, whitespace or trailing
 /// `/`, and a host of ASCII letters, digits, `-` and `.` (or a bracketed `[::1]`).
 fn check_api_base(base: &str, allow_loopback_http: bool) -> Result<(), String> {
-    let bad = |why: &str| Err(format!("mirror.api_base {base:?}: {why}"));
+    check_url(base, allow_loopback_http).map_err(|why| format!("mirror.api_base {base:?}: {why}"))
+}
+
+/// Checks the heartbeat's ping URL (the `HEALTHCHECK_PING_URL` secret) by [`check_api_base`]'s
+/// rules. The error never contains the URL, which is a secret.
+///
+/// # Errors
+///
+/// Why the URL isn't acceptable.
+pub fn check_ping_url(url: &str, allow_loopback_http: bool) -> Result<(), &'static str> {
+    check_url(url, allow_loopback_http)
+}
+
+/// [`check_api_base`]'s rules, with the reason alone as the error.
+fn check_url(base: &str, allow_loopback_http: bool) -> Result<(), &'static str> {
+    let bad = Err;
     if !base.is_ascii() || base.bytes().any(|b| b <= b' ' || b == 0x7f) {
         return bad("whitespace, control or non-ASCII characters");
     }

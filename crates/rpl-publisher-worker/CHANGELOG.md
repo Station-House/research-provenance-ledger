@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.0 (2026-12-14)
+
+### Added
+
+- **The outside heartbeat** (README, "The outside heartbeat"; `src/heartbeat.rs`): after every
+  completed run (`Verdict::Done`: sealed, caught up or idle), one empty `POST` to the optional
+  Worker secret `HEALTHCHECK_PING_URL`, the ping URL of a Healthchecks.io check, which pages from
+  outside Cloudflare when the pings stop. Safety stops, latched, failed and state-less runs don't
+  ping. The URL never appears in a log line; it must be `https://` without a query, fragment or
+  user info (loopback `http://` only in the TEST-ONLY build), else an `ALERT` line and no ping.
+  Unset: a warning, no ping. A failed ping is a warning and never changes the run's outcome.
+- `config::check_ping_url` (the API base's URL rules, with an error that never contains the URL).
+- Tests: unit tests for every verdict, a bad or unset URL, a failed ping and URL redaction; the
+  end-to-end test serves a fake check (`POST /hc/...` on the fake GitHub's port) and checks one
+  ping per completed run and none for the stopped and latched runs in between.
+
 ## 0.1.2 (2026-12-10)
 
 The staging and production environments (D61). No change to the Worker's code.

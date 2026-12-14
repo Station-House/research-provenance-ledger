@@ -30,7 +30,9 @@
 //!    (`wrangler r2 object put --local`, as `rpl-publisher bootstrap-worker-state` prints) and
 //!    deletes the latch, and the next trigger seals;
 //! 6. a tampered R2 `scan-state` (its tag doesn't verify) is a safety stop; with the object put
-//!    back and the latch deleted, runs resume.
+//!    back and the latch deleted, runs resume;
+//! 7. throughout, the outside heartbeat (`HEALTHCHECK_PING_URL`, here the fake's `/hc/...`):
+//!    exactly one ping per completed run, none for a safety stop or a latched run.
 //!
 //! `publisher_worker_first_start` (`E2E_TEST=publisher_worker_first_start`, run by
 //! `crates/rpl-log-worker/scripts/e2e.sh`'s first phase) is the first deployment instead: a log
@@ -292,7 +294,9 @@ async fn publisher_worker_end_to_end() {
         .unwrap();
     let today = u64::try_from(now.as_millis()).unwrap() / DAY_MS * DAY_MS;
     let at = |minutes: u64| today + 12 * HOUR_MS + minutes * MINUTE_MS;
-    let done = "rpl-publisher-worker: audit: ";
+    // A completed run's last line: the heartbeat's ping (after the audit's line).
+    let done = "rpl-publisher-worker: heartbeat: pinged";
+    let pings = || fake.lock().heartbeat_pings;
 
     // 1. The first trigger: an empty mirror (its commit becomes the verified one), the new
     //    entries sealed in one commit, the copy byte-identical to the new entry; then the
@@ -312,6 +316,7 @@ async fn publisher_worker_end_to_end() {
         (tip, r.tsa_requests)
     };
     assert_eq!(asked, 4, "one request per authority");
+    assert_eq!(pings(), 1, "one heartbeat per completed run");
 
     // 2. A new entry, the next trigger: resumed from the R2 state, from the verified commit
     //    (the root tree listed once, never checkpoints/), one more commit on top of the first.
@@ -335,11 +340,12 @@ async fn publisher_worker_end_to_end() {
         assert_eq!(r.tsa_requests, asked + 4);
     }
 
-    // 3. Nothing new: idle, nothing written.
+    // 3. Nothing new: idle, nothing written; an idle run is a completed run, so it pings.
     let commits = fake.lock().commits.len();
     let lines = worker.fire(at(20), done).await;
     assert!(lines.contains("rpl-publisher-worker: idle: "), "{lines}");
     assert_eq!(fake.lock().commits.len(), commits);
+    assert_eq!(pings(), 3);
 
     // 4. A forbidden commit: someone with the push token deletes the first entry. A safety
     //    stop, the latch set, nothing written, no authority asked.
@@ -391,6 +397,7 @@ async fn publisher_worker_end_to_end() {
     let lines = worker.fire(at(60), done).await;
     assert!(lines.contains("rpl-publisher-worker: sealed: "), "{lines}");
     assert!(!lines.contains("STOPPED"), "{lines}");
+    assert_eq!(pings(), 4, "no ping for the three stopped runs in between");
     let third = mirrored_head(&fake, &policy);
     assert!(third.checkpoint().size > second.checkpoint().size);
 
@@ -420,6 +427,7 @@ async fn publisher_worker_end_to_end() {
     assert!(lines.contains("rpl-publisher-worker: sealed: "), "{lines}");
     assert!(lines.contains("scan state: resumed at size"), "{lines}");
     assert!(mirrored_head(&fake, &policy).checkpoint().size > third.checkpoint().size);
+    assert_eq!(pings(), 5, "no ping for the safety stop at 70");
 }
 
 /// The first deployment (`crates/rpl-log-worker/scripts/e2e.sh`'s first phase): the log was
@@ -447,7 +455,7 @@ async fn publisher_worker_first_start() {
         .unwrap();
     let today = u64::try_from(now.as_millis()).unwrap() / DAY_MS * DAY_MS;
     let at = |minutes: u64| today + 12 * HOUR_MS + minutes * MINUTE_MS;
-    let done = "rpl-publisher-worker: audit: ";
+    let done = "rpl-publisher-worker: heartbeat: pinged";
 
     // The log holds the genesis only.
     let note = client
@@ -483,6 +491,11 @@ async fn publisher_worker_first_start() {
     let lines = worker.fire(at(10), done).await;
     assert!(lines.contains("rpl-publisher-worker: idle: "), "{lines}");
     assert_eq!(fake.lock().tip(BRANCH), tip, "nothing written");
+    assert_eq!(
+        fake.lock().heartbeat_pings,
+        2,
+        "one heartbeat per completed run"
+    );
 
     // The mirror's files, for `rpl-publisher check-mirror`.
     let dir = std::path::PathBuf::from(env("MIRROR_EXPORT"));
