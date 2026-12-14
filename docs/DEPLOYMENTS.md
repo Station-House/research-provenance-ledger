@@ -9,7 +9,7 @@ The record of what is deployed, from which commit, and what was verified. The ru
 |---|---|
 | Deployed from | `main` at `a655c4d` (tag `deploy-production-v1`) |
 | Origin | `rpl.stationhouse.ai/log`, served at `https://rpl.stationhouse.ai` |
-| Workers | `rpl-alert` (2026-12-11), `rpl-log` (2026-12-11), `rpl-publisher` (2026-12-11), all in one Cloudflare account, region `wnam` |
+| Workers | `rpl-alert` (2026-12-11), `rpl-log` (2026-12-11), `rpl-publisher` (2026-12-11; 0.2.0 since 2026-12-14, below), all in one Cloudflare account, region `wnam` |
 | Genesis | `crates/rpl-log-worker/genesis.production.bin`, approved by the CTO on 2026-12-10 (D70) |
 | Genesis pin (entry 0's leaf hash) | `f7e3b32d710af49abca2fdd15caeb22f8789346e10839c473a077c90e202d893` |
 | Signing key | genesis log key 0, the active key (note key ID `abdaf196`); key 1, the standby, stays offline |
@@ -17,13 +17,27 @@ The record of what is deployed, from which commit, and what was verified. The ru
 | Checkpoint mirror | [`Station-House/rpl-checkpoints`](https://github.com/Station-House/rpl-checkpoints) |
 | First seal | the tree of size 1 (the genesis), sealed by the 2026-12-12 00:00 UTC run with all six timestamp authorities; seal record at leaf 1; mirror commit `255929f` (`checkpoints/00000000000000000002`) |
 | Started | `POST /init` on 2026-12-11 at 23:41 UTC; the first checkpoint (size 1) is signed by key 0 |
-| Paging | `rpl-alert` (Tail Worker) and the freshness workflow, its schedule on since 2026-12-12 00:08 UTC (`RPL_FRESHNESS_SCHEDULE`) |
+| Paging | `rpl-alert` (Tail Worker), the freshness workflow, its schedule on since 2026-12-12 00:08 UTC (`RPL_FRESHNESS_SCHEDULE`), and the outside heartbeat since 2026-12-14 23:10 UTC (Healthchecks.io check `rpl-publisher`) |
 
 Verified, as in P5 to P9 of the runbook: entry 0's bytes are the committed genesis and its leaf
 hash the pin; the first checkpoint's root is the pin; `rpl-publisher check-mirror` passes (one
 checkpoint, head size 2, one counted seal); the state bucket's verified commit is the mirror's
 head; no safety latch; the freshness check passes by hand (dry run, then a real run that posts
 nothing on a healthy log).
+
+### 2026-12-14: the publisher 0.2.0 and the outside heartbeat
+
+Runbook P10, steps 0 to 3, with the CTO's go for each step that changed anything:
+
+- the Healthchecks.io check `rpl-publisher` created through the API (period 10 min, grace 40 min,
+  `POST` only, every integration of the project: Slack and email);
+- its ping URL put as the publisher's secret `HEALTHCHECK_PING_URL`, then `rpl-publisher` deployed
+  from `main` at `878cca8` (tag `publisher-worker-v0.2.0`);
+- verified: the 23:10 UTC run logged `heartbeat: pinged` (and no part of the ping URL), and the
+  check went from `new` to `up`.
+
+The sequencer and the alert Worker are unchanged. The freshness workflow (P9) stays as it is
+(step 4).
 
 ## Staging (2026-12-11, torn down on 2026-12-12)
 
