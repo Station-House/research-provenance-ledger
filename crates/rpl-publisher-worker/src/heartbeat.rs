@@ -311,10 +311,13 @@ mod tests {
             assert_eq!(lines[0].0, Level::Info, "never a warning: runs stay clean");
             assert!(lines[0].1.contains("HEALTHCHECK_PING_URL is not set"));
         }
+        // Plain http to a non-loopback host, refused before anything is sent (derived from the
+        // https URL rather than written out).
+        let plain_http = URL.replacen("https://", "http://", 1);
         for bad in [
             "",
             " \n",
-            "http://hc-ping.example/0b9f4c6e-secret-uuid",
+            plain_http.as_str(),
             "https://hc-ping.example/0b9f4c6e-secret-uuid?x=1",
             "https://user@hc-ping.example/0b9f4c6e-secret-uuid",
             "https://hc-ping.example/0b9f4c6e-secret-uuid/",
