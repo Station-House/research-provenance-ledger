@@ -141,7 +141,8 @@ pub async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         scheduled_ms,
     };
     let verdict = trigger.run(setup(&env, http)).await;
-    // The outside heartbeat, after a completed run only (`heartbeat`). The secret is optional.
+    // The outside heartbeat (`heartbeat`): a ping after a completed run, a `/fail` report
+    // after a safety stop, nothing otherwise. The secret is optional.
     let ping_url = env
         .secret(heartbeat::PING_URL_SECRET)
         .ok()

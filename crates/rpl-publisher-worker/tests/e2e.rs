@@ -300,6 +300,8 @@ async fn publisher_worker_end_to_end() {
     let done = "rpl-publisher-worker: heartbeat: pinged";
     let pings = || fake.lock().heartbeat_pings;
     let fails = || fake.lock().heartbeat_fails;
+    // A safety stop's last line: its report to the outside check (after `SAFETY STOP`).
+    let stop_reported = "rpl-publisher-worker: heartbeat: the safety stop was reported";
 
     // 1. The first trigger: an empty mirror (its commit becomes the verified one), the new
     //    entries sealed in one commit, the copy byte-identical to the new entry; then the
@@ -360,7 +362,8 @@ async fn publisher_worker_end_to_end() {
     let deleted = fake.lock().foreign_commit(BRANCH, &[(&first_path, None)]);
     add_entry(&client, &base, &policy, "third").await;
     let asked = fake.lock().tsa_requests;
-    let lines = worker.fire(at(30), "SAFETY STOP").await;
+    let lines = worker.fire(at(30), stop_reported).await;
+    assert!(lines.contains("SAFETY STOP"), "{lines}");
     assert!(lines.contains("is removed"), "{lines}");
     assert!(
         lines.contains("The safety latch rpl-publisher/stopped is set"),
@@ -368,7 +371,6 @@ async fn publisher_worker_end_to_end() {
     );
     assert_eq!(fake.lock().tip(BRANCH), deleted, "nothing written");
     assert_eq!(fake.lock().tsa_requests, asked, "no authority asked");
-    wait_for(&worker, "heartbeat: the safety stop was reported").await;
     assert_eq!(fails(), 1, "the safety stop reported to the outside check");
 
     //    The latch blocks the next trigger: no request to GitHub or an authority at all.
@@ -384,7 +386,8 @@ async fn publisher_worker_end_to_end() {
         .lock()
         .foreign_commit(BRANCH, &[(&first_path, Some(&first_note))]);
     delete_latch().await;
-    let lines = worker.fire(at(50), "SAFETY STOP").await;
+    let lines = worker.fire(at(50), stop_reported).await;
+    assert!(lines.contains("SAFETY STOP"), "{lines}");
     assert!(lines.contains("is removed"), "{lines}");
     //    After checking the mirror on a clone, the operator uploads the bootstrap's
     //    authenticated mirror-tip for the reverted tip, then deletes the latch: runs resume.
@@ -427,7 +430,8 @@ async fn publisher_worker_end_to_end() {
     .await;
     add_entry(&client, &base, &policy, "fourth").await;
     let asked = fake.lock().tsa_requests;
-    let lines = worker.fire(at(70), "SAFETY STOP").await;
+    let lines = worker.fire(at(70), stop_reported).await;
+    assert!(lines.contains("SAFETY STOP"), "{lines}");
     assert!(lines.contains("fails its authentication"), "{lines}");
     assert_eq!(fake.lock().tsa_requests, asked, "no authority asked");
     //    The object put back, the latch deleted: the next trigger resumes and seals.
@@ -449,21 +453,6 @@ async fn publisher_worker_end_to_end() {
         !log.contains("/hc/"),
         "the ping URL's path never in the Worker's log"
     );
-}
-
-/// Waits until the Worker's whole log contains `what` (a line logged after the one `fire`
-/// waited for).
-async fn wait_for(worker: &Worker, what: &str) {
-    for _ in 0..100 {
-        if std::fs::read_to_string(&worker.log)
-            .unwrap_or_default()
-            .contains(what)
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("no {what:?} in the Worker's log");
 }
 
 /// The first deployment (`crates/rpl-log-worker/scripts/e2e.sh`'s first phase): the log was
