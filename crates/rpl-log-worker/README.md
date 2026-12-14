@@ -4,7 +4,9 @@ The Research Provenance Ledger's sequencer (SPEC §7.1): a C2SP `tlog-tiles` log
 Workers, built on Cloudflare Azul's generic log Durable Objects (`generic_log_worker`, pinned to
 the same rev as the workspace's other Azul crates). It signs checkpoints and per-batch receipts
 with the log's composite post-quantum key (`rpl-tlog`, `rpl-sig`; SPEC D51), and its entry 0 is
-the deployment's genesis.
+the deployment's genesis. The same Worker can also sequence another tenant's log, whose leaf 0 is
+opaque and whose binding and keys come from the configuration ([external-genesis
+mode](#external-genesis-mode)); with no `external_genesis` block, RPL's own mode is unchanged.
 
 **Status: in production since 2026-12-11** (`rpl-log`, [`docs/DEPLOYMENTS.md`](../../docs/DEPLOYMENTS.md)).
 `wrangler.jsonc` defines a local `dev` environment and the two deployed ones, `staging` (`rpl-staging.stationhouse.ai`, a disposable log with its own throwaway
@@ -320,7 +322,9 @@ per Durable Object instance (building a key runs both key generations). The Clea
 configuration too and verifies checkpoints with whichever genesis log key signed them, without
 reading `LOG_SIGNING_KEY`. Both accept a genesis with any number of log keys (below). The
 frontend checks the configuration and origin on every request. `build.rs` refuses to build a
-Worker whose config and genesis disagree.
+Worker whose config and genesis disagree. In [external-genesis mode](#external-genesis-mode) the
+same components run the same checks against the configured log instead: leaf 0's leaf hash is
+the configured pin, and `LOG_SIGNING_KEY` is one of the configured keys.
 
 ## Several genesis log keys, and failover (SPEC §7.1, D61)
 
@@ -464,12 +468,106 @@ both against their geneses on every run:
 | `location_hint` | DO location hint (honoured when the Durable Object is first created) | `null` | `wnam` (the CTO's region, the buckets' location too; final once created) |
 | `test_only_hooks` | **TEST-ONLY** hooks for `scripts/e2e.sh` (default `false`). The hook code exists only in a build with the `test-only-hooks` cargo feature (only the `dev` wrangler environment's build enables it), and `build.rs` refuses a config that sets this without it. They take effect only if the embedded genesis also pins nothing but TEST-ONLY authorities (`test-only-tsa-…`, as `rpl-ops dev-setup --test-only-tsa-dir` writes): `POST /seal` with `rpl-test-only-drop-seal-record: 1` then moves the floor and drops the record, as a crash before its round would. A real log's genesis names real authorities, so they stay off. `scripts/e2e.sh` builds with `.dev/config.json`, a copy of this file with the hooks on | `false` | `false` |
 
+`external_genesis` (absent in every committed config) switches the Worker to [external-genesis
+mode](#external-genesis-mode).
+
 Not configurable: deduplication is always on; Azul's pool limit (2500 entries per round) is a
 constant of `generic_log_worker`.
 
 `P_seal` isn't a Worker setting: sealing (attestation and mirroring) happens outside the Worker
 (above), in `rpl-publisher-worker`'s cron. D61 set `P_batch` = 5 s, `P_seal` = 10 min,
 `P_seal_max` = 15 min and `P_mmd` = 60 min (SPEC Appendix A).
+
+## External-genesis mode
+
+A deploy-time mode for running this Worker as **another tenant's log** (`rpl_tlog::composite`
+names the pattern: a log on this crate with its own genesis record as leaf 0, its own context
+prefix and key-ID domain). It is selected by an `external_genesis` block in the configuration;
+without one, nothing below applies and RPL's mode is byte-for-byte what it was.
+
+```json
+{
+    "name": "tenant",
+    "origin": "log.tenant.example/log",
+    "...": "the other fields as in RPL's mode",
+    "external_genesis": {
+        "pin": "<64 lowercase hex: SHA-256(0x00 ‖ leaf 0)>",
+        "context_prefix": "tenant/tlog/1/",
+        "key_id_domain": "tenant/key/1",
+        "log_keys": [{ "alg": 1, "public_key": "<standard base64>" }]
+    }
+}
+```
+
+What changes:
+
+- **Leaf 0 is opaque bytes**, embedded at build time as RPL's genesis is (`genesis.<DEPLOY_ENV>.bin`,
+  1 to 65 535 bytes) and never parsed. Its `tlog-tiles` leaf hash must be `pin`: `build.rs`
+  refuses to build, and every component refuses to start, on a mismatch.
+- **The origin is the configuration's** (an RPL genesis's origin rule: 1 to 128 bytes of
+  printable ASCII other than `+`, not starting with `/`).
+- **Signatures are bound by `LogBinding::new(context_prefix, key_id_domain, origin, pin)`**:
+  checkpoints, receipt batches, the Sequencer's and the Cleaner's checkpoint verifiers. The
+  prefix is printable ASCII ending with `/`, and neither it nor RPL's `stationhouse/rpl/1/` may be
+  a prefix of the other, so no signature of another tenant can be read as RPL's (a unit test
+  shows both directions fail). The key-ID domain is non-empty printable ASCII. The context string
+  stays within 255 bytes.
+- **The keys are the configuration's**: at least one, each of code 1 (the only code the Worker
+  signs with), no duplicates or shared signed-note key IDs, and none whose signed-note key ID
+  under the origin collides with one of Azul's grease lines (as `rpl-ops genesis` refuses for
+  RPL: generate keys after the origin is fixed). `LOG_SIGNING_KEY` must be one of them; any of
+  them may sign, so failover works as in RPL's mode (below), with the configured keys in place
+  of the genesis's.
+- **The policy is Unattested**: no witnesses (`k = 0`), no timestamp authorities. So there are no
+  seal records: `POST /seal` and `POST /seal/nudge` answer `404`. `POST /init` works as in RPL's
+  mode (`SEAL_TOKEN`).
+- **Entries are opaque**: `add-entry` (behind `SUBMIT_TOKEN`) accepts any 1 to `max_entry_size`
+  bytes, including RPL's reserved `rpl-seal-record/` and `rpl-seal-nudge/` prefixes, which mean
+  nothing to another tenant; validating entries is the tenant's job. Deduplication, receipts,
+  tiles, checkpoints and consistency are as in RPL's mode.
+- `test_only_hooks` is refused (the hooks need a TEST-ONLY RPL genesis).
+
+**Building one.** The tenant keeps its configuration, leaf 0 and wrangler configuration in its
+own repository; none of them belongs here. Point `RPL_EXTERNAL_DIR` (absolute, or relative to
+this crate) at a directory holding `config.<DEPLOY_ENV>.json`, `genesis.<DEPLOY_ENV>.bin` and
+`wrangler.jsonc`, and build this crate with that `DEPLOY_ENV`:
+
+```sh
+RPL_EXTERNAL_DIR=/abs/path/to/tenant/log DEPLOY_ENV=tenant-production worker-build --release
+```
+
+`build.rs` then reads the configuration and leaf 0 from that directory, refuses a configuration
+there that isn't in external-genesis mode, and runs the placeholder check (`REPLACE_WITH_<ENV>_`)
+on that directory's `wrangler.jsonc`. To keep RPL's own deployments safe from a stale value in the
+operator's shell, `RPL_EXTERNAL_DIR` is refused with `DEPLOY_ENV=dev` and for every `DEPLOY_ENV`
+this crate has a `config.<DEPLOY_ENV>.json` for (`dev`, `staging`, `production`), and this
+crate's own deployed environments must be in RPL's mode. The overrides `RPL_CONFIG_FILE` and
+`RPL_GENESIS_FILE` stay dev-only. The tenant's `wrangler.jsonc` names its own Worker, Durable
+Object bindings and migration (as `env.production` here has them), R2 bucket
+(`public_<name>`) and KV namespace (`cache_<name>`), and runs this crate's build from its
+directory, for example:
+
+```jsonc
+{
+    "name": "tenant-log",
+    "main": "<path to this crate>/build/worker/shim.mjs",
+    "build": {
+        "cwd": "<path to this crate>",
+        "command": "RPL_EXTERNAL_DIR=<absolute path to this directory> DEPLOY_ENV=tenant-production worker-build --release"
+    }
+    // ... routes, limits, observability, kv_namespaces, r2_buckets, durable_objects, migrations
+}
+```
+
+(relative paths in a wrangler configuration are relative to that file). `worker-build` writes to
+this crate's `build/`, so build one Worker at a time from one checkout.
+
+**Tests.** Unit tests cover every check above (`config::tests::external`), the signer and the
+Cleaner under a configured binding, and the separation from RPL's binding.
+`scripts/e2e-external.sh` runs the Worker under `wrangler dev` with a throwaway opaque leaf 0 and
+throwaway keys, and verifies receipts, checkpoints and tiles with a binding built independently
+from the configuration's values and `WitnessPolicy::from_parts` (a reader's shape), then a
+failover to the second key and the refusal of a key the configuration doesn't list.
 
 ## Building and running locally
 

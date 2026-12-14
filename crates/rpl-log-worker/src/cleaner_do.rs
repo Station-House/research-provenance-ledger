@@ -11,14 +11,13 @@ use std::{rc::Rc, time::Duration};
 use generic_log_worker::{
     CheckpointVerifierSource, CleanerConfig, GenericCleaner, load_public_bucket,
 };
-use rpl_tlog::Genesis;
 use signed_note::{KeyName, VerifierList};
 use tlog_entry::{PendingLogEntry, TlogTilesPendingLogEntry};
 #[allow(clippy::wildcard_imports)]
 use worker::*;
 
 use crate::{
-    CONFIG, GENESIS,
+    CONFIG, Log,
     signer::{CheckpointCopies, GenesisCheckpointKeys},
     storage::{BucketCheckpoint, R2Store},
 };
@@ -43,14 +42,15 @@ impl<C: CheckpointCopies> CheckpointVerifierSource for Verifiers<C> {
     }
 }
 
-/// The Cleaner's key name and verifier source for `genesis`, over the checkpoint `copies`: no
-/// secret is read. Any number of genesis log keys (at least one) is accepted.
+/// The Cleaner's key name and verifier source for `log` (its genesis's keys and binding, or the
+/// configured ones in external-genesis mode), over the checkpoint `copies`: no secret is read.
+/// Any number of log keys (at least one) is accepted.
 fn verifiers<C: CheckpointCopies>(
-    genesis: &Genesis,
+    log: &Log,
     copies: C,
 ) -> std::result::Result<(KeyName, Verifiers<C>), String> {
-    let name = KeyName::new(genesis.origin().to_owned()).map_err(|e| e.to_string())?;
-    let keys = GenesisCheckpointKeys::new(genesis)?;
+    let name = KeyName::new(log.origin().to_owned()).map_err(|e| e.to_string())?;
+    let keys = GenesisCheckpointKeys::of_log(log)?;
     Ok((name, Verifiers { keys, copies }))
 }
 
@@ -62,7 +62,7 @@ impl DurableObject for Cleaner {
         let setup = crate::check_config().and_then(|()| {
             let bucket = load_public_bucket(&env, &CONFIG.name)
                 .map_err(|e| format!("public bucket: {e}"))?;
-            verifiers(&GENESIS, BucketCheckpoint(R2Store(bucket)))
+            verifiers(crate::log(), BucketCheckpoint(R2Store(bucket)))
         });
         let (origin, verifiers) = match setup {
             Ok(v) => v,
@@ -156,7 +156,8 @@ mod tests {
         let (ka, kb) = (fast_key(21), fast_key(22));
         let genesis = genesis_with_keys(&[&ka, &kb]);
         let bucket = Bucket::default();
-        let (name, v) = verifiers(&genesis, BucketCheckpoint(&bucket)).unwrap();
+        let log = Log::from_genesis(genesis.clone()).unwrap();
+        let (name, v) = verifiers(&log, BucketCheckpoint(&bucket)).unwrap();
         assert_eq!(name.as_str(), genesis.origin());
         // No checkpoint yet: an error, not a panic.
         assert!(v.verifiers().now_or_never().unwrap().is_err());
@@ -180,6 +181,38 @@ mod tests {
     #[test]
     fn the_cleaner_starts_with_the_embedded_genesis() {
         let bucket = Bucket::default();
-        assert!(verifiers(&GENESIS, BucketCheckpoint(&bucket)).is_ok());
+        assert!(verifiers(crate::log(), BucketCheckpoint(&bucket)).is_ok());
+    }
+
+    /// External-genesis mode: the Cleaner opens checkpoints of the configured keys under the
+    /// configured binding, before and after a failover, and none signed under RPL's binding.
+    #[test]
+    fn the_cleaner_follows_an_external_log() {
+        use crate::signer::{signer_for, tests::external_log};
+        let (ka, kb) = (fast_key(41), fast_key(42));
+        let log = external_log(&[&ka, &kb]);
+        let origin = log.origin().to_owned();
+        let bucket = Bucket::default();
+        let (name, v) = verifiers(&log, BucketCheckpoint(&bucket)).unwrap();
+        assert_eq!(name.as_str(), origin);
+        let copy = |k: &rpl_tlog::rpl_sig::SigningKey| {
+            rpl_tlog::rpl_sig::SigningKey::from_bytes(k.public_key().algorithm(), &k.to_bytes())
+                .unwrap()
+        };
+        let (a, b) = (
+            signer_for(&log, copy(&ka)).unwrap(),
+            signer_for(&log, copy(&kb)).unwrap(),
+        );
+        *bucket.0.borrow_mut() = Some(azul_note(&origin, 300, 1, &[&a]));
+        assert_eq!(cleaner_size(&origin, &v, &bucket).unwrap(), 300);
+        *bucket.0.borrow_mut() = Some(azul_note(&origin, 600, 2, &[&b]));
+        assert_eq!(cleaner_size(&origin, &v, &bucket).unwrap(), 600);
+        let rpl = rpl_tlog::LogSigner::with_binding(
+            rpl_tlog::LogBinding::rpl(&origin, log.binding.genesis_pin()).unwrap(),
+            copy(&ka),
+            getrandom::rand_core::UnwrapErr(getrandom::SysRng),
+        );
+        *bucket.0.borrow_mut() = Some(azul_note(&origin, 900, 3, &[&rpl]));
+        assert!(v.verifiers().now_or_never().unwrap().is_err());
     }
 }

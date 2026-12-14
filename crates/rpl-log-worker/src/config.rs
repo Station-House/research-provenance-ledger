@@ -57,6 +57,43 @@ pub fn check_overrides(deploy_env: &str, is_set: impl Fn(&str) -> bool) -> Resul
     ))
 }
 
+/// The environment variable naming the directory an **external-genesis** deployment is built
+/// from (absolute, or relative to this crate): it holds that deployment's
+/// `config.<DEPLOY_ENV>.json`, `genesis.<DEPLOY_ENV>.bin` (leaf 0) and `wrangler.jsonc`, so
+/// another tenant's log is built from its own repository's files, none of them in this one.
+/// See [`check_external_dir`] and [`Config::check_mode`].
+#[allow(dead_code, reason = "only build.rs and the tests use it")]
+pub const EXTERNAL_DIR_VAR: &str = "RPL_EXTERNAL_DIR";
+
+/// `build.rs`'s check of [`EXTERNAL_DIR_VAR`] (`set`: it is set to a non-empty value), before
+/// it reads anything: refused with `DEPLOY_ENV=dev` (local development uses the overrides), and
+/// refused for an environment of this crate's own (`own_env`: `config.<DEPLOY_ENV>.json` exists
+/// here), so a stale value in the operator's shell can't turn RPL's staging or production build
+/// into another log's.
+///
+/// # Errors
+///
+/// A message saying which.
+#[allow(dead_code, reason = "only build.rs and the tests call it")]
+pub fn check_external_dir(deploy_env: &str, set: bool, own_env: bool) -> Result<(), String> {
+    if !set {
+        return Ok(());
+    }
+    if deploy_env == "dev" {
+        return Err(format!(
+            "{EXTERNAL_DIR_VAR} is for deployed external-genesis logs, not DEPLOY_ENV=dev (local \
+             development uses RPL_CONFIG_FILE and RPL_GENESIS_FILE)"
+        ));
+    }
+    if own_env {
+        return Err(format!(
+            "{EXTERNAL_DIR_VAR} is set, but {deploy_env} is one of this crate's own \
+             environments (config.{deploy_env}.json): unset it and build again"
+        ));
+    }
+    Ok(())
+}
+
 /// The Worker's configuration for one deployment (one log).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -118,9 +155,269 @@ pub struct Config {
     /// reach the stuck-floor state that `POST /seal/nudge` resolves.
     #[serde(default)]
     pub test_only_hooks: bool,
+    /// **External-genesis mode** (absent: RPL's own mode, unchanged): the Worker sequences a
+    /// log whose leaf 0 isn't an RPL genesis, for another tenant of this crate (see
+    /// [`ExternalGenesis`] and the README's "External-genesis mode").
+    #[serde(default)]
+    pub external_genesis: Option<ExternalGenesis>,
+}
+
+/// The `external_genesis` block: what an RPL genesis would otherwise supply.
+///
+/// In this mode leaf 0 is opaque bytes (the embedded `genesis.bin`, never parsed), the origin is
+/// the config's `origin`, and checkpoints, receipt batches and the cleaner's checks are signed
+/// and verified under `LogBinding::new(context_prefix, key_id_domain, origin, pin)` with the
+/// keys `log_keys`, under an Unattested policy: no witnesses, no timestamp authorities (so no
+/// seal records: `/seal` and `/seal/nudge` answer `404`). Entries are opaque: `add-entry`
+/// doesn't reserve RPL's seal-record and seal-nudge prefixes.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalGenesis {
+    /// Leaf 0's `tlog-tiles` leaf hash, `SHA-256(0x00 ‖ leaf 0)`, as 64 lowercase hex digits.
+    /// The build and the startup both recompute it from the embedded leaf 0 and refuse on a
+    /// mismatch.
+    pub pin: String,
+    /// The signing context's prefix: printable ASCII ending with `/`. Neither it nor RPL's own
+    /// prefix (`stationhouse/rpl/1/`) may be a prefix of the other, so no signature under it
+    /// can be read as RPL's (`rpl_tlog::composite`'s rule for distinct tenants).
+    pub context_prefix: String,
+    /// The key-ID domain: non-empty printable ASCII.
+    pub key_id_domain: String,
+    /// The log's keys (at least one): every key a checkpoint may be signed by. The Worker's
+    /// `LOG_SIGNING_KEY` must be one of them (checked at startup).
+    pub log_keys: Vec<LogKeyConfig>,
+}
+
+/// A log key in the config, in the shape of `rpl-ops genesis`'s parameters.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LogKeyConfig {
+    /// The `rpl-sig` algorithm code: `1` (ML-DSA-87 + SLH-DSA-SHA2-128s), the only code the
+    /// Worker signs with.
+    pub alg: u16,
+    /// The composite public key, standard base64.
+    pub public_key: String,
+}
+
+/// An external-genesis log, resolved against its leaf 0 ([`ExternalGenesis::resolve`]).
+#[derive(Clone, Debug)]
+pub struct ExternalLog {
+    /// What every log signature is bound to.
+    pub binding: rpl_tlog::LogBinding,
+    /// The log keys, in the config's order.
+    pub log_keys: Vec<rpl_tlog::rpl_sig::PublicKey>,
+}
+
+impl ExternalLog {
+    /// The log's policy: its keys under its binding, Unattested (no witnesses, `k = 0`, no
+    /// timestamp authorities). [`ExternalGenesis::resolve`] built it once already, so this
+    /// doesn't fail for a resolved log.
+    ///
+    /// # Errors
+    ///
+    /// As `WitnessPolicy::from_parts`.
+    pub fn policy(&self) -> Result<rpl_tlog::WitnessPolicy, String> {
+        rpl_tlog::WitnessPolicy::from_parts(
+            self.binding.clone(),
+            &self.log_keys,
+            &[],
+            0,
+            &[],
+            0,
+            rpl_tlog::BootstrapPhase::Unattested,
+        )
+        .map_err(|e| format!("external_genesis: {e}"))
+    }
+}
+
+/// The signed-note key IDs of Azul's grease lines: `SHA-256("grease\n" ‖ b)[:4]`, big-endian,
+/// for every byte `b` (`tlog_checkpoint::gen_grease_signatures`; `rpl-ops` refuses a genesis log
+/// key whose ID is one of them, and so does [`ExternalGenesis::resolve`]).
+fn is_grease_key_id(id: u32) -> bool {
+    use sha2::{Digest as _, Sha256};
+    (0..=u8::MAX).any(|b| {
+        let h = Sha256::new()
+            .chain_update(b"grease\n")
+            .chain_update([b])
+            .finalize();
+        u32::from_be_bytes([h[0], h[1], h[2], h[3]]) == id
+    })
+}
+
+/// A log origin as an RPL genesis allows it (`rpl_tlog::genesis`'s origin rule): 1 to
+/// `MAX_ORIGIN_LEN` (128) bytes of printable ASCII other than `+`, not starting with `/`.
+fn valid_origin(origin: &str) -> bool {
+    (1..=rpl_tlog::genesis::MAX_ORIGIN_LEN).contains(&origin.len())
+        && !origin.starts_with('/')
+        && origin
+            .bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && b != b'+')
+}
+
+/// Whether `s` is non-empty printable ASCII (no space or control character).
+fn printable_ascii(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+/// `s` as 32 bytes from 64 lowercase hex digits.
+fn hex32(s: &str) -> Option<[u8; 32]> {
+    let b = s.as_bytes();
+    if b.len() != 64
+        || !b
+            .iter()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+    {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(2 * bytes.len()), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
+impl ExternalGenesis {
+    /// Checks the block against the log's `origin` and its embedded `leaf0`, and builds the
+    /// log's binding and keys. `build.rs` runs it on the files it embeds, and every component
+    /// runs it again at startup.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the first check that fails: leaf 0 empty or longer than
+    /// [`MAX_ENTRY_LEN`]; `pin` not 64 lowercase hex digits, or not leaf 0's leaf hash; `origin`
+    /// not a valid log origin; `context_prefix` not printable ASCII ending with `/`, or in a
+    /// prefix relation with RPL's; `key_id_domain` not printable ASCII; the context string over
+    /// 255 bytes; no key; a key not of code 1, not base64, or not a code-1 public key; a key
+    /// whose signed-note key ID collides with a grease line's; two equal keys, or two keys
+    /// sharing a signed-note key ID.
+    pub fn resolve(&self, origin: &str, leaf0: &[u8]) -> Result<ExternalLog, String> {
+        use base64::{Engine as _, prelude::BASE64_STANDARD};
+        use rpl_tlog::rpl_sig::{Algorithm, PublicKey};
+
+        let len = u32::try_from(leaf0.len()).unwrap_or(u32::MAX);
+        if len == 0 || len > MAX_ENTRY_LEN {
+            return Err(format!(
+                "external_genesis: leaf 0 must be 1 to {MAX_ENTRY_LEN} bytes, not {}",
+                leaf0.len()
+            ));
+        }
+        let pin = hex32(&self.pin)
+            .ok_or("external_genesis.pin: 64 lowercase hex digits (leaf 0's leaf hash)")?;
+        let computed = rpl_tlog::record_hash(leaf0);
+        if computed.0 != pin {
+            return Err(format!(
+                "external_genesis.pin {} is not leaf 0's tlog-tiles leaf hash {}: the leaf 0 \
+                 file isn't the one the configuration pins",
+                self.pin,
+                hex(&computed.0)
+            ));
+        }
+        if !valid_origin(origin) {
+            return Err(format!(
+                "origin {origin:?}: 1 to {} bytes of printable ASCII other than '+', not \
+                 starting with '/'",
+                rpl_tlog::genesis::MAX_ORIGIN_LEN
+            ));
+        }
+        let prefix = self.context_prefix.as_bytes();
+        if !printable_ascii(&self.context_prefix) || !self.context_prefix.ends_with('/') {
+            return Err(
+                "external_genesis.context_prefix: printable ASCII (no spaces) ending with '/'"
+                    .into(),
+            );
+        }
+        let rpl = rpl_tlog::composite::RPL_CONTEXT_PREFIX;
+        if prefix.starts_with(rpl) || rpl.starts_with(prefix) {
+            return Err(format!(
+                "external_genesis.context_prefix {:?}: neither it nor RPL's prefix {:?} may be \
+                 a prefix of the other (another tenant's signatures must never read as RPL's)",
+                self.context_prefix,
+                String::from_utf8_lossy(rpl)
+            ));
+        }
+        if !printable_ascii(&self.key_id_domain) {
+            return Err(
+                "external_genesis.key_id_domain: non-empty printable ASCII (no spaces)".into(),
+            );
+        }
+        let binding = rpl_tlog::LogBinding::new(
+            prefix,
+            self.key_id_domain.as_bytes(),
+            origin,
+            rpl_tlog::Hash(pin),
+        )
+        .map_err(|e| format!("external_genesis: {e}"))?;
+        if self.log_keys.is_empty() {
+            return Err("external_genesis.log_keys: at least one key".into());
+        }
+        let name = binding.key_name();
+        let mut log_keys = Vec::with_capacity(self.log_keys.len());
+        for (i, k) in self.log_keys.iter().enumerate() {
+            let alg = Algorithm::MlDsa87SlhDsaSha2_128s;
+            if k.alg != alg.code() {
+                return Err(format!(
+                    "external_genesis.log_keys[{i}].alg is {}, but the Worker signs with code-1 \
+                     keys only (ML-DSA-87 + SLH-DSA-SHA2-128s)",
+                    k.alg
+                ));
+            }
+            let bytes = BASE64_STANDARD
+                .decode(&k.public_key)
+                .map_err(|e| format!("external_genesis.log_keys[{i}].public_key: base64: {e}"))?;
+            let key = PublicKey::from_bytes(alg, &bytes)
+                .map_err(|e| format!("external_genesis.log_keys[{i}].public_key: {e}"))?;
+            if is_grease_key_id(rpl_tlog::composite::note_key_id(&name, &key)) {
+                return Err(format!(
+                    "external_genesis.log_keys[{i}]: its signed-note key ID under the origin \
+                     collides with one of Azul's grease lines (some checkpoints wouldn't open); \
+                     generate another key"
+                ));
+            }
+            log_keys.push(key);
+        }
+        let log = ExternalLog { binding, log_keys };
+        // The policy's own rules: no duplicate key, no two keys sharing a signed-note key ID.
+        log.policy()?;
+        Ok(log)
+    }
 }
 
 impl Config {
+    /// `build.rs`'s check of the mode against where the configuration came from
+    /// (`from_external_dir`: [`EXTERNAL_DIR_VAR`]): a configuration from an external directory
+    /// must be in external-genesis mode, and one of this crate's deployed environments
+    /// (`deploy_env` other than `dev`) must be in RPL's own mode. `dev` builds either, for the
+    /// local tests.
+    ///
+    /// # Errors
+    ///
+    /// A message if the mode doesn't fit.
+    #[allow(dead_code, reason = "only build.rs and the tests call it")]
+    pub fn check_mode(&self, deploy_env: &str, from_external_dir: bool) -> Result<(), String> {
+        match (from_external_dir, self.external_genesis.is_some()) {
+            (true, false) => Err(format!(
+                "a configuration from {EXTERNAL_DIR_VAR} must be in external-genesis mode \
+                 (an external_genesis block); RPL's own logs build from this crate's files"
+            )),
+            (false, true) if deploy_env != "dev" => Err(format!(
+                "config.{deploy_env}.json is in external-genesis mode, but this crate's own \
+                 environments are RPL's logs: build an external-genesis log from \
+                 {EXTERNAL_DIR_VAR}"
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// `build.rs`'s check that a configuration asking for the **TEST-ONLY** hooks
     /// (`test_only_hooks`) is built with them (`hooks_compiled`: the `test-only-hooks` feature).
     ///
@@ -185,6 +482,13 @@ impl Config {
             .contains(&hint.as_str())
         {
             return Err(format!("location_hint: unknown location {hint:?}"));
+        }
+        if self.external_genesis.is_some() && self.test_only_hooks {
+            return Err(
+                "test_only_hooks: the TEST-ONLY hooks need a TEST-ONLY RPL genesis, and an \
+                 external-genesis log has none"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -257,6 +561,278 @@ mod tests {
             );
             let g = rpl_tlog::Genesis::from_bytes(genesis).unwrap();
             assert_eq!(g.origin(), c.origin, "{env}");
+        }
+    }
+
+    /// The committed configurations (dev, staging, production) are all in RPL's own mode, which
+    /// `check_mode` requires of staging and production.
+    #[test]
+    fn the_committed_configs_are_in_rpl_mode() {
+        for (env, text) in [
+            ("dev", include_str!("../config.dev.json")),
+            ("staging", include_str!("../config.staging.json")),
+            ("production", include_str!("../config.production.json")),
+        ] {
+            let c: Config = serde_json::from_str(text).unwrap();
+            assert!(c.external_genesis.is_none(), "{env}");
+            c.check_mode(env, false).unwrap();
+            let e = c.check_mode(env, true).unwrap_err();
+            assert!(e.contains("must be in external-genesis mode"), "{e}");
+        }
+    }
+
+    mod external {
+        use base64::{Engine as _, prelude::BASE64_STANDARD};
+        use rpl_tlog::{
+            LogBinding,
+            rpl_sig::{Algorithm, SigningKey},
+        };
+
+        use super::*;
+
+        const ORIGIN: &str = "log.example/external";
+        const PREFIX: &str = "example/tenant-tlog/1/";
+        const DOMAIN: &str = "example/key/1";
+        const LEAF0: &[u8] = b"an opaque leaf 0\x00\xff, never parsed";
+
+        /// A deterministic code-1 key.
+        fn key(seed: u8) -> SigningKey {
+            SigningKey::from_seeds(
+                Algorithm::MlDsa87SlhDsaSha2_128s,
+                &[seed; 32],
+                &[seed ^ 1; 16],
+                &[seed ^ 2; 16],
+                &[seed ^ 3; 16],
+            )
+            .unwrap()
+        }
+
+        fn key_config(k: &SigningKey) -> LogKeyConfig {
+            LogKeyConfig {
+                alg: 1,
+                public_key: BASE64_STANDARD.encode(k.public_key().as_bytes()),
+            }
+        }
+
+        fn block(keys: &[&SigningKey]) -> ExternalGenesis {
+            ExternalGenesis {
+                pin: hex(&rpl_tlog::record_hash(LEAF0).0),
+                context_prefix: PREFIX.into(),
+                key_id_domain: DOMAIN.into(),
+                log_keys: keys.iter().map(|k| key_config(k)).collect(),
+            }
+        }
+
+        fn err(b: &ExternalGenesis, origin: &str, leaf0: &[u8]) -> String {
+            b.resolve(origin, leaf0).unwrap_err()
+        }
+
+        /// A valid block resolves to the binding a reader builds independently, with the keys in
+        /// order; the policy is Unattested with no witnesses or authorities.
+        #[test]
+        fn a_valid_block_resolves_to_the_readers_binding() {
+            let (a, b) = (key(1), key(2));
+            let log = block(&[&a, &b]).resolve(ORIGIN, LEAF0).unwrap();
+            let pin = rpl_tlog::record_hash(LEAF0);
+            assert_eq!(
+                log.binding,
+                LogBinding::new(PREFIX.as_bytes(), DOMAIN.as_bytes(), ORIGIN, pin).unwrap()
+            );
+            assert_eq!(
+                log.log_keys,
+                vec![a.public_key().clone(), b.public_key().clone()]
+            );
+            let policy = log.policy().unwrap();
+            assert_eq!(policy.bootstrap(), rpl_tlog::BootstrapPhase::Unattested);
+            assert_eq!(policy.timestamp_authorities(), []);
+            assert_eq!(policy.binding(), &log.binding);
+            // The engine's prefix and domain (public in rpl_tlog::composite's docs) are valid.
+            let mut engine = block(&[&a]);
+            engine.context_prefix = "stationhouse/engine-tlog/1/".into();
+            engine.key_id_domain = "stationhouse/key/1".into();
+            engine.resolve(ORIGIN, LEAF0).unwrap();
+        }
+
+        /// The pin must be leaf 0's leaf hash, in 64 lowercase hex digits; leaf 0 must fit an
+        /// entry bundle.
+        #[test]
+        fn a_bad_pin_or_leaf_0_is_refused() {
+            let a = key(1);
+            let b = block(&[&a]);
+            let e = err(&b, ORIGIN, b"another leaf 0");
+            assert!(e.contains("is not leaf 0's tlog-tiles leaf hash"), "{e}");
+            for bad in [
+                b.pin.to_uppercase(),
+                b.pin[..62].to_owned(),
+                format!("{}00", b.pin),
+                format!("{}g", &b.pin[..63]),
+                String::new(),
+            ] {
+                let mut c = b.clone();
+                c.pin = bad;
+                let e = err(&c, ORIGIN, LEAF0);
+                assert!(e.contains("64 lowercase hex digits"), "{e}");
+            }
+            // The leaf hash, not the plain SHA-256 of leaf 0.
+            let mut plain = b.clone();
+            plain.pin = hex(&<sha2::Sha256 as sha2::Digest>::digest(LEAF0));
+            assert!(err(&plain, ORIGIN, LEAF0).contains("is not leaf 0's"));
+            let e = err(&b, ORIGIN, b"");
+            assert!(e.contains("leaf 0 must be 1 to 65535 bytes"), "{e}");
+            let big = vec![7u8; 65_536];
+            let mut c = b.clone();
+            c.pin = hex(&rpl_tlog::record_hash(&big).0);
+            assert!(err(&c, ORIGIN, &big).contains("leaf 0 must be 1 to 65535 bytes"));
+            let max = vec![7u8; 65_535];
+            c.pin = hex(&rpl_tlog::record_hash(&max).0);
+            c.resolve(ORIGIN, &max).unwrap();
+        }
+
+        /// The origin follows an RPL genesis's origin rule.
+        #[test]
+        fn a_bad_origin_is_refused() {
+            let a = key(1);
+            let b = block(&[&a]);
+            let long = "o".repeat(129);
+            for bad in [
+                "",
+                "/log.example",
+                "log example",
+                "log+example",
+                "log.example\t",
+                "lög.example",
+                long.as_str(),
+            ] {
+                let e = err(&b, bad, LEAF0);
+                assert!(e.starts_with(&format!("origin {bad:?}")), "{bad:?}: {e}");
+            }
+            b.resolve(&"o".repeat(128), LEAF0).unwrap();
+        }
+
+        /// The prefix: printable ASCII ending with '/', in no prefix relation with RPL's; the
+        /// domain: non-empty printable ASCII; the context string at most 255 bytes.
+        #[test]
+        fn a_bad_prefix_or_domain_is_refused() {
+            let a = key(1);
+            let with = |prefix: &str, domain: &str| {
+                let mut b = block(&[&a]);
+                b.context_prefix = prefix.into();
+                b.key_id_domain = domain.into();
+                b.resolve(ORIGIN, LEAF0)
+            };
+            for bad in ["", "/", "no-slash", "with space/", "tab\t/", "é/"] {
+                let ok = bad == "/";
+                let r = with(bad, DOMAIN);
+                assert_eq!(r.is_ok(), ok, "{bad:?}: {r:?}");
+                if !ok {
+                    assert!(r.unwrap_err().contains("context_prefix"), "{bad:?}");
+                }
+            }
+            for overlap in [
+                "stationhouse/rpl/1/",
+                "stationhouse/rpl/",
+                "stationhouse/",
+                "stationhouse/rpl/1/tenant/",
+            ] {
+                let e = with(overlap, DOMAIN).unwrap_err();
+                assert!(e.contains("may be a prefix of the other"), "{overlap}: {e}");
+            }
+            // "/" is a prefix of no RPL prefix that starts with 's'; RPL's own domain is no
+            // context prefix, so it is allowed as a domain.
+            with("stationhouse/rpl-other/", DOMAIN).unwrap();
+            with(PREFIX, "stationhouse/rpl-key/1").unwrap();
+            for bad in ["", "two words", "nul\u{0}", "tab\t"] {
+                let e = with(PREFIX, bad).unwrap_err();
+                assert!(e.contains("key_id_domain"), "{bad:?}: {e}");
+            }
+            // ctx = prefix ‖ origin ‖ pin ≤ 255 bytes: here 20 + 32 = 52 leaves 203 for the
+            // prefix.
+            let fits = format!("{}/", "p".repeat(202));
+            let over = format!("{}/", "p".repeat(203));
+            assert_eq!(ORIGIN.len(), 20);
+            with(&fits, DOMAIN).unwrap();
+            let e = with(&over, DOMAIN).unwrap_err();
+            assert!(e.contains("255 bytes"), "{e}");
+        }
+
+        /// Keys: at least one, code 1, base64 of a code-1 public key, no duplicates.
+        #[test]
+        fn bad_keys_are_refused() {
+            let (a, b) = (key(1), key(2));
+            let e = err(&block(&[]), ORIGIN, LEAF0);
+            assert!(e.contains("at least one key"), "{e}");
+            let mut c = block(&[&a]);
+            c.log_keys[0].alg = 2;
+            let e = err(&c, ORIGIN, LEAF0);
+            assert!(e.contains("log_keys[0].alg is 2"), "{e}");
+            let mut c = block(&[&a, &b]);
+            c.log_keys[1].public_key = "not base64!".into();
+            let e = err(&c, ORIGIN, LEAF0);
+            assert!(e.contains("log_keys[1].public_key: base64"), "{e}");
+            let mut c = block(&[&a]);
+            c.log_keys[0].public_key = BASE64_STANDARD.encode([1u8; 32]);
+            let e = err(&c, ORIGIN, LEAF0);
+            assert!(e.contains("log_keys[0].public_key"), "{e}");
+            let e = err(&block(&[&a, &b, &a]), ORIGIN, LEAF0);
+            assert!(e.contains("external_genesis:"), "{e}");
+        }
+
+        /// The grease check matches Azul's 256 grease key IDs.
+        #[test]
+        fn grease_key_ids_are_recognised() {
+            use sha2::Digest as _;
+            let h = sha2::Sha256::digest(b"grease\n\xff");
+            assert!(is_grease_key_id(u32::from_be_bytes([
+                h[0], h[1], h[2], h[3]
+            ])));
+            let a = key(1);
+            let name = rpl_tlog::KeyName::new(ORIGIN.into()).unwrap();
+            assert!(!is_grease_key_id(rpl_tlog::composite::note_key_id(
+                &name,
+                a.public_key()
+            )));
+        }
+
+        /// External mode never runs the TEST-ONLY hooks; the mode must fit where the config
+        /// came from.
+        #[test]
+        fn mode_and_hooks_checks() {
+            let mut c: Config = serde_json::from_str(include_str!("../config.dev.json")).unwrap();
+            c.external_genesis = Some(block(&[&key(1)]));
+            c.validate().unwrap();
+            c.check_mode("dev", false).unwrap();
+            c.check_mode("tenant-production", true).unwrap();
+            let e = c.check_mode("production", false).unwrap_err();
+            assert!(
+                e.contains("build an external-genesis log from RPL_EXTERNAL_DIR"),
+                "{e}"
+            );
+            c.test_only_hooks = true;
+            let e = c.validate().unwrap_err();
+            assert!(e.contains("external-genesis log has none"), "{e}");
+            // The block parses from JSON in the documented shape, unknown fields refused.
+            let json = serde_json::json!({
+                "pin": "00".repeat(32),
+                "context_prefix": PREFIX,
+                "key_id_domain": DOMAIN,
+                "log_keys": [{"alg": 1, "public_key": "AAAA"}]
+            });
+            let _: ExternalGenesis = serde_json::from_value(json.clone()).unwrap();
+            let mut extra = json;
+            extra["witnesses"] = serde_json::json!([]);
+            assert!(serde_json::from_value::<ExternalGenesis>(extra).is_err());
+        }
+
+        /// `RPL_EXTERNAL_DIR` is refused for dev and for this crate's own environments.
+        #[test]
+        fn the_external_dir_is_only_for_other_environments() {
+            for (env, own) in [("dev", true), ("staging", true), ("production", true)] {
+                check_external_dir(env, false, own).unwrap();
+                let e = check_external_dir(env, true, own).unwrap_err();
+                assert!(e.starts_with("RPL_EXTERNAL_DIR"), "{e}");
+            }
+            check_external_dir("tenant-production", true, false).unwrap();
+            check_external_dir("tenant-production", false, false).unwrap();
         }
     }
 }

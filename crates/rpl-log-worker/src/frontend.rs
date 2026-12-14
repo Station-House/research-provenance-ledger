@@ -38,7 +38,7 @@ use zeroize::Zeroizing;
 #[cfg(any(test, feature = "test-only-hooks"))]
 use crate::seal::TEST_ONLY_DROP_RECORD_HEADER;
 use crate::{
-    CONFIG, GENESIS, RplSequenceMetadata,
+    CONFIG, RplSequenceMetadata,
     batch::{
         BATCH_KEY_PREFIX, BatchObject, ListFrom, ListPage, batch_key, find_batch_start,
         parse_batch_key,
@@ -288,11 +288,15 @@ async fn add_entry(State(env): State<Env>, headers: HeaderMap, body: Body) -> Ax
             "the entry must be 1 to max_entry_size bytes\n",
         );
     };
-    if is_reserved_entry(&data) {
-        return reserved_entry();
-    }
-    if is_seal_nudge(&data) {
-        return nudge_entry();
+    // RPL's own mode reserves the seal-record and seal-nudge prefixes (in every bootstrap
+    // phase); an external-genesis log's entries are opaque.
+    if crate::log().genesis.is_some() {
+        if is_reserved_entry(&data) {
+            return reserved_entry();
+        }
+        if is_seal_nudge(&data) {
+            return nudge_entry();
+        }
     }
     match sequence_and_receipt(&env, data.to_vec()).await {
         Ok(resp) => resp,
@@ -304,7 +308,7 @@ async fn add_entry(State(env): State<Env>, headers: HeaderMap, body: Body) -> Ax
 /// (`crate::seal`); answers with the seal record's receipt, as `add-entry` does.
 #[worker::send]
 async fn seal(State(env): State<Env>, headers: HeaderMap, body: Body) -> AxumResponse {
-    if GENESIS.bootstrap() != BootstrapPhase::TimestampAuthority {
+    if crate::log().bootstrap() != BootstrapPhase::TimestampAuthority {
         return plain(
             StatusCode::NOT_FOUND,
             "no seal records outside the timestamp-authority phase\n",
@@ -342,7 +346,7 @@ async fn seal(State(env): State<Env>, headers: HeaderMap, body: Body) -> AxumRes
 /// nudge's receipt, as `add-entry` does. The body is ignored (send none).
 #[worker::send]
 async fn seal_nudge(State(env): State<Env>, headers: HeaderMap) -> AxumResponse {
-    if GENESIS.bootstrap() != BootstrapPhase::TimestampAuthority {
+    if crate::log().bootstrap() != BootstrapPhase::TimestampAuthority {
         return plain(
             StatusCode::NOT_FOUND,
             "no seal nudges outside the timestamp-authority phase\n",

@@ -34,15 +34,107 @@ pub(crate) static CONFIG: LazyLock<config::Config> = LazyLock::new(|| {
         .expect("build.rs validated the config")
 });
 
-/// The deployment's genesis bytes (entry 0), embedded by `build.rs`.
+/// The deployment's leaf 0, embedded by `build.rs`: an RPL genesis in RPL's own mode, opaque
+/// bytes in external-genesis mode (`config::ExternalGenesis`).
 pub(crate) static GENESIS_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/genesis.bin"));
 
-/// The deployment's genesis.
+/// TEST-ONLY: the embedded genesis, for unit tests (they build with the dev config, RPL's own
+/// mode). The Worker's code reads the log through [`log`].
+#[cfg(test)]
 pub(crate) static GENESIS: LazyLock<Genesis> =
-    LazyLock::new(|| Genesis::from_bytes(GENESIS_BYTES).expect("build.rs validated the genesis"));
+    LazyLock::new(|| Genesis::from_bytes(GENESIS_BYTES).expect("unit tests embed an RPL genesis"));
+
+/// The deployment's log: what every component signs and verifies under.
+pub(crate) static LOG: LazyLock<Result<Log, String>> =
+    LazyLock::new(|| match &CONFIG.external_genesis {
+        None => Genesis::from_bytes(GENESIS_BYTES)
+            .map_err(|e| format!("the genesis: {e}"))
+            .and_then(Log::from_genesis),
+        Some(ext) => ext.resolve(&CONFIG.origin, GENESIS_BYTES).map(|e| Log {
+            binding: e.binding,
+            keys: e.log_keys,
+            genesis: None,
+        }),
+    });
+
+/// The deployment's log: its binding (context prefix, key-ID domain, origin, genesis pin) and
+/// its log keys, from the RPL genesis in RPL's own mode, or from the configuration in
+/// external-genesis mode.
+#[derive(Debug)]
+pub(crate) struct Log {
+    /// What every log signature is bound to: `LogBinding::rpl(origin, pin)` in RPL's mode, the
+    /// configured prefix and domain in external-genesis mode.
+    pub binding: rpl_tlog::LogBinding,
+    /// Every key a checkpoint may be signed by.
+    pub keys: Vec<rpl_tlog::rpl_sig::PublicKey>,
+    /// The RPL genesis, in RPL's own mode; `None` in external-genesis mode.
+    pub genesis: Option<Genesis>,
+}
+
+impl Log {
+    /// The log an RPL genesis describes: RPL's binding (`LogBinding::rpl`) and the genesis's
+    /// keys.
+    ///
+    /// # Errors
+    ///
+    /// A message if the binding can't be built (a valid genesis always has one).
+    pub(crate) fn from_genesis(genesis: Genesis) -> Result<Self, String> {
+        let binding = rpl_tlog::LogBinding::rpl(genesis.origin(), genesis.pin())
+            .map_err(|e| format!("the genesis binding: {e}"))?;
+        Ok(Self {
+            binding,
+            keys: genesis.log_keys().to_vec(),
+            genesis: Some(genesis),
+        })
+    }
+
+    /// The log's origin (and key name).
+    pub(crate) fn origin(&self) -> &str {
+        self.binding.origin()
+    }
+
+    /// The log's policy: the genesis's (`WitnessPolicy::from_genesis`, as before external
+    /// mode) or the configured log's (Unattested).
+    pub(crate) fn policy(&self) -> Result<rpl_tlog::WitnessPolicy, String> {
+        match &self.genesis {
+            Some(g) => rpl_tlog::WitnessPolicy::from_genesis(g).map_err(|e| e.to_string()),
+            None => rpl_tlog::WitnessPolicy::from_parts(
+                self.binding.clone(),
+                &self.keys,
+                &[],
+                0,
+                &[],
+                0,
+                rpl_tlog::BootstrapPhase::Unattested,
+            )
+            .map_err(|e| e.to_string()),
+        }
+    }
+
+    /// The bootstrap phase: the genesis's, or Unattested in external-genesis mode (so no seal
+    /// records).
+    pub(crate) fn bootstrap(&self) -> rpl_tlog::BootstrapPhase {
+        self.genesis
+            .as_ref()
+            .map_or(rpl_tlog::BootstrapPhase::Unattested, Genesis::bootstrap)
+    }
+}
+
+/// The deployment's log, once [`check_config`] has passed (it fails if the log can't be built).
+///
+/// # Panics
+///
+/// If the log can't be built: callers run [`check_config`] first, and `build.rs` refuses to
+/// build such a Worker.
+pub(crate) fn log() -> &'static Log {
+    LOG.as_ref()
+        .expect("check_config passed and build.rs validated the log")
+}
 
 /// The startup check every component runs: the configuration is valid, asks for the TEST-ONLY
-/// hooks only in a build that has them, and its origin is the genesis's.
+/// hooks only in a build that has them, and its origin is the genesis's (RPL's mode); or, in
+/// external-genesis mode, leaf 0 matches the configured pin and the configured binding and keys
+/// are valid (`config::ExternalGenesis::resolve`).
 ///
 /// # Errors
 ///
@@ -52,13 +144,16 @@ pub(crate) fn check_config() -> Result<(), String> {
         .validate()
         .and_then(|()| CONFIG.check_hooks(cfg!(feature = "test-only-hooks")))
         .map_err(|e| format!("refusing to start: config: {e}"))?;
-    if CONFIG.origin == GENESIS.origin() {
+    let log = LOG
+        .as_ref()
+        .map_err(|e| format!("refusing to start: {e}"))?;
+    if CONFIG.origin == log.origin() {
         Ok(())
     } else {
         Err(format!(
             "refusing to start: the configured origin {:?} is not the genesis's {:?}",
             CONFIG.origin,
-            GENESIS.origin()
+            log.origin()
         ))
     }
 }
@@ -78,7 +173,10 @@ const TEST_ONLY_AUTHORITY_PREFIX: &str = "test-only-tsa-";
 ///    so the hooks stay off whatever the configuration says.
 #[cfg(any(test, feature = "test-only-hooks"))]
 pub(crate) fn test_only_hooks() -> bool {
-    hooks_allowed(CONFIG.test_only_hooks, &GENESIS)
+    LOG.as_ref()
+        .ok()
+        .and_then(|l| l.genesis.as_ref())
+        .is_some_and(|g| hooks_allowed(CONFIG.test_only_hooks, g))
 }
 
 #[cfg(any(test, feature = "test-only-hooks"))]
