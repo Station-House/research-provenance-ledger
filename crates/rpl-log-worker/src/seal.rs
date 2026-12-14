@@ -721,7 +721,22 @@ mod tests {
                 params.bootstrap = BootstrapPhase::Witnessed;
             }
             let genesis = Genesis::new(params).unwrap();
-            let policy = WitnessPolicy::from_genesis(&genesis).unwrap();
+            // Unattested (an external-genesis log's policy, which no RPL genesis has): the
+            // same keys, no witnesses, no authorities.
+            let policy = if phase == BootstrapPhase::Unattested {
+                WitnessPolicy::from_parts(
+                    rpl_tlog::LogBinding::rpl(genesis.origin(), genesis.pin()).unwrap(),
+                    genesis.log_keys(),
+                    &[],
+                    0,
+                    &[],
+                    0,
+                    BootstrapPhase::Unattested,
+                )
+                .unwrap()
+            } else {
+                WitnessPolicy::from_genesis(&genesis).unwrap()
+            };
             let signers = keys
                 .into_iter()
                 .map(|key| {
@@ -1383,9 +1398,15 @@ mod tests {
 
     #[test]
     fn outside_the_timestamp_authority_phase_there_are_no_seals() {
-        let f = Fake::new(BootstrapPhase::Witnessed);
-        assert_eq!(f.status(&f.body(4, ABC)), 404);
-        assert_eq!(f.appended.borrow().len(), 0);
+        // Witnessed, and Unattested (an external-genesis log): neither a seal nor a nudge, and
+        // the floor untouched.
+        for phase in [BootstrapPhase::Witnessed, BootstrapPhase::Unattested] {
+            let f = Fake::new(phase);
+            assert_eq!(f.status(&f.body(4, ABC)), 404, "{phase:?}");
+            assert_eq!(f.nudge().unwrap_err().status, 404, "{phase:?}");
+            assert_eq!(f.appended.borrow().len(), 0, "{phase:?}");
+            assert_eq!(f.floor(), None, "{phase:?}");
+        }
     }
 
     #[test]

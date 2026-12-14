@@ -508,16 +508,20 @@ What changes:
   printable ASCII other than `+`, not starting with `/`).
 - **Signatures are bound by `LogBinding::new(context_prefix, key_id_domain, origin, pin)`**:
   checkpoints, receipt batches, the Sequencer's and the Cleaner's checkpoint verifiers. The
-  prefix is printable ASCII ending with `/`, and neither it nor RPL's `stationhouse/rpl/1/` may be
-  a prefix of the other, so no signature of another tenant can be read as RPL's (a unit test
-  shows both directions fail). The key-ID domain is non-empty printable ASCII. The context string
-  stays within 255 bytes.
+  prefix is printable ASCII (no spaces) ending with `/`, with at least one byte other than `/`,
+  and neither it nor RPL's `stationhouse/rpl/1/` may be a prefix of the other, so no signature
+  of another tenant can be read as RPL's (unit tests show both directions fail). The key-ID
+  domain is non-empty printable ASCII (no spaces) and not RPL's `stationhouse/rpl-key/1`, a
+  second separation inside every signed message. The context string stays within 255 bytes.
 - **The keys are the configuration's**: at least one, each of code 1 (the only code the Worker
   signs with), no duplicates or shared signed-note key IDs, and none whose signed-note key ID
   under the origin collides with one of Azul's grease lines (as `rpl-ops genesis` refuses for
   RPL: generate keys after the origin is fixed). `LOG_SIGNING_KEY` must be one of them; any of
-  them may sign, so failover works as in RPL's mode (below), with the configured keys in place
-  of the genesis's.
+  them may sign, so failover works as in RPL's mode (above), with the configured keys in place
+  of the genesis's. **One exception:** the stall-recovery runbook's `rpl-ops resign-checkpoint`
+  reads an RPL genesis and signs under RPL's binding, so it can't recover an external-genesis
+  log stalled by a crash in the first round after a failover; such a log needs a re-signing
+  tool for its own binding (the same steps, with the configured binding and keys).
 - **The policy is Unattested**: no witnesses (`k = 0`), no timestamp authorities. So there are no
   seal records: `POST /seal` and `POST /seal/nudge` answer `404`. `POST /init` works as in RPL's
   mode (`SEAL_TOKEN`).

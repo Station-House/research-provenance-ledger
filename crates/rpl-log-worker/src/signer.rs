@@ -1,6 +1,7 @@
 //! The log's signer: the composite key from the `LOG_SIGNING_KEY` secret, checked against the
-//! embedded genesis, and Azul's [`CheckpointSource`] over it, which opens a stored checkpoint
-//! signed by any genesis log key ([`GenesisCheckpointKeys`]).
+//! log's keys (the embedded genesis's in RPL's mode, the configured ones in external-genesis
+//! mode, `crate::Log`), and Azul's [`CheckpointSource`] over it, which opens a stored checkpoint
+//! signed by any of the log's keys ([`GenesisCheckpointKeys`]).
 
 use std::{
     cell::{Cell, RefCell},
@@ -72,10 +73,11 @@ pub fn load_signing_key(env: &Env) -> Result<SigningKey, String> {
     signing_key_from_hex(&hex)
 }
 
-/// Checks the configuration and builds the signer once, at startup: the configured origin must
-/// be the genesis's, and the key must be one of the genesis's log keys (`LogSigner::new`
-/// enforces it). Building the key runs both key generations, so do this once per Durable Object
-/// instance.
+/// Checks the configuration and builds the signer once, at startup ([`crate::check_config`],
+/// then [`signer_for`]): in RPL's mode the configured origin must be the genesis's and the key
+/// one of the genesis's log keys (`LogSigner::new` enforces it); in external-genesis mode leaf
+/// 0 must match the configured pin and the key must be one of the configured keys. Building the
+/// key runs both key generations, so do this once per Durable Object instance.
 ///
 /// # Errors
 ///

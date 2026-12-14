@@ -102,7 +102,8 @@ pub struct Config {
     /// `public_<name>` (the public R2 bucket) and `cache_<name>` (the KV deduplication cache).
     /// Lowercase ASCII letters and digits, 1 to 32 characters.
     pub name: String,
-    /// The log's origin line and signing-key name. Must equal the embedded genesis's origin.
+    /// The log's origin line and signing-key name. In RPL's mode it must equal the embedded
+    /// genesis's origin; in external-genesis mode it defines the origin.
     pub origin: String,
     /// The log level for Worker logs (`error`, `warn`, `info`, `debug` or `trace`).
     #[serde(default)]
@@ -177,11 +178,13 @@ pub struct ExternalGenesis {
     /// The build and the startup both recompute it from the embedded leaf 0 and refuse on a
     /// mismatch.
     pub pin: String,
-    /// The signing context's prefix: printable ASCII ending with `/`. Neither it nor RPL's own
-    /// prefix (`stationhouse/rpl/1/`) may be a prefix of the other, so no signature under it
-    /// can be read as RPL's (`rpl_tlog::composite`'s rule for distinct tenants).
+    /// The signing context's prefix: printable ASCII (no spaces) ending with `/`, with at least
+    /// one byte other than `/`. Neither it nor RPL's own prefix (`stationhouse/rpl/1/`) may be
+    /// a prefix of the other, so no signature under it can be read as RPL's
+    /// (`rpl_tlog::composite`'s rule for distinct tenants).
     pub context_prefix: String,
-    /// The key-ID domain: non-empty printable ASCII.
+    /// The key-ID domain: non-empty printable ASCII (no spaces), and not RPL's own
+    /// (`stationhouse/rpl-key/1`), which separates tenants a second time.
     pub key_id_domain: String,
     /// The log's keys (at least one): every key a checkpoint may be signed by. The Worker's
     /// `LOG_SIGNING_KEY` must be one of them (checked at startup).
@@ -217,17 +220,29 @@ impl ExternalLog {
     ///
     /// As `WitnessPolicy::from_parts`.
     pub fn policy(&self) -> Result<rpl_tlog::WitnessPolicy, String> {
-        rpl_tlog::WitnessPolicy::from_parts(
-            self.binding.clone(),
-            &self.log_keys,
-            &[],
-            0,
-            &[],
-            0,
-            rpl_tlog::BootstrapPhase::Unattested,
-        )
-        .map_err(|e| format!("external_genesis: {e}"))
+        external_policy(&self.binding, &self.log_keys).map_err(|e| format!("external_genesis: {e}"))
     }
+}
+
+/// An external-genesis log's policy: `keys` under `binding`, Unattested (no witnesses, `k = 0`,
+/// no timestamp authorities). The one place it is built.
+///
+/// # Errors
+///
+/// As `WitnessPolicy::from_parts`.
+pub fn external_policy(
+    binding: &rpl_tlog::LogBinding,
+    keys: &[rpl_tlog::rpl_sig::PublicKey],
+) -> Result<rpl_tlog::WitnessPolicy, rpl_tlog::WitnessError> {
+    rpl_tlog::WitnessPolicy::from_parts(
+        binding.clone(),
+        keys,
+        &[],
+        0,
+        &[],
+        0,
+        rpl_tlog::BootstrapPhase::Unattested,
+    )
 }
 
 /// The signed-note key IDs of Azul's grease lines: `SHA-256("grease\n" ‖ b)[:4]`, big-endian,
@@ -301,6 +316,17 @@ impl ExternalGenesis {
     /// whose signed-note key ID collides with a grease line's; two equal keys, or two keys
     /// sharing a signed-note key ID.
     pub fn resolve(&self, origin: &str, leaf0: &[u8]) -> Result<ExternalLog, String> {
+        self.resolve_with(origin, leaf0, is_grease_key_id)
+    }
+
+    /// [`ExternalGenesis::resolve`] with the grease check `is_grease` (tests inject one, since
+    /// a real collision needs about 2^24 keys).
+    fn resolve_with(
+        &self,
+        origin: &str,
+        leaf0: &[u8],
+        is_grease: impl Fn(u32) -> bool,
+    ) -> Result<ExternalLog, String> {
         use base64::{Engine as _, prelude::BASE64_STANDARD};
         use rpl_tlog::rpl_sig::{Algorithm, PublicKey};
 
@@ -330,9 +356,13 @@ impl ExternalGenesis {
             ));
         }
         let prefix = self.context_prefix.as_bytes();
-        if !printable_ascii(&self.context_prefix) || !self.context_prefix.ends_with('/') {
+        if !printable_ascii(&self.context_prefix)
+            || !self.context_prefix.ends_with('/')
+            || self.context_prefix.bytes().all(|b| b == b'/')
+        {
             return Err(
-                "external_genesis.context_prefix: printable ASCII (no spaces) ending with '/'"
+                "external_genesis.context_prefix: printable ASCII (no spaces) ending with '/', \
+                 with at least one byte other than '/'"
                     .into(),
             );
         }
@@ -349,6 +379,13 @@ impl ExternalGenesis {
             return Err(
                 "external_genesis.key_id_domain: non-empty printable ASCII (no spaces)".into(),
             );
+        }
+        if self.key_id_domain.as_bytes() == rpl_tlog::composite::RPL_KEY_ID_DOMAIN {
+            return Err(format!(
+                "external_genesis.key_id_domain {:?} is RPL's own: choose the tenant's (the \
+                 domain separates tenants a second time, inside every signed message)",
+                self.key_id_domain
+            ));
         }
         let binding = rpl_tlog::LogBinding::new(
             prefix,
@@ -376,7 +413,7 @@ impl ExternalGenesis {
                 .map_err(|e| format!("external_genesis.log_keys[{i}].public_key: base64: {e}"))?;
             let key = PublicKey::from_bytes(alg, &bytes)
                 .map_err(|e| format!("external_genesis.log_keys[{i}].public_key: {e}"))?;
-            if is_grease_key_id(rpl_tlog::composite::note_key_id(&name, &key)) {
+            if is_grease(rpl_tlog::composite::note_key_id(&name, &key)) {
                 return Err(format!(
                     "external_genesis.log_keys[{i}]: its signed-note key ID under the origin \
                      collides with one of Azul's grease lines (some checkpoints wouldn't open); \
@@ -720,14 +757,11 @@ mod tests {
                 b.key_id_domain = domain.into();
                 b.resolve(ORIGIN, LEAF0)
             };
-            for bad in ["", "/", "no-slash", "with space/", "tab\t/", "é/"] {
-                let ok = bad == "/";
-                let r = with(bad, DOMAIN);
-                assert_eq!(r.is_ok(), ok, "{bad:?}: {r:?}");
-                if !ok {
-                    assert!(r.unwrap_err().contains("context_prefix"), "{bad:?}");
-                }
+            for bad in ["", "/", "//", "no-slash", "with space/", "tab\t/", "é/"] {
+                let e = with(bad, DOMAIN).unwrap_err();
+                assert!(e.contains("context_prefix"), "{bad:?}: {e}");
             }
+            with("t/", DOMAIN).unwrap();
             for overlap in [
                 "stationhouse/rpl/1/",
                 "stationhouse/rpl/",
@@ -737,10 +771,12 @@ mod tests {
                 let e = with(overlap, DOMAIN).unwrap_err();
                 assert!(e.contains("may be a prefix of the other"), "{overlap}: {e}");
             }
-            // "/" is a prefix of no RPL prefix that starts with 's'; RPL's own domain is no
-            // context prefix, so it is allowed as a domain.
+            // A sibling of RPL's prefix is no prefix of it; RPL's own key-ID domain is refused
+            // (the second separation), a sibling of it isn't.
             with("stationhouse/rpl-other/", DOMAIN).unwrap();
-            with(PREFIX, "stationhouse/rpl-key/1").unwrap();
+            let e = with(PREFIX, "stationhouse/rpl-key/1").unwrap_err();
+            assert!(e.contains("is RPL's own"), "{e}");
+            with(PREFIX, "stationhouse/rpl-key/2").unwrap();
             for bad in ["", "two words", "nul\u{0}", "tab\t"] {
                 let e = with(PREFIX, bad).unwrap_err();
                 assert!(e.contains("key_id_domain"), "{bad:?}: {e}");
@@ -781,16 +817,31 @@ mod tests {
         #[test]
         fn grease_key_ids_are_recognised() {
             use sha2::Digest as _;
-            let h = sha2::Sha256::digest(b"grease\n\xff");
-            assert!(is_grease_key_id(u32::from_be_bytes([
-                h[0], h[1], h[2], h[3]
-            ])));
-            let a = key(1);
+            // All 256 of Azul's grease key IDs, SHA-256("grease\n" ‖ b)[:4].
+            let ids: Vec<u32> = (0..=u8::MAX)
+                .map(|b| {
+                    let h = sha2::Sha256::new()
+                        .chain_update(b"grease\n")
+                        .chain_update([b])
+                        .finalize();
+                    u32::from_be_bytes([h[0], h[1], h[2], h[3]])
+                })
+                .collect();
+            assert!(ids.iter().all(|&id| is_grease_key_id(id)));
+            assert!(!is_grease_key_id(ids[0] ^ 1));
+            let (a, b) = (key(1), key(2));
             let name = rpl_tlog::KeyName::new(ORIGIN.into()).unwrap();
+            let id_b = rpl_tlog::composite::note_key_id(&name, b.public_key());
             assert!(!is_grease_key_id(rpl_tlog::composite::note_key_id(
                 &name,
                 a.public_key()
             )));
+            // resolve's branch: a key whose ID is (here, is declared) a grease ID is refused,
+            // naming its position.
+            let e = block(&[&a, &b])
+                .resolve_with(ORIGIN, LEAF0, |id| id == id_b)
+                .unwrap_err();
+            assert!(e.contains("log_keys[1]") && e.contains("grease"), "{e}");
         }
 
         /// External mode never runs the TEST-ONLY hooks; the mode must fit where the config

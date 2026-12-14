@@ -16,8 +16,9 @@ No change to `rpl-tlog`.
   `key_id_domain`, `log_keys`), validated by `build.rs` and again at every component's startup
   (`config::ExternalGenesis::resolve`): leaf 0 of 1 to 65 535 bytes whose `tlog-tiles` leaf hash is
   `pin` (64 lowercase hex); the origin by an RPL genesis's rule; the prefix printable ASCII ending
-  with `/`, in no prefix relation with RPL's `stationhouse/rpl/1/`; the key-ID domain non-empty
-  printable ASCII; the context string within 255 bytes; at least one code-1 key, no duplicates or
+  with `/` and not only slashes, in no prefix relation with RPL's `stationhouse/rpl/1/`; the
+  key-ID domain non-empty printable ASCII and not RPL's `stationhouse/rpl-key/1`; the context
+  string within 255 bytes; at least one code-1 key, no duplicates or
   shared signed-note key IDs, none colliding with Azul's grease key IDs. `test_only_hooks` is
   refused in this mode.
 - In that mode: checkpoints, receipt batches and the Sequencer's and Cleaner's checkpoint
@@ -37,6 +38,12 @@ No change to `rpl-tlog`.
   `wrangler dev`, receipts, checkpoints and tiles verified with an independently built binding
   and `WitnessPolicy::from_parts`, a failover to the second key, and the refusal of an unlisted
   key.
+
+### Known limit
+
+- `rpl-ops resign-checkpoint` (the stall-recovery runbook after a crash in the first round under
+  a new key) reads an RPL genesis and signs under RPL's binding: it can't re-sign an
+  external-genesis log's checkpoint. Ordinary failover between configured keys works.
 
 ### Changed
 

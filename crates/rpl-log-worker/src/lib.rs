@@ -98,16 +98,7 @@ impl Log {
     pub(crate) fn policy(&self) -> Result<rpl_tlog::WitnessPolicy, String> {
         match &self.genesis {
             Some(g) => rpl_tlog::WitnessPolicy::from_genesis(g).map_err(|e| e.to_string()),
-            None => rpl_tlog::WitnessPolicy::from_parts(
-                self.binding.clone(),
-                &self.keys,
-                &[],
-                0,
-                &[],
-                0,
-                rpl_tlog::BootstrapPhase::Unattested,
-            )
-            .map_err(|e| e.to_string()),
+            None => config::external_policy(&self.binding, &self.keys).map_err(|e| e.to_string()),
         }
     }
 
