@@ -62,11 +62,12 @@ impl DurableObject for Sequencer {
                 return Sequencer(Err(e));
             }
         };
-        let policy = match WitnessPolicy::from_genesis(&crate::GENESIS) {
+        // `build_signer` ran `check_config`, so the log is built.
+        let policy = match crate::log().policy() {
             Ok(p) => Rc::new(p),
             Err(e) => return Sequencer(Err(format!("genesis policy: {e}"))),
         };
-        let keys = match GenesisCheckpointKeys::new(&crate::GENESIS) {
+        let keys = match GenesisCheckpointKeys::of_log(crate::log()) {
             Ok(k) => Rc::new(k),
             Err(e) => return Sequencer(Err(format!("genesis log keys: {e}"))),
         };

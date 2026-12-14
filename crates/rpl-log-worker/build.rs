@@ -26,6 +26,17 @@
 //!   `DEPLOY_ENV`, `-` as `_`), the convention for resource IDs known only once the operator has
 //!   created them (docs/DEPLOY.md). `wrangler deploy -e <env>` runs this build first, so a
 //!   placeholder can't reach Cloudflare.
+//! - **External-genesis mode** (a config with an `external_genesis` block, see
+//!   `src/config.rs`): another tenant's log, built from its own files. With `RPL_EXTERNAL_DIR`
+//!   set (a directory, absolute or relative to this crate), the config is
+//!   `$RPL_EXTERNAL_DIR/config.<DEPLOY_ENV>.json`, leaf 0 is
+//!   `$RPL_EXTERNAL_DIR/genesis.<DEPLOY_ENV>.bin` (opaque bytes, never parsed: its leaf hash
+//!   must be the config's `external_genesis.pin`), and the placeholder check reads
+//!   `$RPL_EXTERNAL_DIR/wrangler.jsonc`. The config there must be in external-genesis mode;
+//!   `RPL_EXTERNAL_DIR` is refused with `DEPLOY_ENV=dev` and for any environment this crate has
+//!   a `config.<DEPLOY_ENV>.json` for (`config::check_external_dir`), and this crate's own
+//!   deployed environments must be in RPL's mode (`Config::check_mode`). `dev` builds either
+//!   mode through the overrides, for the local tests.
 
 use std::{
     env, fs,
@@ -53,11 +64,23 @@ fn main() {
     .unwrap_or_else(|e| panic!("{e}"));
     let dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    check_placeholders(&dir, &deploy_env);
+    // An external-genesis deployment's directory: never for dev, never for this crate's own
+    // environments.
+    let external_dir = env::var_os(config::EXTERNAL_DIR_VAR)
+        .filter(|v| !v.is_empty())
+        .map(|v| dir.join(v));
+    config::check_external_dir(
+        &deploy_env,
+        external_dir.is_some(),
+        dir.join(format!("config.{deploy_env}.json")).exists(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let files_dir = external_dir.as_deref().unwrap_or(&dir);
+    check_placeholders(files_dir, &deploy_env);
 
     let config_path = match env::var("RPL_CONFIG_FILE") {
         Ok(p) if !p.is_empty() => dir.join(p),
-        _ => dir.join(format!("config.{deploy_env}.json")),
+        _ => files_dir.join(format!("config.{deploy_env}.json")),
     };
     let config_text = fs::read_to_string(&config_path)
         .unwrap_or_else(|e| panic!("reading {}: {e}", config_path.display()));
@@ -74,14 +97,54 @@ fn main() {
     config
         .check_hooks(hooks_feature)
         .unwrap_or_else(|e| panic!("{}: {e}", config_path.display()));
+    config
+        .check_mode(&deploy_env, external_dir.is_some())
+        .unwrap_or_else(|e| panic!("{}: {e}", config_path.display()));
 
     let genesis_path = match env::var("RPL_GENESIS_FILE") {
         Ok(p) if !p.is_empty() => dir.join(p),
-        _ => dir.join(format!("genesis.{deploy_env}.bin")),
+        _ => files_dir.join(format!("genesis.{deploy_env}.bin")),
     };
     let genesis_bytes = fs::read(&genesis_path)
         .unwrap_or_else(|e| panic!("reading the genesis {}: {e}", genesis_path.display()));
-    let genesis = rpl_tlog::Genesis::from_bytes(&genesis_bytes)
+    if let Some(ext) = &config.external_genesis {
+        // External-genesis mode: leaf 0 is opaque; only its pin, the origin, the binding and
+        // the keys are checked.
+        ext.resolve(&config.origin, &genesis_bytes)
+            .unwrap_or_else(|e| panic!("{}: {e}", config_path.display()));
+    } else {
+        check_rpl_genesis(&genesis_bytes, &genesis_path, &config, &config_path);
+    }
+
+    fs::write(out.join("config.json"), &config_text).expect("writing config.json");
+    fs::write(out.join("genesis.bin"), &genesis_bytes).expect("writing genesis.bin");
+
+    println!("cargo::rustc-env=DEPLOY_ENV={deploy_env}");
+    println!("cargo::rerun-if-env-changed=DEPLOY_ENV");
+    println!("cargo::rerun-if-env-changed=RPL_GENESIS_FILE");
+    println!("cargo::rerun-if-env-changed=RPL_CONFIG_FILE");
+    println!("cargo::rerun-if-env-changed={}", config::EXTERNAL_DIR_VAR);
+    println!("cargo::rerun-if-changed={}", config_path.display());
+    println!("cargo::rerun-if-changed={}", genesis_path.display());
+    println!("cargo::rerun-if-changed=src/config.rs");
+    println!("cargo::rerun-if-changed=wrangler.jsonc");
+    if let Some(ext) = &external_dir {
+        println!(
+            "cargo::rerun-if-changed={}",
+            ext.join("wrangler.jsonc").display()
+        );
+    }
+}
+
+/// RPL's own mode: the genesis must decode, be for the config's origin, and have code-1 log
+/// keys only.
+fn check_rpl_genesis(
+    genesis_bytes: &[u8],
+    genesis_path: &Path,
+    config: &config::Config,
+    config_path: &Path,
+) {
+    let genesis = rpl_tlog::Genesis::from_bytes(genesis_bytes)
         .unwrap_or_else(|e| panic!("{}: not a valid genesis: {e}", genesis_path.display()));
     assert_eq!(
         genesis.origin(),
@@ -102,18 +165,6 @@ fn main() {
             key.algorithm().code()
         );
     }
-
-    fs::write(out.join("config.json"), &config_text).expect("writing config.json");
-    fs::write(out.join("genesis.bin"), &genesis_bytes).expect("writing genesis.bin");
-
-    println!("cargo::rustc-env=DEPLOY_ENV={deploy_env}");
-    println!("cargo::rerun-if-env-changed=DEPLOY_ENV");
-    println!("cargo::rerun-if-env-changed=RPL_GENESIS_FILE");
-    println!("cargo::rerun-if-env-changed=RPL_CONFIG_FILE");
-    println!("cargo::rerun-if-changed={}", config_path.display());
-    println!("cargo::rerun-if-changed={}", genesis_path.display());
-    println!("cargo::rerun-if-changed=src/config.rs");
-    println!("cargo::rerun-if-changed=wrangler.jsonc");
 }
 
 /// Refuses a build for a deployed environment (any `DEPLOY_ENV` but `dev`) while `wrangler.jsonc`

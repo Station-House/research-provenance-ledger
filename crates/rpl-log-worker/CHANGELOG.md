@@ -2,6 +2,55 @@
 
 Earlier versions are recorded in the repository's history and SPEC §7.1's import bullet.
 
+## 0.5.0 (2026-12-14)
+
+**External-genesis mode** (README, "External-genesis mode"): the Worker can sequence another
+tenant's log, whose leaf 0 is opaque bytes and whose binding and keys come from the
+configuration. With no `external_genesis` block (every committed config), RPL's own mode is
+unchanged: the same checks, messages, routes and signatures, and every earlier test passes as is.
+No change to `rpl-tlog`.
+
+### Added
+
+- `config.<env>.json`: an optional `external_genesis` block (`pin`, `context_prefix`,
+  `key_id_domain`, `log_keys`), validated by `build.rs` and again at every component's startup
+  (`config::ExternalGenesis::resolve`): leaf 0 of 1 to 65 535 bytes whose `tlog-tiles` leaf hash is
+  `pin` (64 lowercase hex); the origin by an RPL genesis's rule; the prefix printable ASCII ending
+  with `/` and not only slashes, in no prefix relation with RPL's `stationhouse/rpl/1/`; the
+  key-ID domain non-empty printable ASCII and not RPL's `stationhouse/rpl-key/1`; the context
+  string within 255 bytes; at least one code-1 key, no duplicates or
+  shared signed-note key IDs, none colliding with Azul's grease key IDs. `test_only_hooks` is
+  refused in this mode.
+- In that mode: checkpoints, receipt batches and the Sequencer's and Cleaner's checkpoint
+  verifiers use `LogBinding::new(prefix, domain, origin, pin)` and the configured keys under an
+  Unattested policy (no witnesses, no timestamp authorities, so `/seal` and `/seal/nudge` answer
+  `404`); `LOG_SIGNING_KEY` must be one of the configured keys; `add-entry` takes opaque entries
+  (RPL's reserved seal-record and seal-nudge prefixes aren't reserved there).
+- `build.rs`: `RPL_EXTERNAL_DIR`, a directory holding an external-genesis deployment's
+  `config.<DEPLOY_ENV>.json`, `genesis.<DEPLOY_ENV>.bin` and `wrangler.jsonc`, so a tenant builds
+  from its own repository's files. Refused with `DEPLOY_ENV=dev` and for this crate's own
+  environments; a configuration from it must be in external-genesis mode, and this crate's own
+  deployed environments must be in RPL's mode (`config::check_external_dir`,
+  `Config::check_mode`).
+- Tests: unit tests per check (`config::tests::external`), the signer and Cleaner under a
+  configured binding, and the separation from RPL's binding in both directions;
+  `scripts/e2e-external.sh` with `tests/e2e_external.rs`: a throwaway opaque leaf 0 and keys under
+  `wrangler dev`, receipts, checkpoints and tiles verified with an independently built binding
+  and `WitnessPolicy::from_parts`, a failover to the second key, and the refusal of an unlisted
+  key.
+
+### Known limit
+
+- `rpl-ops resign-checkpoint` (the stall-recovery runbook after a crash in the first round under
+  a new key) reads an RPL genesis and signs under RPL's binding: it can't re-sign an
+  external-genesis log's checkpoint. Ordinary failover between configured keys works.
+
+### Changed
+
+- Internally, the components read the log (binding, keys, policy, bootstrap phase) through
+  `crate::log()` instead of the embedded genesis, which RPL's mode still builds them from
+  (`Log::from_genesis`, `WitnessPolicy::from_genesis`, `LogSigner::new`).
+
 ## 0.4.3 (2026-12-10)
 
 The staging and production environments (D61). No change to the Worker's code (the deployed

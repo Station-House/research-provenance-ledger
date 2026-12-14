@@ -475,6 +475,90 @@ pub(crate) mod tests {
         assert!(check_existing(&bad, &expected(&f), &f.hashes, &f.policy).is_err());
     }
 
+    /// External-genesis mode: receipt batches are signed under the configured binding with the
+    /// configured keys, open under the tenant's policy (`config::external_policy`), follow a
+    /// failover between the configured keys, and never open under RPL's binding with the same
+    /// origin, pin and keys; an object signed under RPL's binding is refused, not kept.
+    #[test]
+    fn receipt_batches_under_an_external_binding() {
+        let origin = "log.example/external";
+        let leaf0 = b"an opaque leaf 0, never parsed".to_vec();
+        let pin = rpl_tlog::record_hash(&leaf0);
+        let binding =
+            LogBinding::new(b"example/tenant-tlog/1/", b"example/key/1", origin, pin).unwrap();
+        let (ka, kb) = (fast_key(51), fast_key(52));
+        let keys = [ka.public_key().clone(), kb.public_key().clone()];
+        let policy = crate::config::external_policy(&binding, &keys).unwrap();
+        let rpl_policy =
+            crate::config::external_policy(&LogBinding::rpl(origin, pin).unwrap(), &keys).unwrap();
+        let a = LogSigner::with_binding(binding.clone(), ka, rng());
+        let b = LogSigner::with_binding(binding.clone(), kb, rng());
+        let mut log = MemLog::new(origin);
+        log.append(&leaf0);
+        for i in 1..NEW {
+            log.append(format!("entry {i}").as_bytes());
+        }
+        let hashes: Vec<Hash> = (OLD..NEW).map(|i| log.leaf_hash(i)).collect();
+        let expected = BatchTree::new(&hashes)
+            .unwrap()
+            .batch(origin, OLD, AT, AT + MMD);
+        let round = Round {
+            origin,
+            p_mmd_millis: MMD,
+            sequenced_at: AT,
+            old_size: OLD,
+            new_size: NEW,
+        };
+        // A store holding the round's tiles; the round's checkpoint is signed by `cp_signer`.
+        let store_and_checkpoint = |cp_signer: &LogSigner<TestRng>| {
+            let store = MemStore::default();
+            for (path, bytes) in log.tiles_for(NEW) {
+                store.objects.borrow_mut().insert(path, bytes);
+            }
+            let cp = cp_signer.sign_checkpoint(&log.checkpoint_at(NEW)).unwrap();
+            (store, cp)
+        };
+        let write = |store: &MemStore, signer: &LogSigner<TestRng>, cp: &[u8]| {
+            write_receipt_batch(store, signer, &policy, round, cp)
+                .now_or_never()
+                .unwrap()
+        };
+
+        // Key A writes; the batch opens under the tenant's policy, not under RPL's binding.
+        let (store, cp) = store_and_checkpoint(&a);
+        assert_eq!(write(&store, &a, &cp), Ok(Outcome::Written));
+        let obj = BatchObject::from_bytes(&store.objects.borrow()[&batch_key(OLD)]).unwrap();
+        assert_eq!(ReceiptBatch::open(&obj.note, &policy).unwrap(), expected);
+        assert!(ReceiptBatch::open(&obj.note, &rpl_policy).is_err());
+
+        // Failover: A's checkpoint pending, B signs the batch; it opens under the policy.
+        let (store, cp) = store_and_checkpoint(&a);
+        assert_eq!(write(&store, &b, &cp), Ok(Outcome::Written));
+        let obj = BatchObject::from_bytes(&store.objects.borrow()[&batch_key(OLD)]).unwrap();
+        assert_eq!(ReceiptBatch::open(&obj.note, &policy).unwrap(), expected);
+        let ids: Vec<u32> = Note::from_bytes(&obj.note)
+            .unwrap()
+            .signatures()
+            .iter()
+            .map(rpl_tlog::NoteSignature::id)
+            .collect();
+        assert_eq!(ids, [b.key_id()], "signed by the active key B");
+
+        // An existing object signed with key A under RPL's binding: refused, never kept.
+        let rpl_a =
+            LogSigner::with_binding(LogBinding::rpl(origin, pin).unwrap(), fast_key(51), rng());
+        let foreign = object(&rpl_a, &expected, &hashes);
+        assert!(check_existing(&foreign, &expected, &hashes, &policy).is_err());
+        let (store, cp) = store_and_checkpoint(&a);
+        store
+            .objects
+            .borrow_mut()
+            .insert(batch_key(OLD), foreign.clone());
+        let err = write(&store, &a, &cp).unwrap_err();
+        assert!(err.contains("refusing to overwrite"), "{err}");
+        assert_eq!(store.objects.borrow()[&batch_key(OLD)], foreign);
+    }
+
     #[test]
     fn a_lost_put_race_is_checked_not_overwritten() {
         // The other attempt wrote the same batch (another hedged signature): accepted.

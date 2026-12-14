@@ -1,6 +1,7 @@
 //! The log's signer: the composite key from the `LOG_SIGNING_KEY` secret, checked against the
-//! embedded genesis, and Azul's [`CheckpointSource`] over it, which opens a stored checkpoint
-//! signed by any genesis log key ([`GenesisCheckpointKeys`]).
+//! log's keys (the embedded genesis's in RPL's mode, the configured ones in external-genesis
+//! mode, `crate::Log`), and Azul's [`CheckpointSource`] over it, which opens a stored checkpoint
+//! signed by any of the log's keys ([`GenesisCheckpointKeys`]).
 
 use std::{
     cell::{Cell, RefCell},
@@ -72,10 +73,11 @@ pub fn load_signing_key(env: &Env) -> Result<SigningKey, String> {
     signing_key_from_hex(&hex)
 }
 
-/// Checks the configuration and builds the signer once, at startup: the configured origin must
-/// be the genesis's, and the key must be one of the genesis's log keys (`LogSigner::new`
-/// enforces it). Building the key runs both key generations, so do this once per Durable Object
-/// instance.
+/// Checks the configuration and builds the signer once, at startup ([`crate::check_config`],
+/// then [`signer_for`]): in RPL's mode the configured origin must be the genesis's and the key
+/// one of the genesis's log keys (`LogSigner::new` enforces it); in external-genesis mode leaf
+/// 0 must match the configured pin and the key must be one of the configured keys. Building the
+/// key runs both key generations, so do this once per Durable Object instance.
 ///
 /// # Errors
 ///
@@ -83,9 +85,31 @@ pub fn load_signing_key(env: &Env) -> Result<SigningKey, String> {
 pub fn build_signer(env: &Env) -> Result<Rc<RplSigner>, String> {
     crate::check_config()?;
     let key = load_signing_key(env)?;
-    LogSigner::new(&crate::GENESIS, key, UnwrapErr(SysRng))
-        .map(Rc::new)
-        .map_err(|e| format!("refusing to start: {e}"))
+    signer_for(crate::log(), key)
+}
+
+/// The signer for `log` with `key`: under an RPL genesis, `LogSigner::new` (the key must be one
+/// of the genesis's log keys); in external-genesis mode, the key must be one of the configured
+/// log keys, and the signer signs under the configured binding.
+///
+/// # Errors
+///
+/// A message if the key isn't one of the log's keys.
+pub fn signer_for(log: &crate::Log, key: SigningKey) -> Result<Rc<RplSigner>, String> {
+    match &log.genesis {
+        Some(genesis) => LogSigner::new(genesis, key, UnwrapErr(SysRng))
+            .map(Rc::new)
+            .map_err(|e| format!("refusing to start: {e}")),
+        None if log.keys.contains(key.public_key()) => Ok(Rc::new(LogSigner::with_binding(
+            log.binding.clone(),
+            key,
+            UnwrapErr(SysRng),
+        ))),
+        None => Err(format!(
+            "refusing to start: {SIGNING_KEY_SECRET} is not one of the configured log keys \
+             (external_genesis.log_keys)"
+        )),
+    }
 }
 
 /// The genesis's log keys as kind-1 (checkpoint) verifiers, under the genesis binding: every
@@ -111,18 +135,44 @@ impl GenesisCheckpointKeys {
     /// A message if the origin isn't a key name, the binding can't be built, or two keys share a
     /// signed-note key ID (a valid genesis never has either; checked again here).
     pub fn new(genesis: &Genesis) -> Result<Self, String> {
-        let name = KeyName::new(genesis.origin().to_owned()).map_err(|e| e.to_string())?;
         let binding =
             LogBinding::rpl(genesis.origin(), genesis.pin()).map_err(|e| e.to_string())?;
-        let keys: Vec<CompositeNoteVerifier> = genesis
-            .log_keys()
+        Self::with_binding(&binding, genesis.log_keys())
+    }
+
+    /// The kind-1 verifiers of the deployment's log keys under its binding: the genesis's
+    /// ([`GenesisCheckpointKeys::new`]) in RPL's own mode, the configured ones in
+    /// external-genesis mode.
+    ///
+    /// # Errors
+    ///
+    /// As [`GenesisCheckpointKeys::with_binding`].
+    pub fn of_log(log: &crate::Log) -> Result<Self, String> {
+        match &log.genesis {
+            Some(genesis) => Self::new(genesis),
+            None => Self::with_binding(&log.binding, &log.keys),
+        }
+    }
+
+    /// The kind-1 verifiers of `log_keys`, named by `binding`'s origin and bound by `binding`.
+    ///
+    /// # Errors
+    ///
+    /// A message if the origin isn't a key name, there is no key, or two keys share a
+    /// signed-note key ID.
+    pub fn with_binding(
+        binding: &LogBinding,
+        log_keys: &[rpl_tlog::rpl_sig::PublicKey],
+    ) -> Result<Self, String> {
+        let name = KeyName::new(binding.origin().to_owned()).map_err(|e| e.to_string())?;
+        let keys: Vec<CompositeNoteVerifier> = log_keys
             .iter()
             .map(|key| {
                 CompositeNoteVerifier::new(
                     name.clone(),
                     key.clone(),
                     SignatureKind::Checkpoint,
-                    &binding,
+                    binding,
                 )
             })
             .collect();
@@ -701,5 +751,122 @@ pub(crate) mod tests {
             let err = signing_key_from_hex(bad).unwrap_err();
             assert!(!err.contains(&hex[..16]), "{err}");
         }
+    }
+
+    /// An external-genesis log (no RPL genesis) under a tenant's binding, with `keys`.
+    pub(crate) fn external_log(keys: &[&SigningKey]) -> crate::Log {
+        let pin = rpl_tlog::record_hash(b"an opaque leaf 0");
+        crate::Log {
+            binding: LogBinding::new(
+                b"example/tenant-tlog/1/",
+                b"example/key/1",
+                "log.example/external",
+                pin,
+            )
+            .unwrap(),
+            keys: keys.iter().map(|k| k.public_key().clone()).collect(),
+            genesis: None,
+        }
+    }
+
+    fn copy(key: &SigningKey) -> SigningKey {
+        SigningKey::from_bytes(key.public_key().algorithm(), &key.to_bytes()).unwrap()
+    }
+
+    /// External-genesis mode: the Worker's key must be one of the configured keys, and the
+    /// signer signs under the configured binding. Its checkpoints open with the reader's
+    /// independently built binding and policy (`LogBinding::new` + `WitnessPolicy::from_parts`)
+    /// and with the Worker's own checkpoint keys, but never under RPL's binding with the same
+    /// origin, pin and keys.
+    #[test]
+    fn external_mode_signs_under_the_configured_binding_only() {
+        let (a, b, outside) = (fast_key(31), fast_key(32), fast_key(33));
+        let log = external_log(&[&a, &b]);
+        let e = signer_for(&log, copy(&outside)).unwrap_err();
+        assert!(e.contains("is not one of the configured log keys"), "{e}");
+        let sb = signer_for(&log, copy(&b)).unwrap();
+        assert_eq!(sb.binding(), &log.binding);
+
+        let origin = log.origin();
+        let note = azul_note(origin, 42, 9, &[&sb]);
+        // The reader's shape, built independently of the Worker's `Log`.
+        let reader_binding = LogBinding::new(
+            b"example/tenant-tlog/1/",
+            b"example/key/1",
+            origin,
+            rpl_tlog::record_hash(b"an opaque leaf 0"),
+        )
+        .unwrap();
+        let reader = rpl_tlog::WitnessPolicy::from_parts(
+            reader_binding,
+            &[a.public_key().clone(), b.public_key().clone()],
+            &[],
+            0,
+            &[],
+            0,
+            rpl_tlog::BootstrapPhase::Unattested,
+        )
+        .unwrap();
+        let opened = reader.open(&note).expect("the reader opens the checkpoint");
+        assert_eq!(opened.checkpoint().size, 42);
+        assert_eq!(
+            log.policy().unwrap().open(&note).unwrap().checkpoint().size,
+            42
+        );
+        // The Worker's own checkpoint keys (Azul's sequencer and the Cleaner) find key 1.
+        let keys = GenesisCheckpointKeys::of_log(&log).unwrap();
+        assert_eq!(keys.signer_of(&note).unwrap(), 1);
+        let (list, i) = keys.verifiers_for(std::slice::from_ref(&note)).unwrap();
+        assert_eq!(i, 1);
+        open_checkpoint(origin, &list, u64::MAX, &note).unwrap();
+
+        // RPL's binding, same origin, pin and keys: the signature doesn't verify.
+        let rpl = rpl_tlog::WitnessPolicy::from_parts(
+            LogBinding::rpl(origin, log.binding.genesis_pin()).unwrap(),
+            &[a.public_key().clone(), b.public_key().clone()],
+            &[],
+            0,
+            &[],
+            0,
+            rpl_tlog::BootstrapPhase::Unattested,
+        )
+        .unwrap();
+        assert!(rpl.open(&note).is_err());
+        let rpl_keys = GenesisCheckpointKeys::with_binding(
+            &LogBinding::rpl(origin, log.binding.genesis_pin()).unwrap(),
+            &log.keys,
+        )
+        .unwrap();
+        assert!(rpl_keys.signer_of(&note).is_err());
+        // And an RPL signer's checkpoint doesn't open in the external log.
+        let rpl_signer = LogSigner::with_binding(
+            LogBinding::rpl(origin, log.binding.genesis_pin()).unwrap(),
+            copy(&a),
+            UnwrapErr(SysRng),
+        );
+        let rpl_note = azul_note(origin, 42, 9, &[&rpl_signer]);
+        assert!(reader.open(&rpl_note).is_err());
+        assert!(keys.signer_of(&rpl_note).is_err());
+    }
+
+    /// RPL's own mode through `signer_for` is `LogSigner::new` under the genesis, as before.
+    #[test]
+    fn rpl_mode_signer_is_the_genesis_signer() {
+        let (a, outside) = (fast_key(34), fast_key(35));
+        let genesis = genesis_with(&a);
+        let log = crate::Log::from_genesis(genesis.clone()).unwrap();
+        let s = signer_for(&log, copy(&a)).unwrap();
+        assert_eq!(
+            s.binding(),
+            &LogBinding::rpl(genesis.origin(), genesis.pin()).unwrap()
+        );
+        let e = signer_for(&log, copy(&outside)).unwrap_err();
+        assert!(e.starts_with("refusing to start: "), "{e}");
+        assert_eq!(log.bootstrap(), genesis.bootstrap());
+        assert!(log.policy().is_ok());
+        assert_eq!(
+            external_log(&[&a]).bootstrap(),
+            rpl_tlog::BootstrapPhase::Unattested
+        );
     }
 }
