@@ -32,7 +32,9 @@
 //! 6. a tampered R2 `scan-state` (its tag doesn't verify) is a safety stop; with the object put
 //!    back and the latch deleted, runs resume;
 //! 7. throughout, the outside heartbeat (`HEALTHCHECK_PING_URL`, here the fake's `/hc/...`):
-//!    exactly one ping per completed run, none for a safety stop or a latched run.
+//!    exactly one ping per completed run, one report to `/fail` per safety stop, nothing for a
+//!    latched run; every request empty and without a credential; the secret path never in the
+//!    Worker's log.
 //!
 //! `publisher_worker_first_start` (`E2E_TEST=publisher_worker_first_start`, run by
 //! `crates/rpl-log-worker/scripts/e2e.sh`'s first phase) is the first deployment instead: a log
@@ -297,6 +299,7 @@ async fn publisher_worker_end_to_end() {
     // A completed run's last line: the heartbeat's ping (after the audit's line).
     let done = "rpl-publisher-worker: heartbeat: pinged";
     let pings = || fake.lock().heartbeat_pings;
+    let fails = || fake.lock().heartbeat_fails;
 
     // 1. The first trigger: an empty mirror (its commit becomes the verified one), the new
     //    entries sealed in one commit, the copy byte-identical to the new entry; then the
@@ -365,6 +368,8 @@ async fn publisher_worker_end_to_end() {
     );
     assert_eq!(fake.lock().tip(BRANCH), deleted, "nothing written");
     assert_eq!(fake.lock().tsa_requests, asked, "no authority asked");
+    wait_for(&worker, "heartbeat: the safety stop was reported").await;
+    assert_eq!(fails(), 1, "the safety stop reported to the outside check");
 
     //    The latch blocks the next trigger: no request to GitHub or an authority at all.
     let seen = fake.lock().seen.len();
@@ -398,6 +403,11 @@ async fn publisher_worker_end_to_end() {
     assert!(lines.contains("rpl-publisher-worker: sealed: "), "{lines}");
     assert!(!lines.contains("STOPPED"), "{lines}");
     assert_eq!(pings(), 4, "no ping for the three stopped runs in between");
+    assert_eq!(
+        fails(),
+        2,
+        "two safety stops (at 30 and 50), nothing for the latched run"
+    );
     let third = mirrored_head(&fake, &policy);
     assert!(third.checkpoint().size > second.checkpoint().size);
 
@@ -428,6 +438,32 @@ async fn publisher_worker_end_to_end() {
     assert!(lines.contains("scan state: resumed at size"), "{lines}");
     assert!(mirrored_head(&fake, &policy).checkpoint().size > third.checkpoint().size);
     assert_eq!(pings(), 5, "no ping for the safety stop at 70");
+    assert_eq!(fails(), 3, "the safety stop at 70 reported");
+    assert_eq!(
+        fake.lock().heartbeat_unexpected,
+        0,
+        "empty, credential-free requests"
+    );
+    let log = std::fs::read_to_string(env("WRANGLER_LOG")).unwrap();
+    assert!(
+        !log.contains("/hc/"),
+        "the ping URL's path never in the Worker's log"
+    );
+}
+
+/// Waits until the Worker's whole log contains `what` (a line logged after the one `fire`
+/// waited for).
+async fn wait_for(worker: &Worker, what: &str) {
+    for _ in 0..100 {
+        if std::fs::read_to_string(&worker.log)
+            .unwrap_or_default()
+            .contains(what)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no {what:?} in the Worker's log");
 }
 
 /// The first deployment (`crates/rpl-log-worker/scripts/e2e.sh`'s first phase): the log was

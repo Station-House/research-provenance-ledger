@@ -2,7 +2,8 @@
 
 How the operator is paged about the RPL log's Workers (SPEC §7.3, §7.9). Two independent parts
 post to Slack through **incoming webhooks**, one channel per environment: staging's alerts go to
-the staging channel, production's to the production channel.
+the staging channel, production's to the production channel. A third, the outside heartbeat
+(below), pages through Healthchecks.io when the seal publisher stops completing runs.
 
 | | Inside Cloudflare | Outside Cloudflare |
 |---|---|---|
@@ -16,6 +17,19 @@ the staging channel, production's to the production channel.
 
 Neither part can page about an idle log: nothing in the first deployment is appended for long
 periods (D69), and neither rule asks how old the newest seal is.
+
+## The outside heartbeat
+
+A third part, outside both Cloudflare and GitHub: the seal publisher pings its own check on
+**Healthchecks.io** (a dead-man's switch) after every completed run, and reports a safety stop at
+once to the check's `/fail` endpoint (`crates/rpl-publisher-worker/README.md`, "The outside
+heartbeat"; `docs/DEPLOY.md` P10). The service pages the project's integrations (Slack and email)
+when no ping has arrived for the check's period plus grace (10 + 40 minutes), or at once on a
+`/fail`. It survives an outage of Cloudflare, the Tail Worker, Slack's webhook and GitHub's
+scheduler, and it does page about an idle log's publisher that stopped running, though not about
+the log's own endpoints (the freshness check's part). The ping URL is a Worker secret
+(`HEALTHCHECK_PING_URL`), never in git or a log line; the service's API key stays with the
+operator.
 
 ## The two webhooks and their secrets
 

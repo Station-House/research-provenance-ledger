@@ -3,12 +3,18 @@
 //! whose URL is the Worker secret `HEALTHCHECK_PING_URL`. The service pages when the pings stop,
 //! from outside Cloudflare: a Worker that no longer runs, a latched or failing publisher, or a
 //! broken Slack path all show up as a missing ping, which the Tail Worker's alerts can't catch
-//! when Cloudflare itself is the problem.
+//! when Cloudflare itself is the problem. A safety stop ([`Verdict::Latched`]) reports itself at
+//! once to the check's `/fail` endpoint (Healthchecks.io's signal for an explicit failure), so
+//! the outside page doesn't wait for the grace time; the latched runs after it (`Stopped`)
+//! send nothing, as they send nothing anywhere.
 //!
-//! The ping never changes the run's outcome, and the URL (a secret: anyone holding it can ping
-//! the check) never appears in a log line.
+//! The ping never changes the run's outcome. Its own outcome is logged at info level (except a
+//! misconfigured secret, an `ALERT`): a warning would mark the run as not clean for the alert
+//! Tail Worker, which then couldn't post `CLEARED`, and a missing ping is the outside service's
+//! to page on. The URL (a secret: anyone holding it can ping the check) never appears in a log
+//! line: errors are reported by kind only, never by the runtime's text.
 
-use rpl_publisher::Http;
+use rpl_publisher::{Http, HttpError};
 
 use crate::{
     config::check_ping_url,
@@ -16,8 +22,12 @@ use crate::{
 };
 
 /// The Worker secret holding the check's ping URL. Optional: unset, the Worker doesn't ping
-/// (and says so, at warning level, after each completed run).
+/// (and says so, at info level, after each completed run).
 pub const PING_URL_SECRET: &str = "HEALTHCHECK_PING_URL";
+
+/// The ping's own timeout (as the alert Worker's Slack posts), independent of the log's and the
+/// mirror's.
+pub const TIMEOUT_MS: u64 = 10_000;
 
 /// The most of the ping's response that is read (the service answers `OK`).
 const MAX_RESPONSE: usize = 1024;
@@ -25,20 +35,35 @@ const MAX_RESPONSE: usize = 1024;
 /// What [`after_run`] did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Ping {
-    /// The run didn't complete: no ping, so the check pages once its grace time is over.
+    /// The run neither completed nor latched: no ping.
     NotDue,
-    /// No URL configured.
+    /// No URL configured (the secret is absent).
     Unconfigured,
-    /// The URL isn't acceptable (`https://`, or loopback `http://` in a TEST-ONLY build).
+    /// The secret is set but isn't an acceptable URL (blank; not `https://` with a path, or
+    /// loopback `http://` in a TEST-ONLY build): an `ALERT` line, no ping.
     BadUrl,
-    /// The service answered `2xx`.
+    /// A completed run's ping got a `2xx`.
     Sent,
-    /// The ping didn't get a `2xx` (the next completed run pings again).
+    /// A safety stop was reported to `<url>/fail` and got a `2xx`.
+    FailSent,
+    /// The request didn't get a `2xx` (the next run that is due pings again).
     Failed,
 }
 
-/// Pings `url` with `http` if `verdict` is [`Verdict::Done`]; `allow_loopback_http` for the
-/// TEST-ONLY build only. Logs what happened, never the URL.
+/// The kind of `e`, without the runtime's text (which may quote the URL in any form).
+fn kind(e: &HttpError) -> String {
+    match e {
+        HttpError::Timeout => "timed out".into(),
+        HttpError::TooLarge { max } => format!("answer longer than {max} bytes"),
+        HttpError::Transport(_) => "transport error".into(),
+        // `HttpError` is non-exhaustive: a kind added later is named generically.
+        _ => "request error".into(),
+    }
+}
+
+/// After a run: pings `url` with `http` if `verdict` is [`Verdict::Done`], or `<url>/fail` if
+/// it is [`Verdict::Latched`]; nothing otherwise. `allow_loopback_http` for the TEST-ONLY build
+/// only. Logs what happened, never the URL.
 pub async fn after_run<H: Http, L: Logger>(
     http: &H,
     url: Option<&str>,
@@ -46,17 +71,27 @@ pub async fn after_run<H: Http, L: Logger>(
     verdict: &Verdict,
     log: &L,
 ) -> Ping {
-    if !matches!(verdict, Verdict::Done) {
-        return Ping::NotDue;
-    }
-    let Some(url) = url.map(str::trim).filter(|u| !u.is_empty()) else {
+    let fail = match verdict {
+        Verdict::Done => false,
+        Verdict::Latched { .. } => true,
+        Verdict::Stopped | Verdict::NoState | Verdict::Failed { .. } => return Ping::NotDue,
+    };
+    let Some(raw) = url else {
         log.log(
-            Level::Warn,
+            Level::Info,
             &format!("heartbeat: the secret {PING_URL_SECRET} is not set: no outside heartbeat"),
         );
         return Ping::Unconfigured;
     };
-    if let Err(why) = check_ping_url(url, allow_loopback_http) {
+    // A trailing line ending (as a file piped to `wrangler secret put` may carry) is tolerated;
+    // a secret that is set but blank is a misconfiguration, never "not set".
+    let url = raw.trim();
+    let problem = if url.is_empty() {
+        Err("it is empty")
+    } else {
+        check_ping_url(url, allow_loopback_http)
+    };
+    if let Err(why) = problem {
         log.log(
             Level::Error,
             &format!(
@@ -66,29 +101,44 @@ pub async fn after_run<H: Http, L: Logger>(
         );
         return Ping::BadUrl;
     }
+    let (target, what) = if fail {
+        (format!("{url}/fail"), "the safety stop's report")
+    } else {
+        (url.to_owned(), "the ping")
+    };
     match http
-        .post(url, "text/plain; charset=utf-8", &[], b"", MAX_RESPONSE)
+        .post(&target, "text/plain; charset=utf-8", &[], b"", MAX_RESPONSE)
         .await
     {
         Ok(resp) if (200..300).contains(&resp.status) => {
-            log.log(Level::Info, "heartbeat: pinged");
-            Ping::Sent
+            if fail {
+                log.log(
+                    Level::Info,
+                    "heartbeat: the safety stop was reported to the outside check",
+                );
+                Ping::FailSent
+            } else {
+                log.log(Level::Info, "heartbeat: pinged");
+                Ping::Sent
+            }
         }
         Ok(resp) => {
             log.log(
-                Level::Warn,
+                Level::Info,
                 &format!(
-                    "heartbeat: the ping got status {} (the next completed run pings again)",
+                    "heartbeat: {what} got status {} (the next run that is due tries again)",
                     resp.status
                 ),
             );
             Ping::Failed
         }
         Err(e) => {
-            let why = e.to_string().replace(url, "<the ping URL>");
             log.log(
-                Level::Warn,
-                &format!("heartbeat: the ping failed ({why}; the next completed run pings again)"),
+                Level::Info,
+                &format!(
+                    "heartbeat: {what} failed ({}; the next run that is due tries again)",
+                    kind(&e)
+                ),
             );
             Ping::Failed
         }
@@ -100,24 +150,43 @@ mod tests {
     use std::cell::RefCell;
 
     use futures_util::FutureExt as _;
-    use rpl_publisher::{HttpError, HttpResponse};
+    use rpl_publisher::HttpResponse;
 
     use super::*;
 
     const URL: &str = "https://hc-ping.example/0b9f4c6e-secret-uuid";
+    const SLUG_URL: &str = "https://hc-ping.example/secret-ping-key/rpl-publisher";
+
+    /// What the recorder answers.
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Status(u16),
+        Timeout,
+        TooLarge,
+        /// A transport error whose text quotes the URL in some form (`{url}`, `{path}`,
+        /// `{HOST}` are substituted).
+        Transport(&'static str),
+    }
+
+    /// A recorded POST: the URL, the body and the extra headers' names.
+    type Post = (String, Vec<u8>, Vec<String>);
 
     /// Records the POSTs; answers with `reply`.
     struct Recorder {
-        posts: RefCell<Vec<(String, Vec<u8>)>>,
-        reply: Result<u16, &'static str>,
+        posts: RefCell<Vec<Post>>,
+        reply: Reply,
     }
 
     impl Recorder {
-        fn new(reply: Result<u16, &'static str>) -> Self {
+        fn new(reply: Reply) -> Self {
             Self {
                 posts: RefCell::default(),
                 reply,
             }
+        }
+
+        fn urls(&self) -> Vec<String> {
+            self.posts.borrow().iter().map(|p| p.0.clone()).collect()
         }
     }
 
@@ -132,21 +201,32 @@ mod tests {
             &self,
             url: &str,
             _: &str,
-            _: &[(&str, &str)],
+            headers: &[(&str, &str)],
             body: &[u8],
             max_len: usize,
         ) -> impl Future<Output = Result<HttpResponse, HttpError>> {
             assert_eq!(max_len, MAX_RESPONSE);
-            self.posts
-                .borrow_mut()
-                .push((url.to_owned(), body.to_vec()));
+            self.posts.borrow_mut().push((
+                url.to_owned(),
+                body.to_vec(),
+                headers.iter().map(|(k, _)| (*k).to_owned()).collect(),
+            ));
+            let path = url
+                .split_once("://")
+                .map_or("", |(_, r)| &r[r.find('/').unwrap_or(0)..]);
             std::future::ready(match self.reply {
-                Ok(status) => Ok(HttpResponse {
+                Reply::Status(status) => Ok(HttpResponse {
                     status,
                     headers: vec![],
                     body: b"OK".to_vec(),
                 }),
-                Err(msg) => Err(HttpError::Transport(format!("{msg} {url}"))),
+                Reply::Timeout => Err(HttpError::Timeout),
+                Reply::TooLarge => Err(HttpError::TooLarge { max: MAX_RESPONSE }),
+                Reply::Transport(t) => Err(HttpError::Transport(
+                    t.replace("{url}", url)
+                        .replace("{path}", path)
+                        .replace("{HOST}", &url.to_uppercase()),
+                )),
             })
         }
     }
@@ -160,6 +240,7 @@ mod tests {
         }
     }
 
+    /// Runs `after_run`; checks that no log line carries any part of the secret.
     fn run(
         http: &Recorder,
         url: Option<&str>,
@@ -172,90 +253,124 @@ mod tests {
             .unwrap();
         let lines = lines.0.take();
         for (_, l) in &lines {
-            assert!(!l.contains("secret-uuid"), "the URL leaked: {l}");
+            let lower = l.to_lowercase();
+            for secret in ["secret-uuid", "secret-ping-key", "hc-ping", "/0b9f4c6e"] {
+                assert!(!lower.contains(secret), "the URL leaked: {l}");
+            }
         }
         (ping, lines)
     }
 
-    /// Only a completed run pings, once, with an empty POST.
+    /// A completed run pings the URL, once, with an empty body and no header; a safety stop
+    /// reports to `<url>/fail`; nothing else sends anything.
     #[test]
-    fn only_a_completed_run_pings() {
+    fn only_completed_runs_ping_and_safety_stops_report() {
         for verdict in [
             Verdict::Stopped,
             Verdict::NoState,
             Verdict::Failed { consecutive: 1 },
-            Verdict::Latched { written: true },
-            Verdict::Latched { written: false },
         ] {
-            let http = Recorder::new(Ok(200));
+            let http = Recorder::new(Reply::Status(200));
             let (ping, lines) = run(&http, Some(URL), false, &verdict);
             assert_eq!(ping, Ping::NotDue, "{verdict:?}");
-            assert!(
-                http.posts.borrow().is_empty() && lines.is_empty(),
-                "{verdict:?}"
-            );
+            assert!(http.urls().is_empty() && lines.is_empty(), "{verdict:?}");
         }
-        let http = Recorder::new(Ok(200));
-        let (ping, lines) = run(&http, Some(URL), false, &Verdict::Done);
-        assert_eq!(ping, Ping::Sent);
-        assert_eq!(*http.posts.borrow(), vec![(URL.to_owned(), vec![])]);
-        assert_eq!(lines, vec![(Level::Info, "heartbeat: pinged".to_owned())]);
-        // A trailing line ending (as `wrangler secret put` may keep) is trimmed.
-        let http = Recorder::new(Ok(200));
-        let with_newline = format!("{URL}\n");
+        for url in [URL, SLUG_URL] {
+            let http = Recorder::new(Reply::Status(200));
+            let (ping, lines) = run(&http, Some(url), false, &Verdict::Done);
+            assert_eq!(ping, Ping::Sent);
+            assert_eq!(*http.posts.borrow(), vec![(url.to_owned(), vec![], vec![])]);
+            assert_eq!(lines, vec![(Level::Info, "heartbeat: pinged".to_owned())]);
+            for written in [true, false] {
+                let http = Recorder::new(Reply::Status(200));
+                let (ping, lines) = run(&http, Some(url), false, &Verdict::Latched { written });
+                assert_eq!(ping, Ping::FailSent);
+                assert_eq!(http.urls(), vec![format!("{url}/fail")]);
+                assert_eq!(lines.len(), 1);
+                assert_eq!(lines[0].0, Level::Info);
+            }
+        }
+        // A trailing line ending (a file piped to `wrangler secret put`) is trimmed.
+        let http = Recorder::new(Reply::Status(200));
+        let with_newline = format!("{URL}\r\n");
         assert_eq!(
             run(&http, Some(&with_newline), false, &Verdict::Done).0,
             Ping::Sent
         );
-        assert_eq!(http.posts.borrow()[0].0, URL);
+        assert_eq!(http.urls(), vec![URL.to_owned()]);
     }
 
-    /// Unset, a bad URL, a non-2xx answer and a transport error: logged without the URL, and
-    /// none changes anything else.
+    /// Absent: info, no request. Set but blank or not acceptable: an `ALERT`, no request.
     #[test]
-    fn misconfiguration_and_failures_are_logged_without_the_url() {
-        let http = Recorder::new(Ok(200));
-        for unset in [None, Some(""), Some(" \n")] {
-            let (ping, lines) = run(&http, unset, false, &Verdict::Done);
+    fn an_absent_secret_is_info_a_bad_one_an_alert() {
+        let http = Recorder::new(Reply::Status(200));
+        for verdict in [Verdict::Done, Verdict::Latched { written: true }] {
+            let (ping, lines) = run(&http, None, false, &verdict);
             assert_eq!(ping, Ping::Unconfigured);
             assert_eq!(lines.len(), 1);
-            assert_eq!(lines[0].0, Level::Warn);
+            assert_eq!(lines[0].0, Level::Info, "never a warning: runs stay clean");
             assert!(lines[0].1.contains("HEALTHCHECK_PING_URL is not set"));
         }
         for bad in [
+            "",
+            " \n",
             "http://hc-ping.example/0b9f4c6e-secret-uuid",
             "https://hc-ping.example/0b9f4c6e-secret-uuid?x=1",
             "https://user@hc-ping.example/0b9f4c6e-secret-uuid",
+            "https://hc-ping.example/0b9f4c6e-secret-uuid/",
+            "https://hc-ping.example",
+            "https://hc-ping.example:443",
             "ftp://hc-ping.example/0b9f4c6e-secret-uuid",
             "http://127.0.0.1:9/0b9f4c6e-secret-uuid",
         ] {
             let (ping, lines) = run(&http, Some(bad), false, &Verdict::Done);
-            assert_eq!(ping, Ping::BadUrl, "{bad}");
+            assert_eq!(ping, Ping::BadUrl, "{bad:?}");
+            assert_eq!(lines.len(), 1);
             assert_eq!(lines[0].0, Level::Error);
             assert!(
                 lines[0].1.starts_with("ALERT: heartbeat:"),
                 "{}",
                 lines[0].1
             );
+            assert!(
+                !lines[0].1.contains("test_only_fake_github"),
+                "{}",
+                lines[0].1
+            );
         }
-        assert!(http.posts.borrow().is_empty());
+        assert_eq!(http.urls(), Vec::<String>::new());
         // Loopback http only when allowed (the TEST-ONLY build).
         let local = "http://127.0.0.1:9/0b9f4c6e-secret-uuid";
         assert_eq!(run(&http, Some(local), true, &Verdict::Done).0, Ping::Sent);
+    }
 
-        let http = Recorder::new(Ok(404));
-        let (ping, lines) = run(&http, Some(URL), false, &Verdict::Done);
-        assert_eq!(ping, Ping::Failed);
-        assert_eq!(lines[0].0, Level::Warn);
-        assert!(lines[0].1.contains("status 404"), "{}", lines[0].1);
-
-        let http = Recorder::new(Err("connection refused to"));
-        let (ping, lines) = run(&http, Some(URL), false, &Verdict::Done);
-        assert_eq!(ping, Ping::Failed);
-        assert!(
-            lines[0].1.contains("connection refused to <the ping URL>"),
-            "{}",
-            lines[0].1
-        );
+    /// A non-2xx answer (a redirect included: the Worker never follows one), a timeout, an
+    /// oversize answer and transport errors quoting the URL in any form: info lines naming
+    /// only the kind.
+    #[test]
+    fn failures_are_info_and_name_only_the_kind() {
+        let cases = [
+            (Reply::Status(404), "status 404"),
+            (Reply::Status(302), "status 302"),
+            (Reply::Status(500), "status 500"),
+            (Reply::Timeout, "timed out"),
+            (Reply::TooLarge, "answer longer than 1024 bytes"),
+            (
+                Reply::Transport("connect to {url} refused"),
+                "transport error",
+            ),
+            (Reply::Transport("GET {path}: reset"), "transport error"),
+            (Reply::Transport("bad URL {HOST}"), "transport error"),
+        ];
+        for (reply, expect) in cases {
+            for verdict in [Verdict::Done, Verdict::Latched { written: true }] {
+                let http = Recorder::new(reply);
+                let (ping, lines) = run(&http, Some(URL), false, &verdict);
+                assert_eq!(ping, Ping::Failed, "{expect}");
+                assert_eq!(lines.len(), 1);
+                assert_eq!(lines[0].0, Level::Info, "{expect}");
+                assert!(lines[0].1.contains(expect), "{}", lines[0].1);
+            }
+        }
     }
 }

@@ -390,6 +390,12 @@ mod tests {
         let p = "rpl-publisher-worker: ";
         let cases = [
             (
+                "ALERT: heartbeat: the secret HEALTHCHECK_PING_URL is not an acceptable URL (no \
+                 path: the check's ping URL has one): no ping was sent, so the outside check \
+                 will page",
+                "ALERT: heartbeat",
+            ),
+            (
                 "ALERT: 5 consecutive failed runs (alert at 3): receipted entries stay unsealed \
                  and can pass P_mmd. Last: transient: fetching the log's checkpoint: timeout",
                 "ALERT: # consecutive failed runs",
