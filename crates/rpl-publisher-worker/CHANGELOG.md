@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.2.0 (2026-12-14)
+
+### Added
+
+- **The outside heartbeat** (README, "The outside heartbeat"; `src/heartbeat.rs`): after every
+  completed run (`Verdict::Done`: sealed, caught up or idle), one empty, credential-free `POST` to
+  the optional Worker secret `HEALTHCHECK_PING_URL`, the ping URL of a Healthchecks.io check,
+  which pages from outside Cloudflare when the pings stop; a safety stop (`Verdict::Latched`)
+  reports at once to `<url>/fail`. Latched (`STOPPED`), failed and state-less runs send nothing.
+  The URL never appears in a log line (request errors are logged by kind only). It must be
+  `https://` with a path and no query, fragment or user info (loopback `http://` only in the
+  TEST-ONLY build); a secret that is set but blank or unacceptable is an `ALERT: heartbeat`
+  line and nothing is sent. Absent: an info line. A failed request (10 s timeout of its own) is
+  an info line and never changes the run's outcome; neither is a warning, so runs stay clean for
+  the alert Worker's `CLEARED`.
+- `config::check_ping_url` (the API base's URL rules plus a path, with an error that never
+  contains the URL).
+- Tests: unit tests for every verdict (including `/fail` on a safety stop), absent, blank and
+  bad URLs, UUID and slug URLs, non-2xx answers, timeouts, oversize answers and transport errors
+  quoting the URL in other forms (never logged); the end-to-end test serves a fake check
+  (`POST /hc/...`) and checks one ping per completed run, one `/fail` per safety stop, nothing
+  for the latched run, empty credential-free requests, and no trace of the URL's path in the
+  Worker's log. `rpl-alert-worker`'s kind test covers `ALERT: heartbeat`.
+
 ## 0.1.2 (2026-12-10)
 
 The staging and production environments (D61). No change to the Worker's code.

@@ -217,7 +217,39 @@ fn is_branch(s: &str) -> bool {
 /// `http://` to a loopback host), with no user info, query, fragment, whitespace or trailing
 /// `/`, and a host of ASCII letters, digits, `-` and `.` (or a bracketed `[::1]`).
 fn check_api_base(base: &str, allow_loopback_http: bool) -> Result<(), String> {
-    let bad = |why: &str| Err(format!("mirror.api_base {base:?}: {why}"));
+    check_url(base, allow_loopback_http).map_err(|why| {
+        // The mirror's message keeps naming the TEST-ONLY switch that allows loopback http.
+        let hint = if why.starts_with("plain http") {
+            " (test_only_fake_github with the test-only-fake-github feature)"
+        } else {
+            ""
+        };
+        format!("mirror.api_base {base:?}: {why}{hint}")
+    })
+}
+
+/// Checks the heartbeat's ping URL (the `HEALTHCHECK_PING_URL` secret) by [`check_api_base`]'s
+/// rules, plus a path (the check's: `/<uuid>` or `/<ping-key>/<slug>`). The error never contains
+/// the URL, which is a secret.
+///
+/// # Errors
+///
+/// Why the URL isn't acceptable.
+pub fn check_ping_url(url: &str, allow_loopback_http: bool) -> Result<(), &'static str> {
+    check_url(url, allow_loopback_http)?;
+    // `check_url` refuses a trailing '/' and empty segments, so a '/' after the authority means
+    // at least one non-empty path segment.
+    let rest = url.split_once("://").map_or("", |(_, rest)| rest);
+    if rest.contains('/') {
+        Ok(())
+    } else {
+        Err("no path: the check's ping URL has one")
+    }
+}
+
+/// [`check_api_base`]'s rules, with the reason alone as the error.
+fn check_url(base: &str, allow_loopback_http: bool) -> Result<(), &'static str> {
+    let bad = Err;
     if !base.is_ascii() || base.bytes().any(|b| b <= b' ' || b == 0x7f) {
         return bad("whitespace, control or non-ASCII characters");
     }
@@ -268,10 +300,7 @@ fn check_api_base(base: &str, allow_loopback_http: bool) -> Result<(), String> {
     }
     let loopback_http = allow_loopback_http && is_loopback(host);
     if !(https || loopback_http) {
-        return bad(
-            "plain http is allowed only to a loopback host, and only in a TEST-ONLY build \
-             (test_only_fake_github with the test-only-fake-github feature)",
-        );
+        return bad("plain http is allowed only to a loopback host, and only in a TEST-ONLY build");
     }
     Ok(())
 }

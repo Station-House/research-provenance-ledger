@@ -18,7 +18,8 @@
 //! branch, `Repo::foreign_merge` a merge) and can inject faults: truncated tree listings, a
 //! commit pushed just before the next `PATCH` (a lost compare-and-swap), a failed or dropped
 //! `PATCH`, a paginated commit, a redirect. Optionally it also serves TEST-ONLY RFC 3161
-//! authorities at `POST /tsa/<name>` (the end-to-end test).
+//! authorities at `POST /tsa/<name>` and the outside heartbeat at `POST /hc/<check>` (the
+//! end-to-end test).
 //!
 //! Nothing here talks to a real GitHub.
 
@@ -70,6 +71,14 @@ pub struct Repo {
     pub commits: BTreeMap<String, (String, Vec<String>, String)>,
     pub branches: BTreeMap<String, String>,
     pub seen: Vec<Seen>,
+    /// `POST /hc/<check>` requests: the outside heartbeat's pings (no credential; never
+    /// recorded in `seen`, which is GitHub's traffic).
+    pub heartbeat_pings: usize,
+    /// `POST /hc/<check>/fail` requests: safety stops reported to the outside check.
+    pub heartbeat_fails: usize,
+    /// Heartbeat requests that carried a body or an `Authorization` header (there must be
+    /// none).
+    pub heartbeat_unexpected: usize,
     /// Answer every tree listing with `truncated: true`.
     pub truncate_trees: bool,
     /// Answer tree listings of more than this many items with `truncated: true`.
@@ -398,13 +407,15 @@ impl FakeGitHub {
         }
         let body = buf[header_end..header_end + len].to_vec();
         let mut extra = String::new();
-        let redirect = if target.starts_with("/tsa/") {
+        let redirect = if target.starts_with("/tsa/") || target.starts_with("/hc/") {
             None
         } else {
             self.lock().redirect_next.take()
         };
         let (status, reply, content_type) = if let Some(name) = target.strip_prefix("/tsa/") {
             self.tsa_reply(name, &body)
+        } else if target.starts_with("/hc/") && method == "POST" {
+            self.heartbeat_reply(&target, &body, header("authorization").is_some())
         } else if let Some(to) = redirect {
             let authorization = header("authorization");
             self.lock().seen.push(Seen {
@@ -447,6 +458,26 @@ impl FakeGitHub {
         out.extend(reply);
         let _ = stream.write_all(&out).await;
         let _ = stream.shutdown().await;
+    }
+
+    /// The fake outside heartbeat check: counts pings and `/fail` reports, and any request
+    /// that carries a body or a credential.
+    fn heartbeat_reply(
+        &self,
+        target: &str,
+        body: &[u8],
+        authorized: bool,
+    ) -> (u16, Vec<u8>, &'static str) {
+        let mut repo = self.lock();
+        if !body.is_empty() || authorized {
+            repo.heartbeat_unexpected += 1;
+        }
+        if target.ends_with("/fail") {
+            repo.heartbeat_fails += 1;
+        } else {
+            repo.heartbeat_pings += 1;
+        }
+        (200, b"OK".to_vec(), "text/plain")
     }
 
     fn tsa_reply(&self, name: &str, body: &[u8]) -> (u16, Vec<u8>, &'static str) {

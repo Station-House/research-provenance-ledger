@@ -148,9 +148,42 @@ level.
 environments page through the alert Tail Worker, `docs/DEPLOY.md`). They are exactly:
 `SAFETY STOP`, `STOPPED`, `ALERT: N consecutive failed runs` (with `P_seal` = 10 min and
 `P_mmd` = 60 min, three failures leave about half of `P_mmd` to act), `ALERT: the state bucket
-can't be read`, and `ALERT: the rolling audit` (its state can't be read or doesn't decode, no
+can't be read`, `ALERT: the rolling audit` (its state can't be read or doesn't decode, no
 step has made progress for `audit.stall_alert_hours`, or a cycle has run past its size-scaled
-budget; see the rolling audit below).
+budget; see the rolling audit below), and `ALERT: heartbeat` (the outside heartbeat's secret is
+set but unacceptable; below).
+
+### The outside heartbeat (`src/heartbeat.rs`)
+
+The alerts above travel through Cloudflare (Workers Logs and the alert Tail Worker), so they can't
+report a Worker that no longer runs, or Cloudflare itself failing. For that, every **completed**
+run (sealed, caught up or idle: `Verdict::Done`) ends with one `POST` (empty body, no
+credential) to the Worker secret `HEALTHCHECK_PING_URL`, the ping URL of a check on an outside
+dead-man's switch (Healthchecks.io). The service pages (the project's integrations: Slack and
+email) when no ping arrives within the check's period plus grace. A **safety stop**
+(`Verdict::Latched`) instead reports to `<url>/fail`, the service's explicit failure signal, so
+the outside page comes at once rather than after the grace time (and even for a check that has
+never been pinged). A latched run (`STOPPED`) sends nothing, as it sends nothing anywhere; a
+failed run or a run that couldn't read its state doesn't ping. So a publisher that stops sealing
+pages from outside Cloudflare too, with no dependence on GitHub Actions' schedule (the freshness
+workflow, `docs/ALERTING.md`).
+
+- The URL is a secret (anyone holding it can ping the check): it never appears in a log line.
+  Request errors are logged by kind only (timed out, transport error, answer too long), never by
+  the runtime's text, which might quote the URL in some form.
+- It must be `https://` with a path (the check's `/<uuid>` or `/<ping-key>/<slug>`) and no query,
+  fragment or user info (loopback `http://` only in the TEST-ONLY build); one trailing line
+  ending is tolerated. A secret that is set but blank or otherwise unacceptable is
+  `ALERT: heartbeat: ...` at error level, and nothing is sent.
+- Absent, the Worker doesn't ping and says so at **info** level after each completed run.
+- A failed ping (a non-`2xx` answer, a redirect, which is never followed, a timeout of
+  `heartbeat::TIMEOUT_MS`, 10 s) is logged at **info** level, never changes the run's outcome, and
+  the next run that is due tries again. Neither line is a warning on purpose: a warning marks the
+  run as not clean for the alert Tail Worker, which then couldn't post `CLEARED`; a missing ping
+  is the outside service's to page on.
+- The check: period 10 min (`P_seal`), grace 40 min, `POST` only; the service then pages about
+  50 min after the last completed run, before an unsealed entry can pass `P_mmd` (60 min) by
+  much. One check per deployed environment (`docs/DEPLOY.md` P10).
 
 Overlapping triggers (a run longer than `P_seal`) are safe: the mirror's compare-and-swap lets
 one publish win, either run saves only a scan state for a checkpoint the mirror holds, and a
@@ -272,7 +305,8 @@ Secrets (`wrangler secret put`): `SEAL_TOKEN` (the sequencer's `POST /seal` and
 bytes after the key rule above, for example `openssl rand -hex 32`; keep a copy, in a file with
 mode `0600`, for the bootstrap). Outside
 `DEPLOY_ENV=dev`, `build.rs` refuses any API base but `https://api.github.com` and a log URL that
-isn't `https://`.
+isn't `https://`. Optional: `HEALTHCHECK_PING_URL`, the outside heartbeat's ping URL ("The outside heartbeat",
+above).
 
 ## GitHub settings (for the CTO to apply)
 

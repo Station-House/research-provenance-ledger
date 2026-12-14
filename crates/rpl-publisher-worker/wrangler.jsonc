@@ -20,7 +20,8 @@
 // (the mirror's fine-grained push token: Contents read and write on the mirror repository only;
 // see README.md for the token and the branch protection) and STATE_HMAC_KEY (at least 32 bytes,
 // e.g. `openssl rand -hex 32`: authenticates the state objects in the bucket; keep a copy for
-// `rpl-publisher bootstrap-worker-state`).
+// `rpl-publisher bootstrap-worker-state`), and, optional, HEALTHCHECK_PING_URL (the outside
+// heartbeat's ping URL, `https://`; README.md, "The outside heartbeat").
 {
     "name": "rpl-publisher",
     "main": "build/worker/shim.mjs",

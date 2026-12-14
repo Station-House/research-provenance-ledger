@@ -9,8 +9,8 @@
 #    log ($BASE_URL), at a fake GitHub and at the TEST-ONLY authorities, both served on
 #    127.0.0.1:$FAKE_PORT by the test itself, with `test_only_fake_github` on (the dev
 #    environment's build has the TEST-ONLY `test-only-fake-github` feature; build.rs refuses that
-#    config without it), and `.dev.vars` (gitignored) with SEAL_TOKEN, a TEST-ONLY GITHUB_TOKEN
-#    and a TEST-ONLY STATE_HMAC_KEY;
+#    config without it), and `.dev.vars` (gitignored) with SEAL_TOKEN, a TEST-ONLY GITHUB_TOKEN,
+#    a TEST-ONLY STATE_HMAC_KEY and HEALTHCHECK_PING_URL (the fake's `/hc/` endpoint);
 # 2. builds the test, then starts `wrangler -e dev dev --test-scheduled` for the publisher on
 #    $PUB_PORT with local state in a new temporary directory, built against the log's dev
 #    genesis ($RPL_PUBLISHER_GENESIS) and that config;
@@ -101,8 +101,11 @@ JSON
 github_token="TEST-ONLY-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 state_key="TEST-ONLY-$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
 umask 077
-printf 'SEAL_TOKEN=%s\nGITHUB_TOKEN=%s\nSTATE_HMAC_KEY=%s\n' "$SEAL_TOKEN" "$github_token" \
-    "$state_key" >.dev.vars
+# TEST-ONLY: the outside heartbeat's check, the fake's /hc/ endpoint (loopback http is allowed
+# only in this TEST-ONLY build).
+heartbeat_url="http://127.0.0.1:${fake_port}/hc/TEST-ONLY-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+printf 'SEAL_TOKEN=%s\nGITHUB_TOKEN=%s\nSTATE_HMAC_KEY=%s\nHEALTHCHECK_PING_URL=%s\n' \
+    "$SEAL_TOKEN" "$github_token" "$state_key" "$heartbeat_url" >.dev.vars
 umask 022
 
 # The sequencer's script exports RPL_GENESIS_FILE relative to its own crate: the native builds
