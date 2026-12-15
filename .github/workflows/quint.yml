@@ -20,13 +20,16 @@ jobs:
       - name: Install Quint
         run: npm i -g @informalsystems/quint@0.35.0
       - name: Typecheck
-        run: cd spec/quint && quint typecheck log.qnt
+        run: cd spec/quint && quint typecheck log.qnt && quint typecheck records.qnt
       # `quint test` and `quint run` use Quint's default Rust backend
       - name: Test every module
         run: |
           cd spec/quint
           for m in log log_k1 log_v2 log_rely; do
             quint test --main="$m" log.qnt
+          done
+          for m in records_closed records_open; do
+            quint test --main="$m" records.qnt
           done
       - name: Smoke-simulate inv on every instance
         run: |
@@ -35,15 +38,19 @@ jobs:
             quint run --verbosity=1 --main="$m" --invariant=inv \
               --max-samples=5000 --max-steps=40 log.qnt
           done
+          for m in records_closed records_open; do
+            quint run --verbosity=1 --main="$m" --invariant=inv \
+              --max-samples=20000 --max-steps=12 records.qnt
+          done
       - name: Replay vacuity witnesses (each must violate)
         run: |
           cd spec/quint
           check_wit() {
-            local mod="$1" wit="$2" samples="$3" steps="$4" seed="$5"
+            local mod="$1" wit="$2" samples="$3" steps="$4" seed="$5" file="${6:-log.qnt}"
             local out rc
             set +e
             out=$(quint run --verbosity=1 --main="$mod" --invariant="$wit" \
-              --max-samples="$samples" --max-steps="$steps" --seed="$seed" log.qnt 2>&1)
+              --max-samples="$samples" --max-steps="$steps" --seed="$seed" "$file" 2>&1)
             rc=$?
             set -e
             if [ "$rc" -ne 0 ] && echo "$out" | grep -q "\[violation\]"; then
@@ -74,3 +81,12 @@ jobs:
           check_wit log_rely wit_relyWaiting 20000 30 0x515af20b8d94bfac
           check_wit log_rely wit_relyForkBlocked 20000 30 0xb5feb86120410856
           check_wit log_rely wit_actChain 20000 30 0xa95b69783c165d52
+          check_wit records_closed wit_record 20000 12 0xd877a4515611e6d2 records.qnt
+          check_wit records_closed wit_leakedRecord 20000 12 0xf32bb872ce04df0e records.qnt
+          check_wit records_closed wit_twoWriters 20000 12 0x512daabc09992e05 records.qnt
+          check_wit records_closed wit_seal 20000 12 0x14dfb9d9b24f081f records.qnt
+          check_wit records_closed wit_nudge 20000 12 0x75e3510a2928ebd3 records.qnt
+          check_wit records_closed wit_sealAfterRecord 20000 12 0x33970fa445cac4f1 records.qnt
+          check_wit records_open wit_leakedRecord 20000 12 0x2f6f9a80268be5d0 records.qnt
+          check_wit records_open wit_opaque 20000 12 0xaf3ac38d07c30bf5 records.qnt
+          check_wit records_open wit_genesisLookalike 20000 12 0xfe668f4d3e3c2a7c records.qnt

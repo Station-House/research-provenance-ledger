@@ -4,9 +4,10 @@ import ProvenanceLedger
 # Axiom check
 
 `lake env lean AxiomCheck.lean` (after `lake build`) prints the axioms of the log's, the Merkle
-bridge's and O23's (`ProvenanceLedger.Time`) main theorems, then checks every theorem of the `ProvenanceLedger` modules: each may
-depend on `propext` and `Quot.sound` only. It fails on any other axiom (`Classical.choice`,
-`sorryAx`, `Lean.ofReduceBool`, …).
+bridge's, O23's (`ProvenanceLedger.Time`), the append paths' (O28, `ProvenanceLedger.Records`)
+and the record encoding's (O29, `ProvenanceLedger.RecordFormat`) main theorems, then checks every
+theorem of the `ProvenanceLedger` modules: each may depend on `propext` and `Quot.sound` only. It
+fails on any other axiom (`Classical.choice`, `sorryAx`, `Lean.ofReduceBool`, …).
 -/
 
 open ProvenanceLedger.Log
@@ -74,6 +75,38 @@ open ProvenanceLedger.Time in
 #print axioms ckpt_tight
 open ProvenanceLedger.Time in
 #print axioms tCkpt_eq_lowerMedian
+
+open ProvenanceLedger.Records in
+#print axioms records_inv
+open ProvenanceLedger.Records in
+#print axioms readAt_eq
+open ProvenanceLedger.Records in
+#print axioms record_by_addRecord
+open ProvenanceLedger.Records in
+#print axioms leaked_own_writer
+open ProvenanceLedger.Records in
+#print axioms scan_only_seal
+open ProvenanceLedger.Records in
+#print axioms submit_unset
+
+open ProvenanceLedger.RecordFormat in
+#print axioms parse_canonical
+open ProvenanceLedger.RecordFormat in
+#print axioms parse_encode
+open ProvenanceLedger.RecordFormat in
+#print axioms encode_injective
+open ProvenanceLedger.RecordFormat in
+#print axioms startsWith_disjoint
+open ProvenanceLedger.RecordFormat in
+#print axioms encode_prefixes
+open ProvenanceLedger.RecordFormat in
+#print axioms classify_record_iff
+open ProvenanceLedger.RecordFormat in
+#print axioms classify_abstract
+open ProvenanceLedger.RecordFormat in
+#print axioms recordRoute_sound
+open ProvenanceLedger.RecordFormat in
+#print axioms example_parse
 
 open Lean Elab Command in
 /-- Checks every theorem declared in a `ProvenanceLedger` module against the allowed axioms. -/
