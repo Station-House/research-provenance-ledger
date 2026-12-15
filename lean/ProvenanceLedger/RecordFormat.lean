@@ -38,7 +38,11 @@ and order fixed, no trailing bytes, at most `MAX_RECORD_LEN = 1024` bytes. Value
   `rpl-record/v1\n` and with neither seal prefix, and its first byte is `r` (`0x72`), neither
   genesis format byte (`encode_prefixes`).
 - **Classification** (`classify`, the Rust `classify`, leaf 0 handled by the caller): a function
-  into disjoint classes (`EntryClass`), with `classify b = .record r ↔ parse b = some r`
+  into disjoint classes (`EntryClass`). An `rpl-record/` entry whose first line is
+  `rpl-record/v<N>` with `N` a canonical version (`[1-9][0-9]{0,8}`) other than 1 is a record of
+  an unknown version; any other first line is a malformed record (`magicOf`); in v1, a malformed
+  kind line is malformed, a well-formed one naming an unknown kind is an unknown kind, and the
+  known kind must parse (`recordClass`). Then with `classify b = .record r ↔ parse b = some r`
   (`classify_record_iff`), so an encoded valid record classifies as itself (`classify_encode`) and
   never as a log-level entry; `sealRecord` and `sealNudge` exactly for their prefixes
   (`classify_sealRecord_iff`, `classify_sealNudge_iff`); an entry starting with a genesis format
@@ -670,30 +674,75 @@ def kindLine (b : Bytes) : Option Bytes :=
   | some (k, _) => some k
   | none => none
 
+/-- The first line of an `rpl-record/` entry: `rpl-record/v1` (with the bytes after it), another
+canonical version `rpl-record/v<N>` (`N` matching `[1-9][0-9]{0,8}`, `N ≠ 1`), or anything else. -/
+inductive Magic
+  | v1 (rest : Bytes)
+  | other
+  | bad
+deriving DecidableEq, Repr
+
+/-- `v<N>\n` with `N` a canonical version: `N`, and the bytes after the line. -/
+def versionLine (b : Bytes) : Option (Bytes × Bytes) :=
+  match strip [118] b with
+  | none => none
+  | some r =>
+    match takeLine r with
+    | none => none
+    | some (n, rest) => if validVersion n then some (n, rest) else none
+
+/-- An `rpl-record/` entry's first line. -/
+def magicOf (b : Bytes) : Magic :=
+  match strip RECORD_PREFIX b with
+  | none => .bad
+  | some r =>
+    match versionLine r with
+    | none => .bad
+    | some (n, rest) => if n = [49] then .v1 rest else .other
+
+/-- How `classify` reads an entry starting with `rpl-record/`: a first line other than a canonical
+version line is malformed; another version is skipped; in v1, a malformed kind line is malformed,
+an unknown kind is skipped, and the known kind must parse. -/
+def recordClass (b : Bytes) : EntryClass :=
+  match magicOf b with
+  | .bad => .malformedRecord
+  | .other => .unknownRecordVersion
+  | .v1 rest =>
+    match kindLine rest with
+    | none => .malformedRecord
+    | some k =>
+      if k = AC_KIND then
+        match parse b with
+        | some r => .record r
+        | none => .malformedRecord
+      else .unknownRecordKind k
+
 /-- `classify`. -/
 def classify (b : Bytes) : EntryClass :=
   if startsWith SEAL_RECORD_PREFIX b then .sealRecord
   else if startsWith SEAL_NUDGE_PREFIX b then .sealNudge
-  else if startsWith RECORD_PREFIX b then
-    match strip RECORD_MAGIC b with
-    | none => .unknownRecordVersion
-    | some rest =>
-      match kindLine rest with
-      | none => .malformedRecord
-      | some k =>
-        if k = AC_KIND then
-          match parse b with
-          | some r => .record r
-          | none => .malformedRecord
-        else .unknownRecordKind k
+  else if startsWith RECORD_PREFIX b then recordClass b
   else .other
 
 theorem validKind_ac : validKind AC_KIND = true := by decide
 
+/-- An encoded record's first line is `rpl-record/v1`. -/
+theorem magicOf_encode (r : Record) :
+    magicOf (encode r) = .v1 (KIND_LINE ++ (TIER_LINE ++ body r)) := by
+  have he : encode r =
+      RECORD_PREFIX ++ ([118] ++ ([49] ++ NL :: (KIND_LINE ++ (TIER_LINE ++ body r)))) := by
+    rw [encode_eq]; rfl
+  have ht : takeLine ([49] ++ NL :: (KIND_LINE ++ (TIER_LINE ++ body r))) =
+      some ([49], KIND_LINE ++ (TIER_LINE ++ body r)) :=
+    takeLine_eq_some.2 ⟨rfl, not_mem_of_all (p := isDigit) (by decide) (by decide)⟩
+  have hv : validVersion [49] = true := by decide
+  unfold magicOf
+  rw [he, strip_append]
+  simp only [versionLine, strip_append, ht, hv, ↓reduceIte]
+
 /-- The kind line of an encoded record is `assessment-commitment/1`. -/
-theorem kindLine_encode (r : Record) : ∃ rest, strip RECORD_MAGIC (encode r) = some rest ∧
-    kindLine rest = some AC_KIND := by
-  refine ⟨KIND_LINE ++ (TIER_LINE ++ body r), by rw [encode_eq]; exact strip_append _ _, ?_⟩
+theorem kindLine_encode (r : Record) :
+    kindLine (KIND_LINE ++ (TIER_LINE ++ body r)) = some AC_KIND := by
   have hk : KIND_LINE = KIND ++ (AC_KIND ++ [NL]) := by decide
   unfold kindLine
   rw [hk, List.append_assoc, List.append_assoc, List.singleton_append,
@@ -702,9 +751,26 @@ theorem kindLine_encode (r : Record) : ∃ rest, strip RECORD_MAGIC (encode r) =
 
 /-- **An encoded valid record classifies as itself.** -/
 theorem classify_encode {r : Record} (hv : valid r = true) : classify (encode r) = .record r := by
-  obtain ⟨hm, hp, hs, hn, _⟩ := encode_prefixes r
-  obtain ⟨rest, h1, h2⟩ := kindLine_encode r
-  simp only [classify, hs, hn, hp, h1, h2, ↓reduceIte, parse_encode hv, Bool.false_eq_true]
+  obtain ⟨_, hp, hs, hn, _⟩ := encode_prefixes r
+  simp only [classify, hs, hn, hp, recordClass, magicOf_encode, kindLine_encode, ↓reduceIte,
+    parse_encode hv, Bool.false_eq_true]
+
+/-- What `recordClass` can return. -/
+theorem recordClass_cases (b : Bytes) :
+    recordClass b = .malformedRecord ∨ recordClass b = .unknownRecordVersion ∨
+      (∃ k, recordClass b = .unknownRecordKind k) ∨
+      ∃ r, recordClass b = .record r ∧ parse b = some r := by
+  unfold recordClass
+  split
+  · exact Or.inl rfl
+  · exact Or.inr (Or.inl rfl)
+  · split
+    · exact Or.inl rfl
+    · split
+      · split
+        · next r hp => exact Or.inr (Or.inr (Or.inr ⟨r, rfl, hp⟩))
+        · exact Or.inl rfl
+      · next k _ _ => exact Or.inr (Or.inr (Or.inl ⟨k, rfl⟩))
 
 /-- **`classify` yields `record r` exactly for the bytes that parse as `r`.** -/
 theorem classify_record_iff {b : Bytes} {r : Record} :
@@ -717,15 +783,11 @@ theorem classify_record_iff {b : Bytes} {r : Record} :
     · split at h
       · cases h
       · split at h
-        · split at h
+        · rcases recordClass_cases b with e | e | ⟨_, e⟩ | ⟨r', e, hp⟩ <;> rw [e] at h
           · cases h
-          · split at h
-            · cases h
-            · split at h
-              · split at h
-                · next r' hp => simp only [EntryClass.record.injEq] at h; rw [← h]; exact hp
-                · cases h
-              · cases h
+          · cases h
+          · cases h
+          · simp only [EntryClass.record.injEq] at h; rw [← h]; exact hp
         · cases h
   · intro h
     rw [← parse_canonical h]
@@ -741,13 +803,8 @@ theorem classify_sealRecord_iff {b : Bytes} :
     · split at h
       · cases h
       · split at h
-        · split at h
-          · cases h
-          · split at h
-            · cases h
-            · split at h
-              · split at h <;> cases h
-              · cases h
+        · rcases recordClass_cases b with e | e | ⟨_, e⟩ | ⟨_, e, _⟩ <;> rw [e] at h <;>
+            cases h
         · cases h
   · intro h; simp only [h, ↓reduceIte]
 
@@ -761,13 +818,8 @@ theorem classify_sealNudge_iff {b : Bytes} :
     · split at h
       · assumption
       · split at h
-        · split at h
-          · cases h
-          · split at h
-            · cases h
-            · split at h
-              · split at h <;> cases h
-              · cases h
+        · rcases recordClass_cases b with e | e | ⟨_, e⟩ | ⟨_, e, _⟩ <;> rw [e] at h <;>
+            cases h
         · cases h
   · intro h
     have : startsWith SEAL_RECORD_PREFIX b = false := by
@@ -804,7 +856,10 @@ def headOf (b : Bytes) : Records.Head :=
   if startsWith SEAL_RECORD_PREFIX b then .sealRecord
   else if startsWith SEAL_NUDGE_PREFIX b then .sealNudge
   else if startsWith RECORD_PREFIX b then
-    (if startsWith RECORD_MAGIC b then .recV1 else .recOther)
+    (match magicOf b with
+     | .v1 _ => .recV1
+     | .other => .recOther
+     | .bad => .recBadVersion)
   else if headIs (fun x => decide (x = 2) || decide (x = 3)) b then .genesisFmt
   else .opaque
 
@@ -812,12 +867,12 @@ def headOf (b : Bytes) : Records.Head :=
 and whether the kind is known (`assessment-commitment/1`, or `"unknown"`, which is no valid kind
 name: `Records.classify` reads only these two facts). -/
 def kindAbs (b : Bytes) : Option String :=
-  match strip RECORD_MAGIC b with
-  | none => none
-  | some rest =>
+  match magicOf b with
+  | .v1 rest =>
     match kindLine rest with
     | none => none
     | some k => some (if k = AC_KIND then "assessment-commitment/1" else "unknown")
+  | _ => none
 
 /-- An entry's abstraction (`records.qnt`'s `Entry`); the writer and context the route checks are
 `recordRoute`'s, on bytes. -/
@@ -844,7 +899,7 @@ def toClass : EntryClass → Records.Class
 abstraction, are about what `classify` returns on the log's bytes. -/
 theorem classify_abstract (b : Bytes) :
     toClass (classify b) = Records.classify acCfg (abstractOf b) := by
-  unfold classify abstractOf headOf kindAbs
+  unfold classify abstractOf headOf kindAbs recordClass
   by_cases h1 : startsWith SEAL_RECORD_PREFIX b = true
   · simp only [h1, ↓reduceIte, toClass, Records.classify]
   · simp only [h1, Bool.false_eq_true, ↓reduceIte]
@@ -853,23 +908,20 @@ theorem classify_abstract (b : Bytes) :
     · simp only [h2, Bool.false_eq_true, ↓reduceIte]
       by_cases h3 : startsWith RECORD_PREFIX b = true
       · simp only [h3, ↓reduceIte]
-        cases hs : strip RECORD_MAGIC b with
-        | none =>
-          have : startsWith RECORD_MAGIC b = false := by simp only [startsWith, hs, Option.isSome_none]
-          simp only [this, Bool.false_eq_true, ↓reduceIte, toClass, Records.classify]
-        | some rest =>
-          have : startsWith RECORD_MAGIC b = true := by simp only [startsWith, hs, Option.isSome_some]
-          simp only [this, ↓reduceIte]
+        cases magicOf b with
+        | bad => simp only [toClass, Records.classify]
+        | other => simp only [toClass, Records.classify]
+        | v1 rest =>
           cases hk : kindLine rest with
-          | none => simp only [toClass, Records.classify]
+          | none => simp only [hk, toClass, Records.classify]
           | some k =>
             by_cases hac : k = AC_KIND
-            · simp only [hac, ↓reduceIte, Records.classify, acCfg, decide_true]
+            · simp only [hk, hac, ↓reduceIte, Records.classify, acCfg, decide_true]
               cases hp : parse b with
               | none => simp only [toClass, Option.isSome_none, Bool.false_eq_true, ↓reduceIte]
               | some r => simp only [toClass, Option.isSome_some, ↓reduceIte]
             · have hne : decide ("unknown" = "assessment-commitment/1") = false := by decide
-              simp only [hac, ↓reduceIte, Records.classify, acCfg, hne, toClass,
+              simp only [hk, hac, ↓reduceIte, Records.classify, acCfg, hne, toClass,
                 Bool.false_eq_true]
       · simp only [h3, Bool.false_eq_true, ↓reduceIte]
         split <;> simp only [toClass, Records.classify]
@@ -884,7 +936,7 @@ def entryRoute (b : Bytes) : Bool :=
 theorem entryRoute_iff (b : Bytes) : entryRoute b = !Records.reserved (headOf b) := by
   unfold entryRoute headOf
   cases startsWith SEAL_RECORD_PREFIX b <;> cases startsWith SEAL_NUDGE_PREFIX b <;>
-    cases startsWith RECORD_PREFIX b <;> cases startsWith RECORD_MAGIC b <;>
+    cases startsWith RECORD_PREFIX b <;> cases magicOf b <;>
     cases headIs (fun x => decide (x = 2) || decide (x = 3)) b <;> rfl
 
 /-- `/add-record`'s check on bytes, for writer `w` (authenticated by its token): the entry parses
@@ -913,7 +965,9 @@ theorem recordRoute_sound {allowed : Bytes → Bytes → Bool} {w b : Bytes}
     have hrec : startsWith RECORD_PREFIX b = true := by
       rw [← hb]; exact (encode_prefixes r).2.1
     refine ⟨r, hp, hv, h.1, h.2, classify_record_iff.2 hp, ?_, ?_⟩
-    · simp only [headOf, hs, hn, hrec, hm, Bool.false_eq_true, ↓reduceIte]
+    · rw [← hb] at hrec ⊢
+      simp only [headOf, (encode_prefixes r).2.2.1, (encode_prefixes r).2.2.2.1, hrec,
+        magicOf_encode, Bool.false_eq_true, ↓reduceIte]
     · simp only [abstractOf, hp, Option.isSome_some]
   · cases h
 

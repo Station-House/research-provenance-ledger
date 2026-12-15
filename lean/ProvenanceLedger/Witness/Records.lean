@@ -115,6 +115,8 @@ theorem opaqueReach : Reachable openCfg opaqueSt := reach_run .init (by decide)
 #guard !decide (Enabled closedCfg startedSt
   (.addRecord (.writer "platform") { recA with head := .recOther } false))
 #guard !decide (Enabled closedCfg startedSt
+  (.addRecord (.writer "platform") { recA with head := .recBadVersion } false))
+#guard !decide (Enabled closedCfg startedSt
   (.addRecord (.writer "lab") { recB with kind := some FUTURE } false))
 #guard !decide (Enabled closedCfg startedSt
   (.addRecord (.writer "platform") { recA with kind := none } false))
@@ -130,6 +132,8 @@ theorem opaqueReach : Reachable openCfg opaqueSt := reach_run .init (by decide)
 -- `records_open`
 #guard !decide (Enabled openCfg startedSt (.addEntry .submit recA true))
 #guard !decide (Enabled openCfg startedSt (.addEntry .submit { recA with head := .recOther } true))
+#guard !decide (Enabled openCfg startedSt
+  (.addEntry .submit { recA with head := .recBadVersion } true))
 #guard !decide (Enabled openCfg startedSt (.addEntry .submit { opaqueE with head := .sealRecord } true))
 #guard !decide (Enabled openCfg startedSt (.addEntry .submit { opaqueE with head := .sealNudge } true))
 #guard !decide (Enabled openCfg startedSt (.addRecord .submit recA true))

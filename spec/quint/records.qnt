@@ -28,8 +28,10 @@
 // **The abstraction of an entry.** An entry is its byte string; the model keeps only what the
 // routes and the readers distinguish (the record format, `crates/rpl-tlog`'s `record` module and
 // SPEC §9: how readers classify an entry): its `head`, which byte prefix it starts with
-// (`GenesisFmt`: first byte `0x02` or `0x03`; `RecV1`: `rpl-record/v1\n`; `RecOther`: `rpl-record/` but not `rpl-record/v1\n`; `SealRec`:
-// `rpl-seal-record/`; `SealNudge`: `rpl-seal-nudge/`; `Opaque`: anything else), the record fields
+// (`GenesisFmt`: first byte `0x02` or `0x03`; `RecV1`: the first line is `rpl-record/v1`;
+// `RecOther`: the first line is `rpl-record/v<N>`, `N` a canonical version other than 1;
+// `RecBadVersion`: `rpl-record/` with any other first line; `SealRec`: `rpl-seal-record/`;
+// `SealNudge`: `rpl-seal-nudge/`; `Opaque`: anything else), the record fields
 // the route checks (`writer`, `kind`, `context`; the kind `"!malformed"` stands for an entry
 // whose kind line isn't well-formed), and `wf`, whether the whole entry parses as a record of its
 // kind. That these heads are disjoint, that an encoded record has head `RecV1`, and that
@@ -62,7 +64,7 @@ module recordsCore {
   pure val CONTEXTS = Set("ctx-a", "ctx-b")
   pure val MAX_LEN = 6
 
-  type Head = GenesisFmt | RecV1 | RecOther | SealRec | SealNudge | Opaque
+  type Head = GenesisFmt | RecV1 | RecOther | RecBadVersion | SealRec | SealNudge | Opaque
   type Entry = { head: Head, writer: str, kind: str, context: str, wf: bool }
   type Route = RStart | RAddEntry | RAddRecord | RSeal | RNudge
   type Cred = NoCred | SubmitTok | SealTok | WriterTok(str)
@@ -71,7 +73,7 @@ module recordsCore {
   type Class = CGenesis | CSealRecord | CSealNudge | CRecord | CUnknownVersion | CUnknownKind
              | CMalformed | COther
 
-  pure val HEADS = Set(GenesisFmt, RecV1, RecOther, SealRec, SealNudge, Opaque)
+  pure val HEADS = Set(GenesisFmt, RecV1, RecOther, RecBadVersion, SealRec, SealNudge, Opaque)
   pure val ENTRIES: Set[Entry] =
     tuples(HEADS, NAMES, KINDS, CONTEXTS, Set(true, false))
       .map(t => { head: t._1, writer: t._2, kind: t._3, context: t._4, wf: t._5 })
@@ -83,7 +85,7 @@ module recordsCore {
   pure val GENESIS_LEAF: Leaf = { entry: GENESIS_ENTRY, route: RStart, auth: "", adv: false }
 
   // starts with `rpl-record/` (`is_record_entry`)
-  pure def isRecordPrefix(h: Head): bool = h == RecV1 or h == RecOther
+  pure def isRecordPrefix(h: Head): bool = h == RecV1 or h == RecOther or h == RecBadVersion
   // the prefixes `/add-entry` refuses
   pure def reserved(h: Head): bool = isRecordPrefix(h) or h == SealRec or h == SealNudge
 
@@ -98,6 +100,7 @@ module recordsCore {
     | SealRec => CSealRecord
     | SealNudge => CSealNudge
     | RecOther => CUnknownVersion
+    | RecBadVersion => CMalformed
     | RecV1 =>
       if (e.kind == MALFORMED_KIND) CMalformed
       else if (not(KNOWN_KINDS.contains(e.kind))) CUnknownKind
@@ -277,6 +280,8 @@ module records_closed {
     .then(addRecord(WriterTok("platform"), { ...REC_A, wf: false }, false).fail())
   run otherVersionTest = init.then(start)
     .then(addRecord(WriterTok("platform"), { ...REC_A, head: RecOther }, false).fail())
+  run badVersionTest = init.then(start)
+    .then(addRecord(WriterTok("platform"), { ...REC_A, head: RecBadVersion }, false).fail())
   run unknownKindTest = init.then(start)
     .then(addRecord(WriterTok("lab"), { ...REC_B, kind: FUTURE }, false).fail())
   run malformedKindTest = init.then(start)
@@ -316,6 +321,8 @@ module records_open {
   run addEntryRecordTest = init.then(start).then(addEntry(SubmitTok, REC_A, true).fail())
   run addEntryOtherVersionTest = init.then(start)
     .then(addEntry(SubmitTok, { ...REC_A, head: RecOther }, true).fail())
+  run addEntryBadVersionTest = init.then(start)
+    .then(addEntry(SubmitTok, { ...REC_A, head: RecBadVersion }, true).fail())
   run addEntrySealTest = init.then(start)
     .then(addEntry(SubmitTok, { ...OPAQUE, head: SealRec }, true).fail())
   run addEntryNudgeTest = init.then(start)

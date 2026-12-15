@@ -8,10 +8,11 @@ Every hypothesis is needed (`drop_`), and every theorem's hypotheses hold togeth
 the other witness modules. And the grammar's refusals, each kernel-checked on the example entry
 with one defect: two spaces, uppercase hex, a leading zero in a version, `\r`, a missing final
 newline, trailing bytes, reordered, duplicate and missing lines, a non-ASCII byte, an empty value,
-an uppercase or overlong writer, a short commitment, bad context segments, another tier: each is
-refused by `parse` and classified as a malformed record (or, for a `\r` after the magic, as a
-record of an unknown version: `rejects_crlf_magic`). An unknown kind and an unknown version are
-skipped, not malformed. A hypothetical prefix `rpl-seal` would break the prefixes' disjointness
+an uppercase or overlong writer, a short commitment, bad context segments, another tier, a first
+line that isn't a canonical version line (`rpl-record/v1\r`, `rpl-record/v01`, a bare
+`rpl-record/`): each is refused by `parse` and classified as a malformed record. A well-formed
+kind line naming an unknown kind, and a canonical version other than 1, are skipped, not
+malformed. A hypothetical prefix `rpl-seal` would break the prefixes' disjointness
 (`hypothetical_rpl_seal`).
 
 `bytes!"…"` writes a string literal's UTF-8 as a byte-list literal at elaboration time, so the
@@ -71,10 +72,17 @@ theorem rejects_kind_leading_zero :
 theorem rejects_version_leading_zero :
     Refused (withLine 6 bytes!"commitment-version 01") := by decide +kernel
 theorem rejects_crlf : Refused (withLine 3 bytes!"writer platform\r") := by decide +kernel
-/-- A `\r` after the magic: the entry doesn't start with `rpl-record/v1\n`, so it reads as a
-record of an unknown version (skipped), not as a malformed one. -/
-theorem rejects_crlf_magic : parse (withLine 0 bytes!"rpl-record/v1\r") = none ∧
-    classify (withLine 0 bytes!"rpl-record/v1\r") = .unknownRecordVersion := by decide +kernel
+/-- Must fail: a `\r` after the magic (`rpl-record/v1\r\n`) is a malformed first line, not
+another version. -/
+theorem rejects_crlf_magic : Refused (withLine 0 bytes!"rpl-record/v1\r") := by decide +kernel
+/-- Must fail: a leading zero in the record version (`rpl-record/v01\n`). -/
+theorem rejects_magic_leading_zero : Refused (withLine 0 bytes!"rpl-record/v01") := by
+  decide +kernel
+/-- Must fail: other malformed first lines (no `v`, an empty version, ten digits, no newline). -/
+theorem rejects_bad_magic :
+    Refused (withLine 0 bytes!"rpl-record/x1") ∧ Refused (withLine 0 bytes!"rpl-record/v") ∧
+    Refused (withLine 0 bytes!"rpl-record/v1000000000") ∧ Refused bytes!"rpl-record/v2" ∧
+    Refused bytes!"rpl-record/" := by decide +kernel
 theorem rejects_no_final_newline : Refused example_bytes.dropLast := by decide +kernel
 theorem rejects_trailing_bytes : Refused (example_bytes ++ bytes!"x") := by decide +kernel
 theorem rejects_trailing_line : Refused (example_bytes ++ bytes!"extra x\n") := by decide +kernel
@@ -118,9 +126,10 @@ theorem length_edges :
 theorem unknown_kind :
     classify (withLine 1 bytes!"kind future-kind/1") = .unknownRecordKind bytes!"future-kind/1" := by
   decide +kernel
-theorem unknown_version : classify (withLine 0 bytes!"rpl-record/v2") = .unknownRecordVersion := by
-  decide +kernel
-theorem bare_record_prefix : classify bytes!"rpl-record/" = .unknownRecordVersion := by
+/-- Another canonical version, with any body (even none), is skipped: up to nine digits. -/
+theorem unknown_version : classify (withLine 0 bytes!"rpl-record/v2") = .unknownRecordVersion ∧
+    classify bytes!"rpl-record/v999999999\n" = .unknownRecordVersion ∧
+    classify bytes!"rpl-record/v10\nanything" = .unknownRecordVersion := by
   decide +kernel
 theorem seal_record_class : classify bytes!"rpl-seal-record/v1\nx\n" = .sealRecord := by
   decide +kernel
@@ -141,7 +150,8 @@ theorem hypothetical_rpl_seal : startsWith RPL_SEAL SEAL_RECORD_PREFIX = true �
   refine ⟨by decide, by decide, fun h => h SEAL_RECORD_PREFIX ⟨by decide, by decide⟩⟩
 
 /-- `startsWith_disjoint` on a seal record and on a record. -/
-theorem startsWith_disjoint.wit : startsWith SEAL_RECORD_PREFIX bytes!"rpl-seal-record/v1\n" = true ∧
+theorem startsWith_disjoint.wit :
+    startsWith SEAL_RECORD_PREFIX bytes!"rpl-seal-record/v1\n" = true ∧
     startsWith RECORD_PREFIX example_bytes = true :=
   ⟨by decide, by decide +kernel⟩
 

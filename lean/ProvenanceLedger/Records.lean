@@ -59,12 +59,15 @@ namespace ProvenanceLedger.Records
 /-! ## Entries -/
 
 /-- Which byte prefix an entry starts with (`records.qnt`'s `Head`): `genesisFmt`, the first byte
-`0x02` or `0x03`; `recV1`, `rpl-record/v1\n`; `recOther`, `rpl-record/` but not `rpl-record/v1\n`;
-`sealRecord`, `rpl-seal-record/`; `sealNudge`, `rpl-seal-nudge/`; `opaque`, anything else. -/
+`0x02` or `0x03`; `recV1`, the first line `rpl-record/v1`; `recOther`, the first line
+`rpl-record/v<N>` with `N` a canonical version other than 1; `recBadVersion`, `rpl-record/` with any
+other first line; `sealRecord`, `rpl-seal-record/`; `sealNudge`, `rpl-seal-nudge/`; `opaque`,
+anything else. -/
 inductive Head
   | genesisFmt
   | recV1
   | recOther
+  | recBadVersion
   | sealRecord
   | sealNudge
   | opaque
@@ -137,12 +140,12 @@ def genesisLeaf : Leaf := ⟨genesisEntry, .start, "", false⟩
 
 /-- Starts with `rpl-record/` (`is_record_entry`). -/
 def isRecordPrefix : Head → Bool
-  | .recV1 | .recOther => true
+  | .recV1 | .recOther | .recBadVersion => true
   | _ => false
 
 /-- The prefixes `/add-entry` refuses. -/
 def reserved : Head → Bool
-  | .recV1 | .recOther | .sealRecord | .sealNudge => true
+  | .recV1 | .recOther | .recBadVersion | .sealRecord | .sealNudge => true
   | _ => false
 
 /-- A kind this build knows and writer `w` may write. -/
@@ -161,6 +164,7 @@ def classify (cfg : Config) (e : Entry) : Class :=
   | .sealRecord => .sealRecord
   | .sealNudge => .sealNudge
   | .recOther => .unknownVersion
+  | .recBadVersion => .malformed
   | .recV1 =>
     match e.kind with
     | none => .malformed

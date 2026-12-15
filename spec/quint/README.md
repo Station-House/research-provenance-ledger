@@ -168,7 +168,7 @@ and context `ctx-b`), and the adversary may also name an unconfigured writer (`e
 
 | Item | How `records.qnt` and `Records.lean` handle it |
 |---|---|
-| Entries | Abstracted to the byte prefix they start with (`Head`), the record fields `/add-record` checks, and whether the whole entry parses (`wf`). That the prefixes are disjoint, that an encoded record has head `RecV1` and parses back, and that byte-level `classify` is the model's `classify` of the abstraction, is O29 (`RecordFormat.lean`: `startsWith_disjoint`, `encode_prefixes`, `parse_encode`, `classify_abstract`), as is that `/add-entry`'s byte-level refusal is the model's `reserved` (`entryRoute_iff`) and that what `/add-record` accepts on bytes is the model's `recordOk` (`recordRoute_sound`). |
+| Entries | Abstracted to the byte prefix they start with (`Head`; for `rpl-record/`, its first line: `rpl-record/v1`, another canonical version `rpl-record/v<N>`, read as an unknown version, or anything else, read as malformed), the record fields `/add-record` checks, and whether the whole entry parses (`wf`). That the prefixes are disjoint, that an encoded record has head `RecV1` and parses back, and that byte-level `classify` is the model's `classify` of the abstraction, is O29 (`RecordFormat.lean`: `startsWith_disjoint`, `encode_prefixes`, `parse_encode`, `classify_abstract`), as is that `/add-entry`'s byte-level refusal is the model's `reserved` (`entryRoute_iff`) and that what `/add-record` accepts on bytes is the model's `recordOk` (`recordRoute_sound`). |
 | Tokens | Bearer tokens are unforgeable: a party presents only the tokens it holds. `SEAL_TOKEN` never leaks (if it did, the seal routes would be the adversary's: out of model). `SUBMIT_TOKEN` is the adversary's whenever set. A route fails closed with its secret unset. |
 | Genesis | Leaf 0 is the operator-pinned genesis (§7.8), appended once, before any other entry; readers handle leaf 0 by index. That its bytes verify as the pinned genesis is §7.8's, not modelled here. |
 | Seal records and nudges | Built by their routes; their contents (the seal floor, tokens, the one-at-a-time gate, D57, D59, D60) only refuse more requests and are not modelled. The seal scan's validity checks and counting are `rpl-tlog`'s (§7.2); this model shows only which entries it reads. |
@@ -191,10 +191,10 @@ quint run --main=records_closed --invariant=wit_leakedRecord --max-samples=20000
 | Command | Result |
 |---|---|
 | `quint typecheck records.qnt` | ok |
-| `quint test --main=records_closed records.qnt` | 17 passing: `productionTest`, `leakTest`, and 15 refusals (`leakOtherWriterTest`, `leakForgedWriterTest`, `leakOtherContextTest`, `malformedTest`, `otherVersionTest`, `unknownKindTest`, `malformedKindTest`, `recordRouteSealTest`, `submitUnsetTest`, `writerTokSealTest`, `writerTokNudgeTest`, `sealTokRecordTest`, `noCredSealTest`, `startOnceTest`, `genesisFirstTest`) |
-| `quint test --main=records_open records.qnt` | 9 passing: `opaqueTest`, and 8 refusals (`addEntryRecordTest`, `addEntryOtherVersionTest`, `addEntrySealTest`, `addEntryNudgeTest`, `submitRecordTest`, `submitSealTest`, `writerTokEntryTest`, `noCredEntryTest`) |
-| `quint run --main=records_closed --invariant=inv --max-samples=1000000 --max-steps=12 records.qnt` | no violation (seed `0x254cb9b85fa9286e`) |
-| `quint run --main=records_open --invariant=inv --max-samples=1000000 --max-steps=12 records.qnt` | no violation (seed `0x2400b3242dc6c0bc`) |
+| `quint test --main=records_closed records.qnt` | 18 passing: `productionTest`, `leakTest`, and 16 refusals (`leakOtherWriterTest`, `leakForgedWriterTest`, `leakOtherContextTest`, `malformedTest`, `otherVersionTest`, `badVersionTest`, `unknownKindTest`, `malformedKindTest`, `recordRouteSealTest`, `submitUnsetTest`, `writerTokSealTest`, `writerTokNudgeTest`, `sealTokRecordTest`, `noCredSealTest`, `startOnceTest`, `genesisFirstTest`) |
+| `quint test --main=records_open records.qnt` | 10 passing: `opaqueTest`, and 9 refusals (`addEntryRecordTest`, `addEntryOtherVersionTest`, `addEntryBadVersionTest`, `addEntrySealTest`, `addEntryNudgeTest`, `submitRecordTest`, `submitSealTest`, `writerTokEntryTest`, `noCredEntryTest`) |
+| `quint run --main=records_closed --invariant=inv --max-samples=1000000 --max-steps=12 records.qnt` | no violation (seed `0xb042d4dbd87837a9`) |
+| `quint run --main=records_open --invariant=inv --max-samples=1000000 --max-steps=12 records.qnt` | no violation (seed `0x9789d777ea64d573`) |
 
 Every action appends one leaf, so a trace reaches the 6-leaf bound (`MAX_LEN`) in 6 steps; 12 is
 a margin. Each refusal test ends in `.fail()`, which fails when the action is enabled
@@ -214,7 +214,7 @@ replay). All fourteen are violated; `wit_opaque` and `wit_genesisLookalike` hold
 | `records_closed` | `wit_sealAfterRecord` | the seal scan passes over a record to a seal record | `0x33970fa445cac4f1` | violated |
 | `records_open` | `wit_record` | a record | `0x9f9a00d7f70e9044` | violated |
 | `records_open` | `wit_leakedRecord` | the adversary appends a record with the leaked token | `0x2f6f9a80268be5d0` | violated |
-| `records_open` | `wit_twoWriters` | records of both writers | `0xca99ad9f835591c7` | violated |
+| `records_open` | `wit_twoWriters` | records of both writers | `0x6cf1849fae5aaa6d` | violated |
 | `records_open` | `wit_seal` | a seal record | `0x4fc8c0db13befe41` | violated |
 | `records_open` | `wit_nudge` | a seal nudge | `0x165ce9d190ffb2b7` | violated |
 | `records_open` | `wit_sealAfterRecord` | the seal scan passes over a record | `0xbcd42a44ed5d9ac2` | violated |
@@ -229,7 +229,8 @@ without the prefix refusal, refusing only `rpl-record/`, or with `rpl-record/` n
 `SEAL_TOKEN` gate; the start without its empty-log guard; `/add-record` on an unstarted log,
 without the writer check, authenticating the entry's claimed writer instead of the token's,
 without the well-formedness check, without the known-kind check, or without the head check
-(`records_closed`): 12 faults, 12 violations.
+(`records_closed`); and a malformed first line not counted as `rpl-record/` (`records_open`):
+13 faults, 13 violations.
 
 ## Follow-up obligations
 
