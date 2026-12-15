@@ -26,9 +26,9 @@
 // writer).
 //
 // **The abstraction of an entry.** An entry is its byte string; the model keeps only what the
-// routes and the readers distinguish (the record format, `crates/rpl-tlog`'s `record`
-// module and SPEC §9: "how readers classify an entry"): its `head`, which byte prefix it starts with (`GenesisFmt`: first byte `0x02` or `0x03`;
-// `RecV1`: `rpl-record/v1\n`; `RecOther`: `rpl-record/` but not `rpl-record/v1\n`; `SealRec`:
+// routes and the readers distinguish (the record format, `crates/rpl-tlog`'s `record` module and
+// SPEC §9: how readers classify an entry): its `head`, which byte prefix it starts with
+// (`GenesisFmt`: first byte `0x02` or `0x03`; `RecV1`: `rpl-record/v1\n`; `RecOther`: `rpl-record/` but not `rpl-record/v1\n`; `SealRec`:
 // `rpl-seal-record/`; `SealNudge`: `rpl-seal-nudge/`; `Opaque`: anything else), the record fields
 // the route checks (`writer`, `kind`, `context`; the kind `"!malformed"` stands for an entry
 // whose kind line isn't well-formed), and `wf`, whether the whole entry parses as a record of its
@@ -183,7 +183,8 @@ module recordsCore {
   // and a context in that writer's allowlists; and `/add-record` appends nothing else
   val inv_records = log.indices().forall(i =>
     (isRecordPrefix(log[i].entry.head) implies
-      (log[i].route == RAddRecord and WRITERS.contains(log[i].auth) and recordOk(log[i].auth, log[i].entry))) and
+      (log[i].route == RAddRecord and WRITERS.contains(log[i].auth) and
+       recordOk(log[i].auth, log[i].entry))) and
     (log[i].route == RAddRecord implies isRecordPrefix(log[i].entry.head)))
 
   // a leaked token adds only records of its own writer: every record the adversary appended
@@ -220,7 +221,8 @@ module recordsCore {
   val wit_leakedRecord = not(log.indices().exists(i => log[i].route == RAddRecord and log[i].adv))
   // records of two writers, each in its own context
   val wit_twoWriters = not(log.indices().exists(i => log.indices().exists(j =>
-    readAt(i) == CRecord and readAt(j) == CRecord and log[i].auth == "platform" and log[j].auth == "lab")))
+    readAt(i) == CRecord and readAt(j) == CRecord and log[i].auth == "platform" and
+    log[j].auth == "lab")))
   // a seal record, and a seal nudge
   val wit_seal = not(log.indices().exists(i => log[i].route == RSeal))
   val wit_nudge = not(log.indices().exists(i => log[i].route == RNudge))

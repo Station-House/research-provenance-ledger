@@ -279,7 +279,8 @@ def inv_reader (cfg : Config) (s : State) : Prop :=
 /-- `inv_sealScan`. -/
 def inv_sealScan (cfg : Config) (s : State) : Prop :=
   ∀ i (h : i < s.log.length),
-    (scanned cfg s i → s.log[i].route = .sealReq) ∧ (s.log[i].route = .addRecord → ¬ scanned cfg s i)
+    (scanned cfg s i → s.log[i].route = .sealReq) ∧
+      (s.log[i].route = .addRecord → ¬ scanned cfg s i)
 
 /-- `inv_submitUnset`. -/
 def inv_submitUnset (cfg : Config) (s : State) : Prop :=

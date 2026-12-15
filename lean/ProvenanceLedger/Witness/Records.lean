@@ -185,7 +185,8 @@ theorem Admitted.record.drop_hp : ¬ weaken% Admitted.record hp := by
   revert this; decide
 
 theorem Admitted.addRecord.wit : closedCfg.writers "platform" = true ∧
-    recordOk closedCfg "platform" recA = true ∧ (false = true → closedCfg.leaked "platform" = true) :=
+    recordOk closedCfg "platform" recA = true ∧
+    (false = true → closedCfg.leaked "platform" = true) :=
   Admitted.addRecord (l := recLeafA) (by decide) rfl
 
 theorem Admitted.addRecord.drop_h : ¬ weaken% Admitted.addRecord h := by
@@ -294,7 +295,8 @@ theorem start_only_leaf0.drop_hr : ¬ weaken% start_only_leaf0 hr := by
   revert this; decide
 
 theorem admitted_or_genesis.wit :
-    (3 = 0 ∧ productionSt.log[3] = genesisLeaf) ∨ (0 < 3 ∧ Admitted closedCfg productionSt.log[3]) :=
+    (3 = 0 ∧ productionSt.log[3] = genesisLeaf) ∨
+      (0 < 3 ∧ Admitted closedCfg productionSt.log[3]) :=
   admitted_or_genesis productionReach (by decide)
 
 theorem admitted_or_genesis.drop_h : ¬ weaken% admitted_or_genesis h := by
