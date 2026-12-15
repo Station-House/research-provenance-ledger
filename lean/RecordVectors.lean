@@ -13,7 +13,13 @@ For every vector it checks that
 - `parse` of the entry gives back the record, and `classify` reads it as that record.
 
 So the Rust encoder and the Lean model agree byte for byte on every vector, and the Lean parser
-and classifier accept what the Rust wrote. The file's `leaf_hash` (`SHA-256(0x00 ‖ entry)`) is
+and classifier accept what the Rust wrote.
+
+`lake exe record-vectors --check-classify <file>` checks
+`crates/rpl-tlog/tests/vectors/record-classify-v1.txt` (vectors `vector`, `entry` (hex),
+`class`: `record`, `unknown-version`, `unknown-kind`, `malformed`, `seal-record`, `seal-nudge`
+or `other`, as `rpl_tlog::record::classify` gives them for an entry other than leaf 0): the Lean
+`classify` gives every entry the same class, and every `record` entry re-encodes to itself. The file's `leaf_hash` (`SHA-256(0x00 ‖ entry)`) is
 not checked here (Lean core has no SHA-256); the Rust test checks it. Lines starting with `#`
 are comments; a vector is a block of `key: value` lines starting with `vector: <name>`, with the
 keys `writer`, `context`, `incident`, `commitment` (hex), `entry` (hex) and `leaf_hash` (hex).
@@ -87,27 +93,55 @@ def check (v : Vector) : Except String String := do
     throw s!"vector {v.name}: the Lean classify doesn't read the entry as the record"
   return v.name
 
+/-- The class's name in the classification vectors. -/
+def className : EntryClass → String
+  | .record _ => "record"
+  | .unknownRecordVersion => "unknown-version"
+  | .unknownRecordKind _ => "unknown-kind"
+  | .malformedRecord => "malformed"
+  | .sealRecord => "seal-record"
+  | .sealNudge => "seal-nudge"
+  | .other => "other"
+
+/-- Checks one classification vector; its name, or an error. -/
+def checkClass (v : Vector) : Except String String := do
+  let entry ← unhex (← get v "entry")
+  let want ← get v "class"
+  unless ["record", "unknown-version", "unknown-kind", "malformed", "seal-record", "seal-nudge",
+      "other"].contains want do
+    throw s!"vector {v.name}: unknown class {want}"
+  let got := classify entry
+  unless className got == want do
+    throw s!"vector {v.name}: rpl-tlog says {want}, the Lean classify {className got}"
+  if let .record r := got then
+    unless encode r == entry do throw s!"vector {v.name}: the record doesn't re-encode to itself"
+  return v.name
+
+/-- Runs `check` over a file's vectors. -/
+def run (path : String) (check : Vector → Except String String) : IO UInt32 := do
+  let contents ← IO.FS.readFile path
+  match parseFile contents with
+  | .error e => IO.eprintln s!"{path}: {e}"; return 1
+  | .ok vs =>
+    if vs.isEmpty then
+      IO.eprintln s!"{path}: no vectors"
+      return 1
+    let mut bad := false
+    for v in vs do
+      match check v with
+      | .ok n => IO.println s!"ok: {n}"
+      | .error e => IO.eprintln s!"FAIL: {e}"; bad := true
+    if bad then return 1
+    IO.println s!"{path}: {vs.length} vectors agree with the Lean model"
+    return 0
+
 end RecordVectors
 
 open RecordVectors in
 def main (args : List String) : IO UInt32 := do
   match args with
-  | ["--check", path] =>
-    let contents ← IO.FS.readFile path
-    match parseFile contents with
-    | .error e => IO.eprintln s!"{path}: {e}"; return 1
-    | .ok vs =>
-      if vs.isEmpty then
-        IO.eprintln s!"{path}: no vectors"
-        return 1
-      let mut bad := false
-      for v in vs do
-        match check v with
-        | .ok n => IO.println s!"ok: {n}"
-        | .error e => IO.eprintln s!"FAIL: {e}"; bad := true
-      if bad then return 1
-      IO.println s!"{path}: {vs.length} vectors agree with the Lean model"
-      return 0
+  | ["--check", path] => run path check
+  | ["--check-classify", path] => run path checkClass
   | _ =>
-    IO.eprintln "usage: record-vectors --check <file>"
+    IO.eprintln "usage: record-vectors (--check | --check-classify) <file>"
     return 2
