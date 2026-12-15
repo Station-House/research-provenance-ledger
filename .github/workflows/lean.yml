@@ -34,3 +34,7 @@ jobs:
         run: cd lean && lake exe merkle-vectors --check ../crates/rpl-tlog/tests/vectors/merkle.txt
       - name: Record vectors agree with the Lean record encoding (O29)
         run: cd lean && lake exe record-vectors --check ../crates/rpl-tlog/tests/vectors/record-v1.txt
+      - name: Record classification vectors agree with the Lean classify (O29)
+        run: |
+          cd lean && lake exe record-vectors --check-classify \
+            ../crates/rpl-tlog/tests/vectors/record-classify-v1.txt
