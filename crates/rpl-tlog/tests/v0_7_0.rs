@@ -904,8 +904,13 @@ fn vectors_path(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// The vector records: the example, a 100-character incident, a context with dots, and the
-/// longest record of the kind.
+/// The fixed public string whose SHA-256 is the production smoke-test record's commitment
+/// (docs/DEPLOY.md, "Deploying records to production").
+const SMOKE_TEST_STRING: &str =
+    "rpl-smoke-test: the production records deploy, rpl-log-worker 0.6.0";
+
+/// The vector records: the example, a 100-character incident, a context with dots, the longest
+/// record of the kind, and the production smoke-test record.
 fn vector_records() -> Vec<(&'static str, AssessmentCommitment)> {
     let digest = |s: &str| -> [u8; 32] { Sha256::digest(s.as_bytes()).into() };
     let incident = format!("{}0123456789", "abcdefghi-".repeat(9));
@@ -942,6 +947,16 @@ fn vector_records() -> Vec<(&'static str, AssessmentCommitment)> {
             )
             .unwrap(),
         ),
+        (
+            "production-smoke-test",
+            AssessmentCommitment::new(
+                "platform",
+                PILOT,
+                "rpl-smoke-test",
+                digest(SMOKE_TEST_STRING),
+            )
+            .unwrap(),
+        ),
     ]
 }
 
@@ -954,8 +969,12 @@ fn record_test_vectors() {
         "# rpl-tlog rpl-record/v1 record test vectors. See crates/rpl-tlog/src/record.rs.\n\
          # Hex unless named otherwise. Each vector: its fields, the canonical entry bytes, and\n\
          # the entry's tlog-tiles leaf hash, SHA-256(0x00 || entry). Kind\n\
-         # assessment-commitment/1, tier platform-recorded, commitment-version 1.\n",
+         # assessment-commitment/1, tier platform-recorded, commitment-version 1. The vector\n\
+         # production-smoke-test is docs/DEPLOY.md's smoke-test record: its commitment is\n\
+         # SHA-256 of the ASCII string (no newline)\n\
+         # \"rpl-smoke-test: the production records deploy, rpl-log-worker 0.6.0\".\n",
     );
+    assert!(file.contains(&format!("\"{SMOKE_TEST_STRING}\"")));
     for (name, r) in vector_records() {
         let entry = r.to_bytes();
         write!(
@@ -995,7 +1014,7 @@ fn record_test_vectors() {
         current.push((k.to_owned(), v.to_owned()));
     }
     vectors.push(current);
-    assert_eq!(vectors.len(), 4);
+    assert_eq!(vectors.len(), 5);
     for v in &vectors {
         let get = |k: &str| v.iter().find(|(n, _)| n == k).unwrap().1.clone();
         let entry = unhex(&get("entry"));

@@ -1649,7 +1649,7 @@ dependencies = [
 
 [[package]]
 name = "rpl-ops"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.4",
@@ -1662,7 +1662,7 @@ dependencies = [
 
 [[package]]
 name = "rpl-publisher"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64 0.22.1",
  "der",
@@ -1687,7 +1687,7 @@ dependencies = [
 
 [[package]]
 name = "rpl-publisher-worker"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "der",

@@ -27,14 +27,19 @@ line (`scan_state_verifier()`: now `rpl-tlog/0.7.0 rpl-tsa/0.1.2`), so a scan st
   `leaf_hash`, `kind`, `tier`, `writer`, `context`); `RecordError` (`#[non_exhaustive]`; its
   messages name fields, never a value from the entry other than an unknown kind); the grammars
   `valid_kind`, `valid_writer`, `valid_context` and `valid_incident`.
-- `classify(entry)` and `EntryClass`: for every entry but leaf 0 (the genesis, identified by its
-  index), `SealRecord` (`rpl-seal-record/`), `SealNudge` (`rpl-seal-nudge/`), `Record`,
-  `UnknownRecordVersion` and `UnknownRecordKind` (skipped, for forward compatibility),
-  `MalformedRecord` (an anomaly to report: only the sequencer's validated route appends records)
-  and `Other` (opaque). The three prefixes are pairwise disjoint and none starts with a genesis
-  format byte, checked at compile time.
-- `tests/vectors/record-v1.txt`: four vectors (the format's example, a 100-character incident, a
-  context with dots, the longest record), each with its entry bytes and leaf hash.
+- `classify(entry)` and `EntryClass` (`#[non_exhaustive]`, so later versions can add classes): for
+  every entry but leaf 0 (the genesis, identified by its index), `SealRecord` (`rpl-seal-record/`),
+  `SealNudge` (`rpl-seal-nudge/`), `Record`, `UnknownRecordVersion` and `UnknownRecordKind`
+  (skipped, for forward compatibility), `MalformedRecord` (an anomaly to report: only the
+  sequencer's validated route appends records) and `Other` (opaque). The three prefixes are pairwise
+  disjoint and none starts with a genesis format byte, checked at compile time.
+- `tests/vectors/record-v1.txt`: five vectors (the format's example, a 100-character incident, a
+  context with dots, the longest record, and docs/DEPLOY.md's production smoke-test record),
+  each with its entry bytes and leaf hash.
+- The example `open_receipt` (`cargo run -p rpl-tlog --example open_receipt -- <genesis>
+  <receipt> <entry>`): opens an entry's wire receipt under a genesis, checks it is that entry's,
+  and prints what the entry is (`classify`); the operator's check in docs/DEPLOY.md's records
+  deploy.
 - Tests (`tests/v0_7_0.rs`): every refusal class, the grammars, canonicity under every
   single-byte substitution, deletion and insertion of random valid records, the classification,
   the prefix facts, the vectors, and the seal scan with records of every class around and

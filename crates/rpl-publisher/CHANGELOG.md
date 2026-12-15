@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.3 (2026-12-14)
+
+Built on `rpl-tlog` 0.7.0 (records, `rpl-record/v1`). No change to this crate's code: the seal
+scan reads only seal records, so records are ordinary entries to it (sealed like any other, never
+counted, never an alarm), as the end-to-end test shows with records before and between seals.
+
+### Changed
+
+- **The saved scan state's verifier line changes** (`scan_state_verifier()`: `rpl-tlog/0.6.0
+  rpl-tsa/0.1.2` → `rpl-tlog/0.7.0 rpl-tsa/0.1.2`), so a scan state saved by a build on
+  `rpl-tlog` 0.6.0 isn't resumed by this one: `seal-once --state` scans from leaf 0 once, and a
+  deployed publisher Worker needs `bootstrap-worker-state` (with this version) before it is
+  redeployed on it (`rpl-publisher-worker`'s README, "A verifier upgrade").
+
 ## 0.2.2 (2026-12-10)
 
 ### Changed

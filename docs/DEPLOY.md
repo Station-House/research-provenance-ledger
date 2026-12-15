@@ -37,7 +37,7 @@ Everything else only reads (`curl`, `git clone`, the local CLIs, `get` and `list
 | Publisher Worker (cron `*/10 * * * *`) | `rpl-publisher-staging` | `rpl-publisher` |
 | Publisher state bucket (R2, private) | `rpl-publisher-state-staging` | `rpl-publisher-state` |
 | Checkpoint mirror (GitHub, branch `main`) | `Station-House/rpl-checkpoints-staging` | `Station-House/rpl-checkpoints` |
-| `SUBMIT_TOKEN` | set (smoke tests append entries) | **unset**: `POST /add-entry` fails closed; production appends no record entries yet |
+| `SUBMIT_TOKEN` | set (smoke tests append entries) | **unset**: `POST /add-entry` fails closed; records come only through `POST /add-record` ("Deploying records to production") |
 
 Both pin the same six timestamp authorities, with the same CA pins, `P_k_tsa = 3`, no witnesses
 and the timestamp-authority bootstrap. D61's values: `P_batch` 5 s (`p_batch_millis`),
@@ -819,6 +819,216 @@ key and the integrations are the CTO's.
    the publisher's runs; with the heartbeat live, a missed GitHub schedule is no longer the only
    outside signal.
 
+## Deploying records to production
+
+Records (`rpl-record/v1`; the first kind, `assessment-commitment/1`) are appended only through the
+sequencer's `POST /add-record`, by a writer configured in `config.production.json` (`platform`,
+kind `assessment-commitment/1`, context `stationhouse/incident-assessments/pilot-1`) and holding
+that writer's bearer token, `WRITER_TOKEN_PLATFORM` (`crates/rpl-log-worker/README.md`,
+"Records"; the format is normative in `crates/rpl-tlog/src/record.rs`). The platform's side of
+the contract, what it sends and when, is [`docs/RECORDS.md`](RECORDS.md). This section takes
+production's sequencer from the deployed `rpl-log-worker` 0.4.3 (`deploy-production-v1`) to
+0.6.0, which also brings 0.5.0's external-genesis mode (unused here: RPL's own mode is unchanged
+by it). **The CTO gives the go for each step marked [CF: …]** and for R5's smoke record.
+
+```sh
+export LOG=https://rpl.stationhouse.ai
+```
+
+Every record is **public and permanent**: anything appended to the log stays in it forever and
+can be read by anyone (the tiles are public, and every seal is mirrored to a public GitHub
+repository). Nothing in a record may ever need removing (SPEC §9).
+
+### R0. The commit to deploy
+
+The tag `sequencer-v0.6.0` on `main`, on the merge commit of the records change
+(**[GH: creates]** the tag, pushed after the merge, as the earlier `sequencer-v…` tags were).
+Check it out in the deploy checkout, redo step 0.2's setup there (its `npm ci`, the CLIs), and
+build the receipt checker:
+
+```sh
+git -C "$REPO" fetch --tags
+git -C "$REPO" checkout --detach sequencer-v0.6.0
+git -C "$REPO" describe --exact-match      # sequencer-v0.6.0
+grep '^version' "$REPO/crates/rpl-log-worker/Cargo.toml"   # version = "0.6.0"
+(cd "$REPO" && cargo build --release -p rpl-tlog --example open_receipt)
+export OPEN_RECEIPT="$REPO/target/release/examples/open_receipt"
+```
+
+And before anything changes, the log's state, for R4's comparison:
+
+```sh
+curl -fsS "$LOG/checkpoint" > "$SECRETS/production-checkpoint-before-records"
+head -2 "$SECRETS/production-checkpoint-before-records"   # rpl.stationhouse.ai/log, the size
+"$RPL_PUBLISHER" check-mirror --config "$SECRETS/publisher-production.toml"
+echo "exit $?"     # 0
+```
+
+### R1. The writer's token, generated locally
+
+32 bytes from the system's CSPRNG, hex, into the production secrets directory (mode `0600`
+under step 0.4's `umask 077`), **never printed**, as `SEAL_TOKEN` is (P3):
+
+```sh
+openssl rand -hex 32 | tr -d '\n' > "$SECRETS/production-writer-token-platform"
+wc -c < "$SECRETS/production-writer-token-platform"         # 64
+ls -l "$SECRETS/production-writer-token-platform"           # -rw-------
+cmp -s "$SECRETS/production-writer-token-platform" "$SECRETS/production-seal-token" &&
+    echo 'SAME AS THE SEAL TOKEN: generate again'           # prints nothing
+```
+
+A fresh value, never reused: the Worker refuses a writer token equal to `SEAL_TOKEN`'s or
+`SUBMIT_TOKEN`'s value, and a value two writers share (`401`, logged).
+
+### R2. The secret
+
+**[CF: changes]** (each `secret put` deploys a new version of the Worker, still the 0.4.3 code,
+which doesn't read this secret):
+
+```sh
+wlog secret put WRITER_TOKEN_PLATFORM -e production < "$SECRETS/production-writer-token-platform"
+wlog secret list -e production   # LOG_SIGNING_KEY, SEAL_TOKEN, WRITER_TOKEN_PLATFORM; no SUBMIT_TOKEN
+```
+
+The front end reads the writer's secret on every request, so a version that has it uses it at
+once. The Sequencer Durable Object, though, keeps running the previous version for **about five
+minutes** after any new version (S12's note: Cloudflare defers an active Durable Object's code
+update by up to 300 s). It doesn't read this secret, but R3's code reaches it on that schedule, so
+R4 waits for it.
+
+### R3. Deploy the sequencer 0.6.0
+
+**[CF: changes]** `rpl-log` from the tag (R0), with `config.production.json`'s writer:
+
+```sh
+wlog deploy -e production
+wlog deployments list -e production   # the new version on top; note the previous one's ID (R7)
+```
+
+As before, the build refuses while a local override or a placeholder is set; it also refuses a
+`writers` list that breaks the README's rules. Then **wait at least five
+minutes** (R2's note), so the Sequencer runs 0.6.0 too.
+
+### R4. Verify, appending nothing
+
+Read-only and refusals only:
+
+```sh
+curl -fsS "$LOG/checkpoint" | head -2         # rpl.stationhouse.ai/log, a size at least R0's
+"$RPL_PUBLISHER" check-mirror --config "$SECRETS/publisher-production.toml"
+echo "exit $?"     # 0: the log still extends the mirror, the same seals count
+curl -sS -o /dev/null -w '%{http_code}\n' -X POST --data-binary x "$LOG/add-record"   # 401: no token
+curl -sS -o /dev/null -w '%{http_code}\n' -X POST -H 'Authorization: Bearer wrong' \
+    --data-binary x "$LOG/add-record"                                                   # 401
+printf 'header = "Authorization: Bearer %s"\n' "$(cat "$SECRETS/production-seal-token")" |
+    curl -sS -o /dev/null -w '%{http_code}\n' -X POST -K - --data-binary x "$LOG/add-record"  # 401: SEAL_TOKEN never opens it
+curl -sS -o /dev/null -w '%{http_code}\n' -X POST --data-binary x "$LOG/add-entry"    # 401: SUBMIT_TOKEN is unset
+```
+
+With the writer's token, two requests the Worker must refuse before sequencing anything: a body
+that isn't a record (`400`), and a well-formed record in a context the writer isn't allowed
+(`403`):
+
+```sh
+wauth() { printf 'header = "Authorization: Bearer %s"\n' "$(cat "$SECRETS/production-writer-token-platform")"; }
+wauth | curl -sS -o /dev/null -w '%{http_code}\n' -X POST -K - --data-binary 'not a record' "$LOG/add-record"   # 400
+printf 'rpl-record/v1\nkind assessment-commitment/1\ntier platform-recorded\nwriter platform\ncontext example.org/not-allowed\nincident rpl-smoke-test\ncommitment-version 1\ncommitment %s\n' \
+    "$(printf '%064d' 0)" > "$SECRETS/production-out-of-scope-record"
+wauth | curl -sS -o /dev/null -w '%{http_code}\n' -X POST -K - \
+    --data-binary @"$SECRETS/production-out-of-scope-record" "$LOG/add-record"       # 403
+curl -fsS "$LOG/checkpoint" | head -2         # the size hasn't moved because of these
+```
+
+A `401` with the writer's token means the secret isn't set on the running version: check
+`wlog secret list` and wait out R2's five minutes. The Worker's logs (`wlog tail -e production
+--format pretty`) show no `WRITER_TOKEN_PLATFORM … is unset` line once it is.
+
+### R5. The smoke record (the CTO decides whether to run it)
+
+**[CF: changes]**, and **permanent**: this appends one record to the production log. It is
+public, readable by anyone forever, and can never be removed. It names the writer `platform`,
+the pilot context and the incident slug `rpl-smoke-test`, and its commitment is the SHA-256 of
+the fixed public string (ASCII, no newline)
+
+    rpl-smoke-test: the production records deploy, rpl-log-worker 0.6.0
+
+so it commits to nothing secret; it is the test vector `production-smoke-test` in
+`crates/rpl-tlog/tests/vectors/record-v1.txt`. If the CTO declines, skip to R6 and check the
+platform's first real record with the same commands instead (its receipt and its bytes).
+
+```sh
+C="$(printf '%s' 'rpl-smoke-test: the production records deploy, rpl-log-worker 0.6.0' | shasum -a 256 | cut -c1-64)"
+echo "$C"   # 3f0d692e8c79e788fc5aceb92ac7e6c4ad47f5e8f142126442778ac4bc0d1bd9
+printf 'rpl-record/v1\nkind assessment-commitment/1\ntier platform-recorded\nwriter platform\ncontext stationhouse/incident-assessments/pilot-1\nincident rpl-smoke-test\ncommitment-version 1\ncommitment %s\n' \
+    "$C" > "$SECRETS/production-smoke-record"
+{ printf '\0'; cat "$SECRETS/production-smoke-record"; } | shasum -a 256 | cut -c1-64
+#   52414518f69262d60c6295b2b0cc25f9bf4a411ae97be6905b43e4905ab1cbd2 (the vector's leaf hash)
+wauth | curl -fsS -X POST -K - --data-binary @"$SECRETS/production-smoke-record" \
+    -D - -o "$SECRETS/production-smoke-receipt" "$LOG/add-record" | grep -i '^rpl-leaf-index'
+"$OPEN_RECEIPT" "$REPO/crates/rpl-log-worker/genesis.production.bin" \
+    "$SECRETS/production-smoke-receipt" "$SECRETS/production-smoke-record"
+#   receipt ok: origin rpl.stationhouse.ai/log, genesis pin f7e3b32d…d893, leaf <i>,
+#   leaf hash 52414518…cbd2, …; entry: record kind assessment-commitment/1, … writer platform,
+#   context stationhouse/incident-assessments/pilot-1, incident rpl-smoke-test, …
+curl -fsS "$LOG/receipt/<i>" | cmp - "$SECRETS/production-smoke-receipt" && echo 'receipt served again'
+```
+
+The answer comes within `P_batch` (5 s); a `503` with `rpl-leaf-index` means the receipt batch
+wasn't readable yet: fetch `GET /receipt/<i>` a moment later. Posting the same bytes again is
+harmless (the same leaf and receipt while the dedup cache holds them), but there is no need.
+
+Then **the next seal covers it**: a record is an ordinary entry to the publisher, so its next run
+(at most 10 minutes) seals a tree that contains it. In the publisher's log
+(`wpub tail -e production --format pretty`) the run says `sealed: size=<S> record_index=<j> …`
+with `S` greater than the record's leaf `i`; then:
+
+```sh
+git -C "$SECRETS/mirror-production" pull --ff-only
+"$RPL_PUBLISHER" check-mirror --config "$SECRETS/publisher-production.toml"
+echo "exit $?"     # 0, with one more counted seal than in R0
+```
+
+Record it in `docs/DEPLOYMENTS.md` **[repo: commit]**: the tag, the smoke record's leaf index and
+leaf hash, the covering seal's size and record index, and the mirror commit.
+
+### R6. The platform's side (the platform session does it; for reference only)
+
+Nothing here is done from this repository. In the platform's own repository and production
+environment only (never staging or development):
+
+- the **same token value** as a secret of the platform's Worker, put from the file of R1
+  (`wrangler secret put <its secret name> -e production < "$SECRETS/production-writer-token-platform"`),
+  never pasted into a chat, a ticket, a log or a command line;
+- a **service binding** to `rpl-log` in the platform's `wrangler` configuration, for its
+  production environment only, for example `"services": [{ "binding": "RPL_LOG", "service":
+  "rpl-log" }]`; the platform posts records through it (`env.RPL_LOG.fetch(…)` with `POST
+  /add-record`, the token as `Authorization: Bearer`, the record as the body). A service
+  binding stays inside the account: the request reaches `rpl-log`'s front end without crossing
+  the public Custom Domain, and the token is still checked as for any request.
+
+What the platform sends, when, and how it handles each answer is [`docs/RECORDS.md`](RECORDS.md).
+
+### R7. The publisher is not redeployed; rolling back
+
+- **The publisher stays as deployed** (`rpl-publisher-worker` 0.2.0 on `rpl-tlog` 0.6.0). It needs
+  no change for records: its scan reads only seal records, so records are ordinary entries to it,
+  sealed like any other. Its **next** redeploy, on `rpl-publisher-worker` 0.2.1 or later
+  (`rpl-tlog` 0.7.0), changes the saved scan state's verifier line (`rpl-tlog/0.6.0 rpl-tsa/0.1.2`
+  → `rpl-tlog/0.7.0 rpl-tsa/0.1.2`), so it **needs `bootstrap-worker-state` first**
+  (`crates/rpl-publisher-worker/README.md`, "A verifier upgrade"): run it with the new
+  `rpl-publisher` and upload `scan-state` and `mirror-tip` before deploying, or its first run
+  scans from leaf 0 in one invocation.
+- **Stop records at once.** **[CF: changes]** `wlog secret delete WRITER_TOKEN_PLATFORM -e
+  production`: every `/add-record` is then `401` (the route fails closed; the Worker logs the
+  unset secret on each attempt). Records already appended stay in the log. The platform must
+  treat the `401` as "not recorded" (docs/RECORDS.md).
+- **Roll the code back.** **[CF: changes]** redeploy the previous tag: check out
+  `deploy-production-v1` (`rpl-log-worker` 0.4.3) in the deploy checkout and `wlog deploy -e
+  production`, or `wlog rollback <the previous version's ID from R3> -e production`. 0.4.3 has no
+  `/add-record` (`404`) and doesn't reserve `rpl-record/` on `add-entry`, which is closed anyway
+  with no `SUBMIT_TOKEN`. The same `name` and genesis, so the Durable Objects' state carries over
+  (never roll it back). Records already appended stay, sealed and readable.
+
 ## Stopping, and rolling back
 
 - **Stop the publisher (the latch).** **[CF: changes]** The next trigger reads it first and stops
@@ -844,8 +1054,9 @@ key and the integrations are the CTO's.
   (`EARLY_PAGE_MINUTES`), the outside heartbeat's check about 50 minutes after the last run
   (pause it for a planned stop), and receipted entries pass `P_mmd` after 60.
 - **Stop appends.** **[CF: changes]** `wlog secret delete SUBMIT_TOKEN -e <env>` (production
-  has none) closes `POST /add-entry`; deleting the log's `SEAL_TOKEN` closes `/seal` and
-  `/seal/nudge` (the publisher's runs then fail and page).
+  has none) closes `POST /add-entry`; deleting `WRITER_TOKEN_PLATFORM` closes `POST /add-record`
+  (R7); deleting the log's `SEAL_TOKEN` closes `/seal` and `/seal/nudge` (the publisher's runs
+  then fail and page).
 - **Stop signing.** **[CF: changes]** `wlog secret delete LOG_SIGNING_KEY -e <env>` restarts the
   Worker without a key: the Sequencer refuses to start and signs nothing, while the `GET` routes
   keep serving what is in the bucket. Putting the same key back resumes from the stored state.
@@ -882,8 +1093,10 @@ once the hostname is gone. Never reuse that hostname for anything else while the
   and serves nothing the Worker doesn't. The zone rule (step 0.7) keeps automated readers from
   being challenged on the two log hostnames.
 - **Writes are gated:** `POST /add-entry` by `SUBMIT_TOKEN` (unset in production), `POST /seal`,
-  `/seal/nudge` and `/init` by `SEAL_TOKEN`; each fails closed when its secret is
-  unset.
+  `/seal/nudge` and `/init` by `SEAL_TOKEN`, and `POST /add-record` by each configured writer's
+  own token (`WRITER_TOKEN_PLATFORM`), for that writer's records only; each fails closed when its
+  secret is unset. The platform reaches `/add-record` through a service binding (R6); its
+  records, like every entry, are public and permanent.
 - **Seals are public on GitHub:** the mirror repositories are public; relying parties verify
   each mirrored checkpoint against the genesis (SPEC §7.3).
 - **The publisher's state bucket is private** and only the publisher Worker is bound to it; its
@@ -920,6 +1133,7 @@ the KV namespace, the alert Worker and the mirror.
 | `clean_interval_secs` | `600` | the Cleaner deletes partial tiles superseded by full ones; one run cleans up to about 127 000 entries (Azul), so every 10 minutes keeps up with about 200 entries a second, far above this log's rate, at a tenth of the default's R2 operations |
 | `location_hint` | `wnam` | the CTO's region (2026-12-10); the Durable Objects next to the buckets, created `--location wnam` (step 0.1), so each round's R2 writes stay local. Honoured at creation only; a unit test pins it |
 | `test_only_hooks` | `false` | never in a deployed build (build.rs refuses the hooks' feature outside `dev`) |
+| `writers` | one: `platform`, secret `WRITER_TOKEN_PLATFORM`, kind `assessment-commitment/1`, context `stationhouse/incident-assessments/pilot-1` | the one writer the records deploy needs (the platform, through its Worker); one kind and one context, the narrowest scope that serves the pilot; its own secret, unset until R2, so the route fails closed until then. Adding a writer, kind or context is a config change and a redeploy |
 
 ### The publisher (`crates/rpl-publisher-worker/config.<env>.json`)
 

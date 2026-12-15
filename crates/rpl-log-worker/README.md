@@ -520,6 +520,13 @@ external-genesis mode. Every committed config (dev, staging and production) has 
 context is a config change and a redeploy; until a writer's secret is set
 (`wrangler secret put WRITER_TOKEN_PLATFORM -e production`), its requests are refused.
 
+Two rules about the tokens' **values** hold at request time (the config holds only secret
+names, so the build can't check them): a token that is the value of two writers' secrets opens
+neither (`401`, logged: give each writer its own token), and a token equal to `SUBMIT_TOKEN`'s or
+`SEAL_TOKEN`'s value opens no writer (`401`, logged), so neither credential ever opens
+`/add-record`, even if an operator reused its value for a writer. Generate every writer's token
+fresh (docs/DEPLOY.md, "Deploying records to production").
+
 `external_genesis` (absent in every committed config) switches the Worker to [external-genesis
 mode](#external-genesis-mode).
 

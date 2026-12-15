@@ -27,7 +27,8 @@ writers append records (`rpl-tlog` 0.7.0's `rpl-record/v1`, the kind
   non-empty without duplicates; no writers in external-genesis mode. Every committed config has
   one writer, `platform` (secret `WRITER_TOKEN_PLATFORM`, kind `assessment-commitment/1`,
   context `stationhouse/incident-assessments/pilot-1`); the secret stays unset until the
-  records deploy, so the route fails closed.
+  records deploy (docs/DEPLOY.md, "Deploying records to production"), so the route fails
+  closed. The README's configuration section documents the two rules on the tokens' values.
 - Tests: unit tests of every authentication case, every refusal code, the prefix refusals by
   mode, `404` in external-genesis mode and the writers' validation; `scripts/e2e.sh` adds a
   dev writer token and checks the route end to end, with records before and between the seals
@@ -39,6 +40,9 @@ writers append records (`rpl-tlog` 0.7.0's `rpl-record/v1`, the kind
 - `POST /add-entry` in RPL's own mode also refuses entries starting with `rpl-record/` (`400`,
   "entries starting with rpl-record/ are reserved for records"), beside the seal-record and
   seal-nudge prefixes.
+- `scripts/e2e-external.sh`: any exit before the script's last line is a failure (exit 1), even
+  when bash reports `$?` = 0 to the `EXIT` trap, as it does after a syntax error (which the
+  script used to report as a pass).
 
 ## 0.5.0 (2026-12-14)
 

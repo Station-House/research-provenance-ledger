@@ -749,7 +749,9 @@ impl Record {
 }
 
 /// What an entry other than leaf 0 is, to a reader ([`classify`]; leaf 0, the genesis, is
-/// identified by its index).
+/// identified by its index). Later versions may add classes (a later log-level entry), so match
+/// with a wildcard arm and treat an unknown class as opaque.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EntryClass {
     /// Starts with [`SEAL_RECORD_PREFIX`]: a seal record (or what claims to be one), for the
