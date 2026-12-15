@@ -18,6 +18,13 @@ The relying party's verifier, first release.
   `committed-before-reveal`, `revealing`, `pending`, `not-proven`, `submitted-after-reveal`,
   `not-in-log`, `mismatch` and `uncheckable`; a readable summary or a JSON report (schema
   `rpl-verify/assessments/v1`); exit codes 0 to 4. The README is the input contract.
+- The orchestrator's rulings of 2026-12-14 (to be confirmed by the CTO): `revealing` only against the
+  default reveal time, and only within `submitted_at + P_mmd + P_reveal_margin` (flags
+  `--p-mmd-ms`, 60 min, and `--reveal-margin-ms`, 5 min; beyond it, not proven, "appended late");
+  a served `revealedAt` (view or assessment) or exported `revealed_at` is the reveal time, with no
+  exemption; a commitment missing from the log is pending until `submitted_at + P_mmd`, then a
+  failure; a malformed record anywhere in the log fails the run (exit 3, reported apart from the
+  incidents), since the count check relies on O28.
 - The library: `canonical` (RFC 8785 as `JSON.stringify` writes it, keys in UTF-16 order),
   `input`, `time` (RFC 3339), `verify` (`evaluate`, the pure check, and `verify`), `text`.
 - Test vectors from Python's `json.dumps(..., sort_keys=True, separators=(",", ":"),

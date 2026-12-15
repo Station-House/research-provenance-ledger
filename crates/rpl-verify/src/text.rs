@@ -39,7 +39,7 @@ pub fn render(r: &Report) -> String {
     let _ = writeln!(
         s,
         "log {}: size {}, mirrored head {}, {} counted seal(s); context {}, writer {}, {} record(s) \
-         in the context; P_clock_skew {} ms",
+         in the context; P_clock_skew {} ms, P_mmd {} ms, P_reveal_margin {} ms; checked at {}",
         r.origin,
         r.log_size,
         opt(r.mirror_head_size),
@@ -47,7 +47,10 @@ pub fn render(r: &Report) -> String {
         r.context,
         r.writer,
         r.context_records,
-        r.clock_skew_ms
+        r.clock_skew_ms,
+        r.p_mmd_ms,
+        r.reveal_margin_ms,
+        r.checked_at
     );
     if r.unknown_records > 0 {
         let _ = writeln!(
@@ -59,7 +62,8 @@ pub fn render(r: &Report) -> String {
     for a in &r.anomalies {
         let _ = writeln!(
             s,
-            "ANOMALY: a malformed record at leaf {} ({}): only the validated route appends records",
+            "ANOMALY (fails the run): a malformed record at leaf {} ({}): only the validated route \
+             appends records (O28), so the commitment counts can't be relied on",
             a.leaf, a.error
         );
     }
@@ -87,6 +91,10 @@ pub fn render(r: &Report) -> String {
         "\n{}",
         match r.exit_code {
             0 => "result: every check passed",
+            3 if !r.anomalies.is_empty() => {
+                "result: FAILED: the log holds a malformed record (see ANOMALY above), whatever \
+                 the incidents' verdicts"
+            }
             3 => "result: a check FAILED",
             _ => "result: nothing failed, but something is pending or not proven",
         }

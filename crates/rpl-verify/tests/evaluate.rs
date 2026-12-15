@@ -9,8 +9,8 @@ use rpl_tlog::AssessmentCommitment;
 use rpl_verify::{
     input::{Incident, hex},
     verify::{
-        DEFAULT_CONTEXT, DEFAULT_WRITER, IncidentReport, IncidentVerdict, LogRecords, Params,
-        RevealSource, SealInfo, Verdict, evaluate, exit_code,
+        Anomaly, DEFAULT_CONTEXT, DEFAULT_WRITER, IncidentReport, IncidentVerdict, LogRecords,
+        Params, RevealSource, SealInfo, Verdict, evaluate, exit_code,
     },
 };
 use serde_json::json;
@@ -19,6 +19,10 @@ use support::{Spec, commitment, incidents, record, record_by, served_incident, s
 /// 2026-12-10T00:00:00Z.
 const T0: u64 = 1_796_860_800_000;
 const SKEW: u64 = 2000;
+const P_MMD: u64 = 3_600_000;
+const MARGIN: u64 = 300_000;
+/// The verifier's clock in most tests: long past every submission plus `P_mmd`.
+const LATER: u64 = T0 + 10 * P_MMD;
 
 fn params() -> Params {
     Params {
@@ -27,6 +31,8 @@ fn params() -> Params {
         clock_skew_ms: SKEW,
         revealed_at: None,
         revealed_at_by_incident: BTreeMap::new(),
+        p_mmd_ms: P_MMD,
+        reveal_margin_ms: MARGIN,
     }
 }
 
@@ -63,7 +69,17 @@ fn check(
     seal_of: &dyn Fn(u64) -> Option<SealInfo>,
     params: &Params,
 ) -> IncidentReport {
-    evaluate(incident, log, seal_of, params).unwrap()
+    check_at(incident, log, seal_of, params, LATER)
+}
+
+fn check_at(
+    incident: &Incident,
+    log: &LogRecords,
+    seal_of: &dyn Fn(u64) -> Option<SealInfo>,
+    params: &Params,
+    now: u64,
+) -> IncidentReport {
+    evaluate(incident, log, seal_of, params, now).unwrap()
 }
 
 fn three() -> Vec<Spec> {
@@ -99,7 +115,7 @@ fn every_assessment_committed_before_the_reveal() {
     );
     assert_eq!(r.log_commitments.len(), 3);
     assert_eq!(r.unopened_commitments, Vec::<String>::new());
-    assert_eq!(exit_code(&[r]), 0);
+    assert_eq!(exit_code(&[r], &[]), 0);
 }
 
 /// `E ≤ revealed_at` passes, at the boundary too; one millisecond later is not proven.
@@ -131,7 +147,7 @@ fn the_boundary() {
     let r = check(inc, &log, &sealed_at(t_late + 1), &p);
     assert_eq!(r.assessments[0].verdict, Verdict::NotProven);
     assert_eq!(r.assessments[0].margin_ms, Some(-1));
-    assert_eq!(exit_code(&[r]), 4);
+    assert_eq!(exit_code(&[r], &[]), 4);
     // The skew is part of the bound.
     p.clock_skew_ms = 0;
     p.revealed_at = Some(t_late + 1000);
@@ -250,7 +266,7 @@ fn pending_until_sealed_and_mirrored() {
     assert_eq!(verdicts(&r), vec![Verdict::Pending, Verdict::Pending]);
     assert!(r.assessments[1].detail.contains("isn't mirrored"));
     assert_eq!(r.verdict, IncidentVerdict::Pending);
-    assert_eq!(exit_code(&[r]), 4);
+    assert_eq!(exit_code(&[r], &[]), 4);
 }
 
 #[test]
@@ -286,7 +302,7 @@ fn not_in_the_log() {
     assert_eq!(r.verdict, IncidentVerdict::Fail);
     let r = check(inc, &log_of(&[]), &sealed_at(T0), &p);
     assert_eq!(verdicts(&r), vec![Verdict::NotInLog; 2]);
-    assert_eq!(exit_code(&[r]), 3);
+    assert_eq!(exit_code(&[r], &[]), 3);
 }
 
 #[test]
@@ -448,8 +464,138 @@ fn exit_codes() {
     let pass = check(inc, &log_of(&[record("p", &specs[0])]), &sealed_at(T0), &p);
     let pending = check(inc, &log_of(&[record("p", &specs[0])]), &|_| None, &p);
     let fail = check(inc, &log_of(&[]), &sealed_at(T0), &p);
-    assert_eq!(exit_code(std::slice::from_ref(&pass)), 0);
-    assert_eq!(exit_code(&[pass.clone(), pending.clone()]), 4);
-    assert_eq!(exit_code(&[pending, fail, pass]), 3);
-    assert_eq!(exit_code(&[]), 0);
+    assert_eq!(exit_code(std::slice::from_ref(&pass), &[]), 0);
+    assert_eq!(exit_code(&[pass.clone(), pending.clone()], &[]), 4);
+    assert_eq!(exit_code(&[pending, fail, pass.clone()], &[]), 3);
+    assert_eq!(exit_code(&[], &[]), 0);
+    // A malformed record anywhere fails the run, whatever the incidents' verdicts (O28).
+    let anomaly = Anomaly {
+        leaf: 9,
+        error: "malformed".into(),
+    };
+    assert_eq!(
+        exit_code(std::slice::from_ref(&pass), std::slice::from_ref(&anomaly)),
+        3
+    );
+    assert_eq!(exit_code(&[], &[anomaly]), 3);
+}
+
+/// The revealing submission passes only within `submitted_at + P_mmd + P_reveal_margin`: an
+/// append made promptly at submission. Later, it is not proven (appended late).
+#[test]
+fn the_revealing_submission_is_bounded() {
+    let specs = three();
+    let inc = &incidents(&[served_incident("q", &specs)])[0];
+    let log = log_of(&specs.iter().map(|s| record("q", s)).collect::<Vec<_>>());
+    let p = params();
+    let bound = T0 + 20_000 + P_MMD + MARGIN;
+    let early = |leaf: u64| sealed_at(T0)(leaf);
+    for (t_late_third, want) in [
+        (bound - 1000 - SKEW, Verdict::Revealing),
+        (bound - 1000 - SKEW + 1, Verdict::NotProven),
+    ] {
+        let seal_of = |leaf: u64| {
+            if leaf == 3 {
+                sealed_at(t_late_third)(leaf)
+            } else {
+                early(leaf)
+            }
+        };
+        let r = check(inc, &log, &seal_of, &p);
+        let a = &r.assessments[2];
+        assert_eq!(a.revealing_bound_ms, Some(bound));
+        assert_eq!(
+            a.verdict,
+            want,
+            "E = bound{:+}",
+            (t_late_third + 1000 + SKEW).cast_signed() - bound.cast_signed()
+        );
+        if want == Verdict::NotProven {
+            assert!(a.detail.contains("appended late"), "{}", a.detail);
+            assert_eq!(r.verdict, IncidentVerdict::NotProven);
+        } else {
+            assert_eq!(r.verdict, IncidentVerdict::Pass);
+        }
+    }
+    // The margin and P_mmd are parameters.
+    let mut p2 = params();
+    p2.reveal_margin_ms = 0;
+    let seal_of = |leaf: u64| {
+        if leaf == 3 {
+            sealed_at(bound - 1000 - SKEW)(leaf)
+        } else {
+            early(leaf)
+        }
+    };
+    assert_eq!(
+        check(inc, &log, &seal_of, &p2).assessments[2].verdict,
+        Verdict::NotProven
+    );
+}
+
+/// An explicit reveal time (served, or a flag) is the reveal: every commitment, the last
+/// submission's too, must precede it. No revealing exemption.
+#[test]
+fn no_revealing_exemption_against_an_explicit_reveal_time() {
+    let specs = three();
+    let log = log_of(&specs.iter().map(|s| record("r", s)).collect::<Vec<_>>());
+    let seal_of = |leaf: u64| sealed_at(if leaf == 3 { T0 + 40_000 } else { T0 })(leaf);
+    // Served: the platform held the reveal until T0 + 30 s; the third's E is T0 + 43 s.
+    let mut v = served_incident("r", &specs);
+    v["incident"]["assessment"]["revealedAt"] = json!("2026-12-10T00:00:30.000Z");
+    let inc = incidents(&[v]).remove(0);
+    let r = check(&inc, &log, &seal_of, &params());
+    assert_eq!(r.revealed_at_source, RevealSource::Served);
+    assert_eq!(
+        verdicts(&r),
+        vec![
+            Verdict::CommittedBeforeReveal,
+            Verdict::CommittedBeforeReveal,
+            Verdict::NotProven
+        ]
+    );
+    assert_eq!(r.assessments[2].revealing_bound_ms, None);
+    // Served at T0 + 43 s: all three pass.
+    let mut v = served_incident("r", &specs);
+    v["incident"]["assessment"]["revealedAt"] = json!("2026-12-10T00:00:43.000Z");
+    let inc = incidents(&[v]).remove(0);
+    assert_eq!(
+        check(&inc, &log, &seal_of, &params()).verdict,
+        IncidentVerdict::Pass
+    );
+    // A flag, likewise.
+    let inc = incidents(&[served_incident("r", &specs)]).remove(0);
+    let mut p = params();
+    p.revealed_at = Some(T0 + 20_000);
+    let r = check(&inc, &log, &seal_of, &p);
+    assert_eq!(r.assessments[2].verdict, Verdict::NotProven);
+}
+
+/// A commitment missing from the log is pending while less than `P_mmd` has passed since its
+/// submission (the platform may still be retrying), then a failure.
+#[test]
+fn missing_is_pending_until_p_mmd() {
+    let specs = vec![spec(T0, 1), spec(T0 + 1000, 2)];
+    let inc = &incidents(&[served_incident("s", &specs)])[0];
+    let log = log_of(&[record("s", &specs[0])]);
+    let mut p = params();
+    p.revealed_at = Some(T0 + 600_000);
+    let at = |now| check_at(inc, &log, &sealed_at(T0), &p, now);
+    let r = at(T0 + 1000 + P_MMD - 1);
+    assert_eq!(
+        verdicts(&r),
+        vec![Verdict::CommittedBeforeReveal, Verdict::Pending]
+    );
+    assert!(r.assessments[1].detail.contains("pending until"));
+    assert_eq!(r.verdict, IncidentVerdict::Pending);
+    let r = at(T0 + 1000 + P_MMD);
+    assert_eq!(verdicts(&r)[1], Verdict::NotInLog);
+    assert!(r.assessments[1].detail.contains("P_mmd has passed"));
+    assert_eq!(r.verdict, IncidentVerdict::Fail);
+    // A mismatch fails at once, missing or not.
+    let mut t = spec(T0, 3);
+    t.tamper = true;
+    let inc = &incidents(&[served_incident("s", &[t])])[0];
+    let r = check_at(inc, &log_of(&[]), &sealed_at(T0), &p, T0 + 1);
+    assert_eq!(r.assessments[0].verdict, Verdict::Mismatch);
 }

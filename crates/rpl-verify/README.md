@@ -25,7 +25,8 @@ reveal**, on attested time.
   of that seal's record, from at least `P_k_tsa` distinct authorities, so the bound holds while
   fewer than `P_k_tsa` of them are faulty), and that `E ≤ revealed_at`;
 - the log holds no other commitment for the incident: none that no revealed assessment opens, and
-  at most three.
+  at most three. This count relies on every `rpl-record/` entry having come through the
+  sequencer's validated route (O28), so a malformed record anywhere in the log fails the run.
 
 **It doesn't prove:**
 
@@ -33,9 +34,12 @@ reveal**, on attested time.
   didn't leak them, is outside what a commitment can show. The log shows only that each answer was
   fixed at its commitment's time.
 - **when the reveal actually happened.** `revealed_at` is the platform's statement (a served
-  `revealedAt`, or by default the last submission's `submittedAt`) or yours (`--revealed-at`). The
-  third assessor and readers can compare it with what they saw; the tool checks the log against
-  whatever time it is given.
+  `revealedAt` or exported `revealed_at`, or by default the last submission's `submittedAt`) or
+  yours (`--revealed-at`). The third assessor and readers can compare it with what they saw; the
+  tool checks the log against whatever time it is given. The platform should hold the reveal and
+  serve `revealedAt`: then every commitment, the last submission's too, can be shown to precede
+  it. Without it, the last submission is only shown to have been appended promptly
+  (`revealing`, below).
 - **anything from the operator's clock.** Receipt times (`sequenced_at`) are printed beside each
   entry, labelled as the operator's clock, and never decide a verdict (SPEC §7.2).
 - **against a rewritten mirror.** The checkpoint mirror is operator-hosted (SPEC §7.3, D61): a
@@ -56,7 +60,7 @@ cargo run -p rpl-verify -- assessments --config verify.toml \
 rpl-verify assessments --config <file.toml> --assessments <file.json> [--assessments <file.json> ...]
     [--context <context>] [--writer <writer>]
     [--revealed-at <time> | --revealed-at <incident>=<time> ...]
-    [--clock-skew-ms <ms>] [--json]
+    [--clock-skew-ms <ms>] [--p-mmd-ms <ms>] [--reveal-margin-ms <ms>] [--json]
 ```
 
 | Option | Meaning | Default |
@@ -68,11 +72,15 @@ rpl-verify assessments --config <file.toml> --assessments <file.json> [--assessm
 | `--revealed-at <time>` | The reveal time (RFC 3339) for every incident without its own | none |
 | `--revealed-at <incident>=<time>` | One incident's reveal time; repeatable | none |
 | `--clock-skew-ms` | `P_clock_skew` (SPEC Appendix A) | `2000` |
+| `--p-mmd-ms` | `P_mmd` (SPEC Appendix A): how long after its submission a commitment missing from the log stays `pending`; part of the revealing submission's bound | `3600000` (60 min) |
+| `--reveal-margin-ms` | `P_reveal_margin`: the rest of the revealing submission's bound | `300000` (5 min) |
 | `--json` | Print the machine report (below) instead of the summary | off |
 
 An incident's reveal time is, in order: its own `--revealed-at <incident>=<time>`; `--revealed-at
-<time>`; a `revealedAt` the platform served for it (none today); else the latest `submittedAt`
-among its assessments in the input (the third submission, which revealed them). A fraction of a
+<time>`; the reveal time the platform served for it (`revealedAt` on the served view or on an
+assessment, or `revealed_at` in export rows: whichever is present; they must agree; not served
+yet); else, the **default**, the latest `submittedAt` among its assessments in the input (the
+third submission, which revealed them). A fraction of a
 second finer than a millisecond is truncated, the safe direction for a deadline.
 
 ### Configuration
@@ -89,7 +97,7 @@ mirror_dir = "mirror"                 # a clean clone of the checkpoint mirror
 [options]                             # optional: http_timeout_ms, tile_concurrency, …
 ```
 
-The whole log's tiles are read once and held in memory for the run.
+The whole log's tiles are read once and held in memory for the run (see the limits below).
 
 ## The input contract
 
@@ -105,7 +113,7 @@ JSON is of exactly what the platform hashed.
 |---|---|
 | `incident.assessment` / `assessment` | the view |
 | `.revealed` | must be `true` (else the input is refused: nothing to check yet) |
-| `.revealedAt` (or `incident.revealedAt`) | the reveal time, if the platform serves one (optional; not served today) |
+| `.revealedAt` (or `incident.revealedAt`, or an assessment's own `[].revealedAt`) | the reveal time, if the platform serves one (optional; not served yet; the platform should serve it); all present must agree |
 | `.assessments[]` | the revealed assessments, every one (an admin's exclusion doesn't hide one here) |
 | `[].incidentId` | the payload's `incident_id`; the record's `incident`; the grouping key |
 | `[].taskId`, `[].githubId`, `[].schemaVersion`, `[].answers`, `[].submittedAt` | the payload's `task_id`, `github_id`, `schema_version`, `answers`, `submitted_at`; `submittedAt` is also parsed (RFC 3339) |
@@ -118,13 +126,16 @@ JSON is of exactly what the platform hashed.
 
 **The admins' JSON export** (`{"assessments": [row, …], "excluded": n, "in_progress": […]}`): the
 body of `GET /api/admin/incidents/export?format=json`. Not the CSV, which quotes cells a
-spreadsheet would run as formulas, so its text isn't always the committed text.
+spreadsheet would run as formulas, so its text isn't always the committed text. **The export omits
+the assessments an admin excluded, and doesn't say from which incident: to check an incident, use
+its served JSON**, which shows every revealed assessment, excluded ones included.
 
 | Column | Use |
 |---|---|
 | `incident_id`, `task_id`, `github_id`, `schema_version`, `submitted_at` | as above |
 | `risk`, `summary`, `strawman`, `steelman`, `reproduction`, `novelty`, `antiNovelty`, `openQuestions` | `answers`, rebuilt from exactly these eight columns, for `schema_version` 1 only (another version is `uncheckable` from the export: use the served incident) |
 | `via`, `agent`, `agent_name`, `model`, `commitment_salt`, `commitment_version`, `commitment` | as above; all `null` when the assessment has no provenance (`commitment` `null` means none) |
+| `revealed_at` | the reveal time, if the platform exports one (optional; every row of an incident, and any served `revealedAt`, must agree) |
 | `excluded` | how many revealed assessments the export leaves out, over all incidents (it doesn't say which) |
 | `incident_title`, `assessment_id`, `github_login`, `trace_model`, `in_progress` | not used |
 
@@ -158,11 +169,15 @@ For each incident, against one complete verification of the log and the mirror:
    every entry of the log's checkpoint is classified (`rpl_tlog::record::classify`). Records for the
    context are collected; identical bytes at several leaves are duplicates (the first counts, the
    rest are listed); a malformed record (`rpl-record/` but not well formed) is reported as an
-   **anomaly**, never a failure (only the validated route appends records, so it is evidence about
-   the operator, or a bug); records of an unknown version or kind are counted and skipped.
+   **anomaly**, apart from the incidents, and **fails the run** (exit 3) whatever their verdicts:
+   only the validated route appends records (O28), and the count check (5) relies on it, so a
+   malformed one means a commitment could be hidden; records of an unknown version or kind are
+   counted and skipped.
 4. **The time**: the entry's first leaf; the first counted seal including it, which must be
    **mirrored** (its seal record below the mirror head's size); its `T_late`; `E = T_late + 1 s +
    P_clock_skew` (exclusive). `E ≤ revealed_at` is exactly `rpl_tlog::time::committed_before`.
+   A commitment missing from the log is `pending` while less than `P_mmd` has passed since its
+   submission (the platform may still be appending it, or retrying), and fails after that.
 5. **The count**: the distinct commitments the log holds for (context, incident), under any
    writer, must all be opened by revealed assessments, and be at most three.
 6. **Operator time** (informational): `GET /receipt/<leaf>`, opened under the genesis policy; its
@@ -171,11 +186,11 @@ For each incident, against one complete verification of the log and the mirror:
 | Verdict | When | Exit |
 |---|---|---|
 | `committed-before-reveal` | sealed, mirrored, `E ≤ revealed_at` | 0 |
-| `revealing` | the incident's **revealing submission** (the unique latest `submittedAt` of three or more assessments), sealed and mirrored, with `E > revealed_at`. Its entry is appended when it is submitted, which is the reveal, so attested time can never place it before the reveal; its gap `E − revealed_at` (about `P_seal` plus seconds, for an honest platform) is reported. Its content is still bound to its commitment | 0 |
-| `pending` | in the log, but no counted seal including it is mirrored yet (`P_seal` is 10 minutes) | 4 |
-| `not-proven` | sealed and mirrored, but `E > revealed_at`: it may have been appended in time, but attested time can't show it (for instance, the third assessment came within a seal period of the second); the gap is reported | 4 |
+| `revealing` | **only with the default reveal time** (no served or given one): the incident's **revealing submission** (the unique latest `submittedAt` of three or more assessments), sealed and mirrored, with `E > revealed_at` but `E ≤ submitted_at + P_mmd + P_reveal_margin` (`revealing_bound_ms`), which an append made promptly at submission achieves. Its entry is appended when it is submitted, which is then the reveal, so attested time can't place it before the reveal; the gap `E − revealed_at` is reported. Against an explicit reveal time there is no such case: every commitment must meet `E ≤ revealed_at` | 0 |
+| `pending` | in the log, but no counted seal including it is mirrored yet (`P_seal` is 10 minutes); or not in the log yet, while less than `P_mmd` has passed since its submission | 4 |
+| `not-proven` | sealed and mirrored, but `E > revealed_at`: it may have been appended in time, but attested time can't show it (for instance, the third assessment came within a seal period of the second); the gap is reported. For the revealing submission: `E` past its bound, **appended late** | 4 |
 | `submitted-after-reveal` | its `submittedAt` is after the reveal time it is checked against: the times contradict each other | 3 |
-| `not-in-log` | the log's checkpoint holds no such entry (the detail says if it holds the commitment under another writer). Run it a few seconds after the last submission: the log signs a checkpoint every `P_batch` (5 s) | 3 |
+| `not-in-log` | the log's checkpoint holds no such entry, and `P_mmd` has passed since its submission (the detail says if it holds the commitment under another writer) | 3 |
 | `mismatch` | the recomputed commitment differs from the served one | 3 |
 | `uncheckable` | no commitment served, an unknown commitment version, a malformed served commitment, a value with no canonical form, or export answers of another schema version | 3 |
 
@@ -183,7 +198,8 @@ An incident is `fail` if any assessment fails or the count fails, else `not-prov
 if any assessment is, else `pass`. From the export, a commitment no assessment in the input opens
 is `not-proven` (not `fail`) when the export says it excluded assessments and no served incident
 for it is in the input: the excluded one may be it. Check with the served incident, which shows
-every revealed assessment.
+every revealed assessment. The run's exit code is 3 if any incident fails **or the log holds a
+malformed record**, else 4 if any is `pending` or `not-proven`, else 0.
 
 ### Exit codes
 
@@ -192,7 +208,7 @@ every revealed assessment.
 | 0 | every check passed |
 | 1 | usage, configuration or input error (including a mirror directory that can't be opened, an input file not one of the shapes, an incident not yet revealed, a missing field) |
 | 2 | transient: the network, the log unavailable, a tile that doesn't authenticate; run again |
-| 3 | a check failed; or **no verdict**: the log and the mirror didn't verify (a scan alarm, a fork, a rollback, a mirrored checkpoint without a counted seal, a stale or foreign head copy), printed as `no verdict:` |
+| 3 | a check failed; or the log holds a **malformed record** (printed as `ANOMALY`, and `result: FAILED: the log holds a malformed record`); or **no verdict**: the log and the mirror didn't verify (a scan alarm, a fork, a rollback, a mirrored checkpoint without a counted seal, a stale or foreign head copy), printed as `no verdict:` |
 | 4 | nothing failed, but something is pending or not proven |
 
 ## The JSON report (`--json`)
@@ -205,9 +221,11 @@ a schema version. Times are Unix milliseconds (`*_ms`) with an RFC 3339 copy bes
   "schema": "rpl-verify/assessments/v1",
   "origin": string, "log_size": int, "mirror_head_size": int | null, "counted_seals": int,
   "context": string, "writer": string, "clock_skew_ms": int,
+  "p_mmd_ms": int, "reveal_margin_ms": int,
+  "checked_at_ms": int, "checked_at": string,   // the verifier's clock (pending against P_mmd)
   "context_records": int,                 // records for the context
   "unknown_records": int,                 // records of an unknown version or kind (skipped)
-  "anomalies": [ { "leaf": int, "error": string } ],
+  "anomalies": [ { "leaf": int, "error": string } ],   // malformed records: any one fails the run
   "incidents": [ {
     "incident": string,
     "revealed_at_ms": int, "revealed_at": string,
@@ -227,6 +245,8 @@ a schema version. Times are Unix milliseconds (`*_ms`) with an RFC 3339 copy bes
       "t_late": string | null,
       "existence_bound_ms": int | null, "existence_bound": string | null,   // E
       "margin_ms": int | null,            // revealed_at − E; negative: E is after the reveal
+      "revealing_bound_ms": int | null,   // the revealing submission's (default reveal time only):
+                                          // submitted_at + P_mmd + P_reveal_margin
       "verdict": "committed-before-reveal" | "revealing" | "pending" | "not-proven"
                | "submitted-after-reveal" | "not-in-log" | "mismatch" | "uncheckable",
       "detail": string,
@@ -238,6 +258,14 @@ a schema version. Times are Unix milliseconds (`*_ms`) with an RFC 3339 copy bes
 }
 ```
 
+## Limits
+
+- `check_mirror_scan` holds the whole log's tiles in memory for the run: fine at pilot scale; a
+  large log would need a streaming read or the resumable audit's scan.
+- The mirror is read from a clone's working tree (see "against a rewritten mirror" above).
+- `pending` and `not-in-log` read the verifier's own clock against `submitted_at + P_mmd`; a wrong
+  clock only moves that line, never makes a commitment pass.
+
 ## Tests
 
 - `src/canonical.rs`: escapes, numbers and their refusals, and the UTF-16 key order (RFC 8785
@@ -248,11 +276,16 @@ a schema version. Times are Unix milliseconds (`*_ms`) with an RFC 3339 copy bes
   backslashes, line breaks, control characters, emoji, U+2028; also cross-checked against
   `JSON.stringify` under Node while it was written); recomputation from a served incident, a served
   view and the export; grouping and deduplication; every refusal.
+- `tests/inputs.rs` also: the reveal time from the served view, an assessment and export rows,
+  and their disagreements.
 - `tests/evaluate.rs`: the pure check: every verdict, `E == revealed_at` passing and
-  `E == revealed_at + 1 ms` not, the revealing submission, the reveal time's sources, the count
-  rules (an extra commitment, under another writer too; more than three; the export's excluded
-  assessments), duplicates, record classification, exit codes.
+  `E == revealed_at + 1 ms` not, the revealing submission (default reveal time only, at its bound
+  and 1 ms past it: appended late), no exemption against a served or given reveal time, a missing
+  commitment pending until `submitted_at + P_mmd` and failing at it, the reveal time's sources,
+  the count rules (an extra commitment, under another writer too; more than three; the export's
+  excluded assessments), duplicates, record classification, exit codes (an anomaly is 3).
 - `tests/e2e.rs`: over `rpl-publisher`'s offline fixtures (an in-memory sequencer, TEST-ONLY
   timestamp authorities, the real `seal_once`, an in-memory mirror): one log with pass, pending,
-  not proven, an extra commitment, a missing one, a mismatch, an anomaly and a duplicate; receipts;
-  a seal not yet mirrored; `E` against `committed_before` at the boundary; no verdict on a fork.
+  not proven, an extra commitment, a missing one (pending, then failing once `P_mmd` has passed),
+  a mismatch, an anomaly and a duplicate; an anomaly failing an otherwise clean run; receipts; a
+  seal not yet mirrored; `E` against `committed_before` at the boundary; no verdict on a fork.

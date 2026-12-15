@@ -10,13 +10,17 @@
 //!
 //!   where `View.revealed` must be `true` and each of `View.assessments[]` carries `incidentId`,
 //!   `taskId`, `githubId`, `schemaVersion`, `answers`, `submittedAt` and `provenance` (`null`, or
-//!   `via`, `agent`, `agentName`, `model`, `commitmentVersion`, `commitmentSalt`, `commitment`);
+//!   `via`, `agent`, `agentName`, `model`, `commitmentVersion`, `commitmentSalt`, `commitment`),
+//!   and the reveal time, if the platform serves it, is `View.revealedAt` (or
+//!   `incident.revealedAt`, or an assessment's own `revealedAt`);
 //! - **the admins' JSON export**: `{"assessments": [row, …], "excluded": n, …}`, the body of
 //!   `GET /api/admin/incidents/export?format=json`, each row carrying `incident_id`, `task_id`,
 //!   `github_id`, `schema_version`, `submitted_at`, the answer columns (`risk` and the seven
 //!   written answers, [`EXPORT_ANSWER_KEYS`]), `via`, `agent`, `agent_name`, `model`,
 //!   `commitment_version`, `commitment_salt` and `commitment` (the last seven `null` for an
-//!   assessment from before provenance was kept).
+//!   assessment from before provenance was kept), and the reveal time, if served, as
+//!   `revealed_at`. The export **omits excluded assessments**: check an incident from its served
+//!   JSON, which shows every revealed assessment.
 //!
 //! Every value that enters the commitment is kept as the JSON value served (never coerced), so the
 //! canonical JSON is of exactly what the platform hashed. The salt and the answers stay in the
@@ -113,6 +117,9 @@ pub struct Assessment {
     /// The canonical payload (holds the salt and the answers: never printed), when there is one;
     /// for deduplication across files.
     payload: Option<String>,
+    /// The reveal time the platform served with it, if any: the view's or its own `revealedAt`,
+    /// or the export row's `revealed_at`.
+    pub revealed_at: Option<String>,
 }
 
 impl Assessment {
@@ -137,7 +144,8 @@ impl Assessment {
 pub struct Incident {
     /// The incident's id.
     pub incident: String,
-    /// The reveal time the platform served, if it served one (`revealedAt`).
+    /// The reveal time the platform served, if it served one (`revealedAt` on the view or an
+    /// assessment, `revealed_at` in an export row); every one served for the incident agrees.
     pub served_revealed_at: Option<String>,
     /// Its assessments, in input order, deduplicated.
     pub assessments: Vec<Assessment>,
@@ -284,7 +292,29 @@ fn assessment(f: &Fields<'_>, at: &str) -> Result<Assessment, InputError> {
         served_commitment,
         recomputed,
         payload,
+        revealed_at: None,
     })
+}
+
+/// An optional reveal time, `key` of `obj`: absent or `null` is none.
+fn reveal_field(
+    obj: &Map<String, Value>,
+    key: &str,
+    at: &str,
+) -> Result<Option<String>, InputError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => err(format!("{at}: \"{key}\" isn't a string")),
+    }
+}
+
+/// Whether two served reveal times differ (as times, else as text).
+fn differ(a: &str, b: &str) -> bool {
+    match (parse_rfc3339(a), parse_rfc3339(b)) {
+        (Some(x), Some(y)) => x != y,
+        _ => a != b,
+    }
 }
 
 const NULL: Value = Value::Null;
@@ -311,7 +341,8 @@ fn served_assessment(a: &Value, at: &str) -> Result<Assessment, InputError> {
     if !answers.is_object() {
         return err(format!("{at}: \"answers\" isn't an object"));
     }
-    assessment(
+    let revealed_at = reveal_field(obj, "revealedAt", at)?;
+    let mut a = assessment(
         &Fields {
             incident_id: field(obj, "incidentId", at)?,
             task_id: field(obj, "taskId", at)?,
@@ -329,7 +360,9 @@ fn served_assessment(a: &Value, at: &str) -> Result<Assessment, InputError> {
             no_provenance,
         },
         at,
-    )
+    )?;
+    a.revealed_at = revealed_at;
+    Ok(a)
 }
 
 /// An export row.
@@ -369,6 +402,7 @@ fn export_row(row: &Value, at: &str) -> Result<Assessment, InputError> {
         },
         at,
     )?;
+    a.revealed_at = reveal_field(obj, "revealed_at", at)?;
     if let Some(v) = export_schema
         && a.recomputed.is_ok()
     {
@@ -449,16 +483,28 @@ pub fn parse(bytes: &[u8], name: &str) -> Result<Parsed, InputError> {
     let Some(list) = field(view, "assessments", &at)?.as_array() else {
         return err(format!("{at}: \"assessments\" isn't an array"));
     };
-    let assessments = list
-        .iter()
-        .enumerate()
-        .map(|(i, a)| served_assessment(a, &format!("{at}.assessments[{i}]")))
-        .collect::<Result<Vec<_>, _>>()?;
     let revealed_at = match revealed_at {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
         Some(_) => return err(format!("{at}: \"revealedAt\" isn't a string")),
     };
+    let mut assessments = list
+        .iter()
+        .enumerate()
+        .map(|(i, a)| served_assessment(a, &format!("{at}.assessments[{i}]")))
+        .collect::<Result<Vec<_>, _>>()?;
+    // The view's reveal time applies to each of its assessments (one served with its own must
+    // agree with it).
+    if let Some(r) = &revealed_at {
+        for a in &mut assessments {
+            match &a.revealed_at {
+                Some(own) if differ(own, r) => {
+                    return err(format!("{at}: two different reveal times"));
+                }
+                _ => a.revealed_at = Some(r.clone()),
+            }
+        }
+    }
     Ok(Parsed {
         shape: Shape::Served,
         assessments,
@@ -472,7 +518,7 @@ pub fn parse(bytes: &[u8], name: &str) -> Result<Parsed, InputError> {
 ///
 /// # Errors
 ///
-/// [`InputError`] if two inputs serve different reveal times for one incident.
+/// [`InputError`] if the inputs serve different reveal times for one incident.
 pub fn group(inputs: Vec<Parsed>) -> Result<Vec<Incident>, InputError> {
     let mut order: Vec<String> = Vec::new();
     let mut by: BTreeMap<String, Incident> = BTreeMap::new();
@@ -498,9 +544,9 @@ pub fn group(inputs: Vec<Parsed>) -> Result<Vec<Incident>, InputError> {
                     );
                 }
             }
-            if let Some(r) = &p.revealed_at {
+            if let Some(r) = &a.revealed_at {
                 match &inc.served_revealed_at {
-                    Some(old) if old != r => {
+                    Some(old) if differ(old, r) => {
                         return err(format!(
                             "incident {}: two different served reveal times",
                             inc.incident

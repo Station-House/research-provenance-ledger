@@ -4,14 +4,14 @@
 //! rpl-verify assessments --config <file.toml> --assessments <file.json> [--assessments <file.json> ...]
 //!     [--context <context>] [--writer <writer>]
 //!     [--revealed-at <time> | --revealed-at <incident>=<time> ...]
-//!     [--clock-skew-ms <ms>] [--json]
+//!     [--clock-skew-ms <ms>] [--p-mmd-ms <ms>] [--reveal-margin-ms <ms>] [--json]
 //! ```
 //!
 //! The configuration file is `rpl-publisher check-mirror`'s (`rpl_publisher::file_config`), with
 //! `mirror_dir` a clean clone of the checkpoint mirror. Exit codes: 0 every check passed; 1 usage,
 //! configuration or input error; 2 transient (the network, a tile that doesn't authenticate); 3 a
-//! check failed, or the log and mirror didn't verify (a scan alarm, a fork, a mirror that doesn't
-//! verify: no verdict is given); 4 nothing failed, but something is pending or not proven. See the
+//! check failed, a malformed record is in the log, or the log and mirror didn't verify (a scan
+//! alarm, a fork, a mirror that doesn't verify: no verdict is given); 4 nothing failed, but something is pending or not proven. See the
 //! crate's README.
 
 use std::{collections::BTreeMap, path::PathBuf, process::ExitCode, time::Duration};
@@ -26,14 +26,17 @@ use rpl_verify::{
     input::{group, parse},
     text::render,
     time::{UnixMillis, parse_rfc3339},
-    verify::{DEFAULT_CLOCK_SKEW_MS, DEFAULT_CONTEXT, DEFAULT_WRITER, Params, VerifyError, verify},
+    verify::{
+        DEFAULT_CLOCK_SKEW_MS, DEFAULT_CONTEXT, DEFAULT_P_MMD_MS, DEFAULT_REVEAL_MARGIN_MS,
+        DEFAULT_WRITER, Params, VerifyError, verify,
+    },
 };
 
 const USAGE: &str = "usage:
   rpl-verify assessments --config <file.toml> --assessments <file.json> [--assessments <file.json> ...]
       [--context <context>] [--writer <writer>]
       [--revealed-at <time> | --revealed-at <incident>=<time> ...]
-      [--clock-skew-ms <ms>] [--json]";
+      [--clock-skew-ms <ms>] [--p-mmd-ms <ms>] [--reveal-margin-ms <ms>] [--json]";
 
 /// The arguments of `assessments`.
 #[derive(Debug, PartialEq, Eq)]
@@ -45,6 +48,8 @@ struct Args {
     revealed_at: Option<UnixMillis>,
     revealed_at_by_incident: BTreeMap<String, UnixMillis>,
     clock_skew_ms: u64,
+    p_mmd_ms: u64,
+    reveal_margin_ms: u64,
     json: bool,
 }
 
@@ -53,7 +58,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     if cmd != "assessments" {
         return Err(format!("unknown command {cmd:?}"));
     }
-    let (mut config, mut context, mut writer, mut skew) = (None, None, None, None);
+    let (mut config, mut context, mut writer) = (None, None, None);
+    let (mut skew, mut p_mmd, mut margin) = (None, None, None);
     let mut inputs = Vec::new();
     let mut revealed_at = None;
     let mut by_incident = BTreeMap::new();
@@ -82,6 +88,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--context" => once(&mut context)?,
             "--writer" => once(&mut writer)?,
             "--clock-skew-ms" => once(&mut skew)?,
+            "--p-mmd-ms" => once(&mut p_mmd)?,
+            "--reveal-margin-ms" => once(&mut margin)?,
             "--assessments" => inputs.push(PathBuf::from(value)),
             "--revealed-at" => {
                 if let Some((incident, time)) = value.split_once('=') {
@@ -116,12 +124,15 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     if !valid_writer(&writer) {
         return Err(format!("--writer: {writer:?} isn't a valid record writer"));
     }
-    let clock_skew_ms = match skew {
-        None => DEFAULT_CLOCK_SKEW_MS,
-        Some(s) => s
-            .parse()
-            .map_err(|_| format!("--clock-skew-ms: {s:?} isn't a whole number of ms"))?,
+    let ms = |flag: &str, v: Option<String>, default: u64| -> Result<u64, String> {
+        v.map_or(Ok(default), |s| {
+            s.parse()
+                .map_err(|_| format!("{flag}: {s:?} isn't a whole number of ms"))
+        })
     };
+    let clock_skew_ms = ms("--clock-skew-ms", skew, DEFAULT_CLOCK_SKEW_MS)?;
+    let p_mmd_ms = ms("--p-mmd-ms", p_mmd, DEFAULT_P_MMD_MS)?;
+    let reveal_margin_ms = ms("--reveal-margin-ms", margin, DEFAULT_REVEAL_MARGIN_MS)?;
     if inputs.is_empty() {
         return Err("expected --assessments <file.json>".into());
     }
@@ -133,6 +144,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         revealed_at,
         revealed_at_by_incident: by_incident,
         clock_skew_ms,
+        p_mmd_ms,
+        reveal_margin_ms,
         json,
     })
 }
@@ -197,6 +210,8 @@ async fn run(args: Args, loaded: Loaded) -> ExitCode {
         clock_skew_ms: args.clock_skew_ms,
         revealed_at: args.revealed_at,
         revealed_at_by_incident: args.revealed_at_by_incident,
+        p_mmd_ms: args.p_mmd_ms,
+        reveal_margin_ms: args.reveal_margin_ms,
     };
     match verify(
         &log,
@@ -275,6 +290,8 @@ mod tests {
         assert_eq!(a.context, DEFAULT_CONTEXT);
         assert_eq!(a.writer, DEFAULT_WRITER);
         assert_eq!(a.clock_skew_ms, 2000);
+        assert_eq!(a.p_mmd_ms, 3_600_000);
+        assert_eq!(a.reveal_margin_ms, 300_000);
         assert_eq!(a.revealed_at, None);
         assert!(!a.json);
         let a = args(&[
@@ -292,6 +309,10 @@ mod tests {
             "w",
             "--clock-skew-ms",
             "0",
+            "--p-mmd-ms",
+            "60000",
+            "--reveal-margin-ms",
+            "1",
             "--revealed-at",
             "2026-12-10T00:00:00Z",
             "--revealed-at",
@@ -303,6 +324,7 @@ mod tests {
         assert_eq!(a.context, "example/ctx");
         assert_eq!(a.writer, "w");
         assert_eq!(a.clock_skew_ms, 0);
+        assert_eq!((a.p_mmd_ms, a.reveal_margin_ms), (60_000, 1));
         assert_eq!(a.revealed_at, Some(1_796_860_800_000));
         assert_eq!(
             a.revealed_at_by_incident.get("example-incident"),
@@ -367,6 +389,26 @@ mod tests {
                 "a",
                 "--clock-skew-ms",
                 "-1",
+            ][..],
+            &[
+                "assessments",
+                "--config",
+                "c",
+                "--assessments",
+                "a",
+                "--p-mmd-ms",
+                "1h",
+            ][..],
+            &[
+                "assessments",
+                "--config",
+                "c",
+                "--assessments",
+                "a",
+                "--reveal-margin-ms",
+                "1",
+                "--reveal-margin-ms",
+                "2",
             ][..],
             &[
                 "assessments",

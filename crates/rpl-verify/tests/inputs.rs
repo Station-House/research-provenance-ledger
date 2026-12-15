@@ -280,3 +280,66 @@ fn refused_inputs() {
         .remove("antiNovelty");
     assert!(refuse(&export));
 }
+
+/// The reveal time, when the platform serves it: `revealedAt` on the view (or an assessment), and
+/// `revealed_at` in export rows; they must agree for an incident.
+#[test]
+fn reveal_times_from_both_shapes() {
+    let v = vectors();
+    let mut export = v["export"].clone();
+    for i in 0..3 {
+        export["assessments"][i]["revealed_at"] = json!("2026-12-10T01:00:01Z");
+    }
+    let incs = group(vec![
+        parse(&serde_json::to_vec(&export).unwrap(), "e").unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(
+        incs[0].served_revealed_at.as_deref(),
+        Some("2026-12-10T01:00:01Z")
+    );
+    assert_eq!(incs[1].served_revealed_at, None);
+    // The served incident agrees (the same time, written differently): fine.
+    let mut served = v["served_incident"].clone();
+    served["incident"]["assessment"]["revealedAt"] = json!("2026-12-10T01:00:01.000Z");
+    let both = group(vec![
+        parse(&serde_json::to_vec(&export).unwrap(), "e").unwrap(),
+        parse(&serde_json::to_vec(&served).unwrap(), "s").unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(both[0].assessments.len(), 3);
+    // Disagreeing: refused.
+    served["incident"]["assessment"]["revealedAt"] = json!("2026-12-10T01:00:02.000Z");
+    assert!(
+        group(vec![
+            parse(&serde_json::to_vec(&export).unwrap(), "e").unwrap(),
+            parse(&serde_json::to_vec(&served).unwrap(), "s").unwrap(),
+        ])
+        .is_err()
+    );
+    let mut rows = export.clone();
+    rows["assessments"][1]["revealed_at"] = json!("2026-12-10T01:00:09Z");
+    assert!(
+        group(vec![
+            parse(&serde_json::to_vec(&rows).unwrap(), "e").unwrap()
+        ])
+        .is_err()
+    );
+    // An assessment's own revealedAt, and one disagreeing with its view's.
+    let mut own = v["served_incident"].clone();
+    own["incident"]["assessment"]["assessments"][0]["revealedAt"] = json!("2026-12-10T01:00:03Z");
+    let incs = group(vec![
+        parse(&serde_json::to_vec(&own).unwrap(), "o").unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(
+        incs[0].served_revealed_at.as_deref(),
+        Some("2026-12-10T01:00:03Z")
+    );
+    own["incident"]["assessment"]["revealedAt"] = json!("2026-12-10T01:00:04Z");
+    assert!(parse(&serde_json::to_vec(&own).unwrap(), "o").is_err());
+    // Not a string: refused.
+    let mut bad = v["export"].clone();
+    bad["assessments"][0]["revealed_at"] = json!(5);
+    assert!(parse(&serde_json::to_vec(&bad).unwrap(), "b").is_err());
+}

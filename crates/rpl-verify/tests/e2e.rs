@@ -36,6 +36,8 @@ fn params() -> Params {
         clock_skew_ms: SKEW,
         revealed_at: None,
         revealed_at_by_incident: BTreeMap::new(),
+        p_mmd_ms: P_MMD_MS,
+        reveal_margin_ms: 300_000,
     }
 }
 
@@ -174,6 +176,13 @@ async fn every_verdict_from_one_log() {
         .insert("mismatch-incident".into(), t0 + 3_600_000);
     p.revealed_at_by_incident
         .insert("pending-incident".into(), t0 + 3_600_000);
+    // Within P_mmd of its submission, the missing commitment is pending (the platform may still be
+    // appending it); once P_mmd has passed, it fails.
+    let r = check(&world, &mirror, &incidents, &p).await.unwrap();
+    assert_eq!(r.checked_at_ms, world.now.get());
+    let i = by_name(&r, "missing-incident");
+    assert_eq!(i.assessments[1].verdict, Verdict::Pending);
+    world.now.set(t0 + 2 * P_MMD_MS);
     let r = check(&world, &mirror, &incidents, &p).await.unwrap();
 
     assert_eq!(r.schema, "rpl-verify/assessments/v1");
@@ -242,6 +251,25 @@ async fn every_verdict_from_one_log() {
         }
     }
     assert!(text.contains("ANOMALY"));
+    assert!(text.contains("result: FAILED: the log holds a malformed record"));
+}
+
+/// A malformed record anywhere fails the run (O28), though every incident passes.
+#[tokio::test]
+async fn an_anomaly_fails_an_otherwise_clean_run() {
+    let world = World::new();
+    let mirror = MemMirror::default();
+    let specs = vec![spec(START_MS, 1)];
+    append_all(&world, "fine", &specs);
+    append(&world, b"rpl-record/v1\ngarbage\n");
+    seal(&world, &mirror).await;
+    let incs = incidents(&[served_incident("fine", &specs)]);
+    let mut p = params();
+    p.revealed_at = Some(START_MS + 3_000);
+    let r = check(&world, &mirror, &incs, &p).await.unwrap();
+    assert_eq!(r.incidents[0].verdict, IncidentVerdict::Pass);
+    assert_eq!(r.anomalies.len(), 1);
+    assert_eq!(r.exit_code, 3);
 }
 
 /// A clean log: exit 0, with the operator's receipt time beside each found entry.

@@ -25,6 +25,15 @@ pub const DEFAULT_WRITER: &str = "platform";
 /// `P_clock_skew` (SPEC Appendix A), `--clock-skew-ms`'s default, in milliseconds.
 pub const DEFAULT_CLOCK_SKEW_MS: u64 = 2000;
 
+/// `P_mmd` (SPEC Appendix A), `--p-mmd-ms`'s default: the longest an honest log takes to seal and
+/// mirror an entry after its receipt, 60 minutes.
+pub const DEFAULT_P_MMD_MS: u64 = 3_600_000;
+
+/// `P_reveal_margin`, `--reveal-margin-ms`'s default, 5 minutes: on top of `P_mmd`, how long after
+/// its submission the revealing submission's entry may exist, for the platform's append (and its
+/// retries) at submission.
+pub const DEFAULT_REVEAL_MARGIN_MS: u64 = 300_000;
+
 /// How many assessments an incident takes, the last revealing them all (the platform's rule):
 /// the most distinct commitments the log may hold for one incident.
 pub const ASSESSMENTS_PER_INCIDENT: usize = 3;
@@ -48,9 +57,16 @@ pub struct Params {
     pub revealed_at: Option<UnixMillis>,
     /// `--revealed-at <incident>=<time>`.
     pub revealed_at_by_incident: BTreeMap<String, UnixMillis>,
+    /// `P_mmd`, in milliseconds: an entry missing from the log is pending until its submission
+    /// plus this, and the revealing submission's bound.
+    pub p_mmd_ms: u64,
+    /// `P_reveal_margin`, in milliseconds (the revealing submission's bound).
+    pub reveal_margin_ms: u64,
 }
 
-/// A record entry that isn't well formed: an anomaly, reported, never a failure.
+/// A record entry that isn't well formed: an anomaly, reported apart from the incidents. It fails
+/// the run (exit 3): the count check relies on every record having come through the validated
+/// route (O28), and a malformed one means that broke, so a commitment could be hidden.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Anomaly {
     /// Its leaf index.
@@ -146,18 +162,24 @@ impl RevealSource {
 pub enum Verdict {
     /// In a sealed, mirrored log before the reveal: `E ≤ revealed_at`.
     CommittedBeforeReveal,
-    /// The assessment whose submission revealed the others (the unique latest of a full set),
-    /// sealed but with `E > revealed_at`: attested time can't place it before its own reveal;
-    /// the gap is reported. Not a failure.
+    /// With the default reveal time only (the latest submission), the assessment whose
+    /// submission revealed the others (the unique latest of a full set), sealed and mirrored with
+    /// `E > revealed_at` (attested time can't place it before its own reveal) but
+    /// `E ≤ submitted_at + P_mmd + P_reveal_margin`, which an append made promptly at
+    /// submission achieves. Not a failure.
     Revealing,
-    /// In the log, but no counted seal including it is mirrored yet. Not a failure.
+    /// In the log, but no counted seal including it is mirrored yet; or not in the log yet,
+    /// while less than `P_mmd` has passed since its submission (the platform may still be
+    /// appending it). Not a failure.
     Pending,
     /// Sealed and mirrored, but `E > revealed_at` (or the seal has no attested time): it may
-    /// have been appended in time, but attested time can't show it.
+    /// have been appended in time, but attested time can't show it. For the revealing
+    /// submission, `E > submitted_at + P_mmd + P_reveal_margin`: appended late.
     NotProven,
     /// Submitted after the reveal time it's checked against: the times contradict each other.
     SubmittedAfterReveal,
-    /// The expected entry isn't in the log's checkpoint.
+    /// The expected entry isn't in the log's checkpoint, and `P_mmd` has passed since its
+    /// submission.
     NotInLog,
     /// The recomputed commitment differs from the served one.
     Mismatch,
@@ -230,6 +252,9 @@ pub struct AssessmentReport {
     pub existence_bound: Option<String>,
     /// `revealed_at − E`, in ms (negative: `E` is after the reveal).
     pub margin_ms: Option<i128>,
+    /// For the revealing submission (default reveal time only): its bound
+    /// `submitted_at + P_mmd + P_reveal_margin`, Unix ms, which `E` must not exceed.
+    pub revealing_bound_ms: Option<UnixMillis>,
     /// The verdict.
     pub verdict: Verdict,
     /// Why, in words.
@@ -280,24 +305,37 @@ pub struct Report {
     pub writer: String,
     /// `P_clock_skew` used, ms.
     pub clock_skew_ms: u64,
+    /// `P_mmd` used, ms.
+    pub p_mmd_ms: u64,
+    /// `P_reveal_margin` used, ms.
+    pub reveal_margin_ms: u64,
+    /// The verifier's clock when it checked (for "pending" against `P_mmd`), Unix ms.
+    pub checked_at_ms: UnixMillis,
+    /// It, as RFC 3339.
+    pub checked_at: String,
     /// Records for the context.
     pub context_records: usize,
     /// Record entries of an unknown version or kind (skipped).
     pub unknown_records: u64,
-    /// Malformed record entries.
+    /// Malformed record entries: any fails the run (exit 3), whatever the incidents' verdicts.
     pub anomalies: Vec<Anomaly>,
     /// Each incident's result.
     pub incidents: Vec<IncidentReport>,
-    /// The exit code: 0 all passed, 3 something failed, 4 something pending or not proven.
+    /// The exit code: 0 all passed, 3 something failed (or an anomaly), 4 something pending or
+    /// not proven.
     pub exit_code: u8,
 }
 
 /// The report schema's name.
 pub const REPORT_SCHEMA: &str = "rpl-verify/assessments/v1";
 
-/// Whether `verdicts` fail, are incomplete, or pass, as an exit code.
+/// The run's exit code: 3 if any anomaly (a malformed record) or any incident fails, else 4 if
+/// any is pending or not proven, else 0.
 #[must_use]
-pub fn exit_code(incidents: &[IncidentReport]) -> u8 {
+pub fn exit_code(incidents: &[IncidentReport], anomalies: &[Anomaly]) -> u8 {
+    if !anomalies.is_empty() {
+        return 3;
+    }
     match incidents.iter().map(|i| i.verdict).max() {
         Some(IncidentVerdict::Fail) => 3,
         Some(IncidentVerdict::NotProven | IncidentVerdict::Pending) => 4,
@@ -317,7 +355,7 @@ fn reveal_of(incident: &Incident, params: &Params) -> Result<(UnixMillis, Reveal
             .map(|t| (t, RevealSource::Served))
             .ok_or_else(|| {
                 format!(
-                    "incident {}: the served revealedAt isn't an RFC 3339 time",
+                    "incident {}: the served reveal time isn't an RFC 3339 time",
                     incident.incident
                 )
             });
@@ -332,7 +370,8 @@ fn reveal_of(incident: &Incident, params: &Params) -> Result<(UnixMillis, Reveal
 }
 
 /// Checks one incident against the log's records. `seal_of(leaf)` is the first counted seal
-/// including `leaf`.
+/// including `leaf`; `now_ms` is the verifier's clock (an entry missing from the log is pending
+/// until its submission plus `P_mmd`).
 ///
 /// # Errors
 ///
@@ -343,6 +382,7 @@ pub fn evaluate(
     log: &LogRecords,
     seal_of: &dyn Fn(u64) -> Option<SealInfo>,
     params: &Params,
+    now_ms: UnixMillis,
 ) -> Result<IncidentReport, String> {
     let (revealed_at_ms, revealed_at_source) = reveal_of(incident, params)?;
     let mut notes = Vec::new();
@@ -358,7 +398,13 @@ pub fn evaluate(
             log_commitments.push(r.commitment());
         }
     }
-    let revealing_index = revealing_index(incident);
+    // Only against the default reveal time: an explicit one is the reveal, which every
+    // commitment must precede.
+    let revealing_index = if revealed_at_source == RevealSource::LatestSubmission {
+        revealing_index(incident)
+    } else {
+        None
+    };
     let valid_incident = rpl_tlog::record::valid_incident(&incident.incident);
     if !valid_incident {
         notes
@@ -371,12 +417,15 @@ pub fn evaluate(
         .map(|(i, a)| {
             assess(
                 a,
-                &incident.incident,
-                &mine,
-                revealed_at_ms,
+                &Ctx {
+                    incident: &incident.incident,
+                    mine: &mine,
+                    revealed_at_ms,
+                    now_ms,
+                    seal_of,
+                    params,
+                },
                 revealing_index == Some(i),
-                seal_of,
-                params,
             )
         })
         .collect::<Vec<_>>();
@@ -482,16 +531,20 @@ fn count_check(
     (unopened, fails, not_proven)
 }
 
-/// One assessment's checks: its commitment, its entry, its first counted seal, and the time.
-fn assess(
-    a: &crate::input::Assessment,
-    incident: &str,
-    mine: &[&(u64, AssessmentCommitment)],
+/// What every assessment of an incident is checked with.
+struct Ctx<'a> {
+    incident: &'a str,
+    /// The incident's records, in log order.
+    mine: &'a [&'a (u64, AssessmentCommitment)],
     revealed_at_ms: UnixMillis,
-    revealing: bool,
-    seal_of: &dyn Fn(u64) -> Option<SealInfo>,
-    params: &Params,
-) -> AssessmentReport {
+    now_ms: UnixMillis,
+    seal_of: &'a dyn Fn(u64) -> Option<SealInfo>,
+    params: &'a Params,
+}
+
+/// One assessment's checks: its commitment, its entry, its first counted seal, and the time.
+fn assess(a: &crate::input::Assessment, cx: &Ctx<'_>, revealing: bool) -> AssessmentReport {
+    let (revealed_at_ms, params) = (cx.revealed_at_ms, cx.params);
     let mut r = AssessmentReport {
         commitment: a.commitment().map(|c| hex(&c)),
         served_commitment: None,
@@ -504,6 +557,7 @@ fn assess(
         existence_bound_ms: None,
         existence_bound: None,
         margin_ms: None,
+        revealing_bound_ms: None,
         verdict: Verdict::Uncheckable,
         detail: String::new(),
         operator_time: None,
@@ -536,9 +590,32 @@ fn assess(
             ),
         ));
     }
-    find_entry(incident, commitment, mine, params, &mut r, &mut failures);
+    let mut missing_pending = None;
+    if let Some(missing) = find_entry(
+        cx.incident,
+        commitment,
+        cx.mine,
+        params,
+        &mut r,
+        &mut failures,
+    ) {
+        // The platform may still be appending it (retrying) until its submission plus P_mmd.
+        let until = a.submitted_at_ms.saturating_add(params.p_mmd_ms);
+        if cx.now_ms < until {
+            missing_pending = Some(format!(
+                "not in the log's checkpoint yet ({missing}); pending until {} (submission + P_mmd), \
+                 then a failure",
+                format_rfc3339(until)
+            ));
+        } else {
+            failures.push((
+                Verdict::NotInLog,
+                format!("{missing}, and P_mmd has passed since its submission"),
+            ));
+        }
+    }
     if let Some(leaf) = r.leaf {
-        r.seal = seal_of(leaf);
+        r.seal = (cx.seal_of)(leaf);
     }
     let (verdict, detail) = if let Some(f) = failures.iter().max_by_key(|(v, _)| *v) {
         (
@@ -549,29 +626,52 @@ fn assess(
                 .collect::<Vec<_>>()
                 .join("; "),
         )
+    } else if let Some(detail) = missing_pending {
+        (Verdict::Pending, detail)
     } else {
-        match r.seal.clone() {
-            None => (
-                Verdict::Pending,
-                "in the log, not yet in a counted seal".to_owned(),
-            ),
-            Some(s) if !s.mirrored => (
-                Verdict::Pending,
-                format!(
-                    "in the log and sealed (size {}), but the seal record at {} isn't mirrored yet",
-                    s.size, s.record_leaf
-                ),
-            ),
-            Some(s) => time_verdict(&s, revealed_at_ms, params.clock_skew_ms, revealing, &mut r),
-        }
+        seal_verdict(a, cx, revealing, &mut r)
     };
     r.verdict = verdict;
     r.detail = detail;
     r
 }
 
+/// The verdict of an entry found in the log, from its first counted seal: pending until that is
+/// mirrored, then the time check (with the revealing submission's bound, if it is that one).
+fn seal_verdict(
+    a: &crate::input::Assessment,
+    cx: &Ctx<'_>,
+    revealing: bool,
+    r: &mut AssessmentReport,
+) -> (Verdict, String) {
+    match r.seal.clone() {
+        None => (
+            Verdict::Pending,
+            "in the log, not yet in a counted seal".to_owned(),
+        ),
+        Some(s) if !s.mirrored => (
+            Verdict::Pending,
+            format!(
+                "in the log and sealed (size {}), but the seal record at {} isn't mirrored yet",
+                s.size, s.record_leaf
+            ),
+        ),
+        Some(s) => {
+            if revealing {
+                r.revealing_bound_ms = Some(
+                    a.submitted_at_ms
+                        .saturating_add(cx.params.p_mmd_ms)
+                        .saturating_add(cx.params.reveal_margin_ms),
+                );
+            }
+            time_verdict(&s, cx.revealed_at_ms, cx.params.clock_skew_ms, r)
+        }
+    }
+}
+
 /// Finds the expected entry for `commitment` among the incident's records `mine`: its leaf hash,
-/// its first leaf and any duplicates into `r`, or a [`Verdict::NotInLog`] failure.
+/// its first leaf and any duplicates into `r`. A [`Verdict::NotInLog`] failure if no entry can
+/// hold it; why not, if it is missing.
 fn find_entry(
     incident: &str,
     commitment: [u8; 32],
@@ -579,13 +679,16 @@ fn find_entry(
     params: &Params,
     r: &mut AssessmentReport,
     failures: &mut Vec<(Verdict, String)>,
-) {
+) -> Option<String> {
     let expected = AssessmentCommitment::new(&params.writer, &params.context, incident, commitment);
     match expected {
-        Err(e) => failures.push((
-            Verdict::NotInLog,
-            format!("no entry can hold this assessment: {e}"),
-        )),
+        Err(e) => {
+            failures.push((
+                Verdict::NotInLog,
+                format!("no entry can hold this assessment: {e}"),
+            ));
+            None
+        }
         Ok(expected) => {
             r.leaf_hash = Some(hex(&expected.leaf_hash().0));
             let mut leaves = mine
@@ -594,31 +697,29 @@ fn find_entry(
                 .map(|(l, _)| *l);
             r.leaf = leaves.next();
             r.duplicate_leaves = leaves.collect();
-            if r.leaf.is_none() {
-                let other_writer = mine.iter().any(|(_, rec)| rec.commitment() == commitment);
-                failures.push((
-                    Verdict::NotInLog,
-                    if other_writer {
-                        format!(
-                            "the log's checkpoint holds this commitment only under another writer than {}",
-                            params.writer
-                        )
-                    } else {
-                        "the log's checkpoint holds no entry for this commitment".into()
-                    },
-                ));
+            if r.leaf.is_some() {
+                return None;
             }
+            let other_writer = mine.iter().any(|(_, rec)| rec.commitment() == commitment);
+            Some(if other_writer {
+                format!(
+                    "the log's checkpoint holds this commitment only under another writer than {}",
+                    params.writer
+                )
+            } else {
+                "the log's checkpoint holds no entry for this commitment".into()
+            })
         }
     }
 }
 
 /// The time check of an entry whose first counted seal `s` is mirrored: `E = T_late + 1 s +
-/// P_clock_skew` against the reveal time. Fills in the times of `r`.
+/// P_clock_skew` against the reveal time (and, for the revealing submission, `r`'s
+/// `revealing_bound_ms`). Fills in the times of `r`.
 fn time_verdict(
     s: &SealInfo,
     revealed_at_ms: UnixMillis,
     clock_skew_ms: u64,
-    revealing: bool,
     r: &mut AssessmentReport,
 ) -> (Verdict, String) {
     let bound = s
@@ -637,11 +738,21 @@ fn time_verdict(
             Verdict::CommittedBeforeReveal,
             "existed strictly before E, at or before the reveal".to_owned(),
         ),
-        Some(e) if revealing => (
+        Some(e) if r.revealing_bound_ms.is_some_and(|b| e <= b) => (
             Verdict::Revealing,
             format!(
-                "the submission that revealed the others: E is {} ms after the reveal time, as it \
-                 must be for the revealing submission (its entry is appended at the reveal)",
+                "the submission that revealed the others (default reveal time): E is {} ms after \
+                 the reveal, within submission + P_mmd + P_reveal_margin ({})",
+                e - revealed_at_ms,
+                r.revealing_bound_ms.map(format_rfc3339).unwrap_or_default()
+            ),
+        ),
+        Some(e) if r.revealing_bound_ms.is_some() => (
+            Verdict::NotProven,
+            format!(
+                "the submission that revealed the others, appended late: E is after submission + \
+                 P_mmd + P_reveal_margin ({}), {} ms after the reveal",
+                r.revealing_bound_ms.map(format_rfc3339).unwrap_or_default(),
                 e - revealed_at_ms
             ),
         ),
@@ -676,7 +787,8 @@ impl std::fmt::Display for VerifyError {
 
 /// Runs `check-mirror`'s verification (refusing any verdict on a scan alarm, a fork or a
 /// mirror that doesn't verify), reads every entry of the log's checkpoint, checks every
-/// incident, and fetches each found entry's receipt for its operator time.
+/// incident (against `clock`'s time for "pending"), and fetches each found entry's receipt for its
+/// operator time.
 ///
 /// # Errors
 ///
@@ -722,9 +834,11 @@ pub async fn verify<H: Http, M: Mirror, C: Clock>(
             mirrored: head.is_some_and(|h| s.leaf_index() < h),
         })
     };
+    let now_ms = clock.now_ms();
     let mut out = Vec::with_capacity(incidents.len());
     for incident in incidents {
-        let mut r = evaluate(incident, &log, &seal_of, params).map_err(VerifyError::Input)?;
+        let mut r =
+            evaluate(incident, &log, &seal_of, params, now_ms).map_err(VerifyError::Input)?;
         for a in &mut r.assessments {
             if let (Some(leaf), Some(hash)) = (a.leaf, &a.leaf_hash) {
                 a.operator_time = Some(operator_time(log_config, http, leaf, hash).await);
@@ -732,7 +846,7 @@ pub async fn verify<H: Http, M: Mirror, C: Clock>(
         }
         out.push(r);
     }
-    let exit_code = exit_code(&out);
+    let exit_code = exit_code(&out, &log.anomalies);
     Ok(Report {
         schema: REPORT_SCHEMA,
         origin: report.log.origin.clone(),
@@ -742,6 +856,10 @@ pub async fn verify<H: Http, M: Mirror, C: Clock>(
         context: params.context.clone(),
         writer: params.writer.clone(),
         clock_skew_ms: params.clock_skew_ms,
+        p_mmd_ms: params.p_mmd_ms,
+        reveal_margin_ms: params.reveal_margin_ms,
+        checked_at_ms: now_ms,
+        checked_at: format_rfc3339(now_ms),
         context_records: log.records.len(),
         unknown_records: log.unknown_records,
         anomalies: log.anomalies,
