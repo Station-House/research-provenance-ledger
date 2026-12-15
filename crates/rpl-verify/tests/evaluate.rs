@@ -10,7 +10,7 @@ use rpl_verify::{
     input::{Incident, hex},
     verify::{
         Anomaly, DEFAULT_CONTEXT, DEFAULT_WRITER, IncidentReport, IncidentVerdict, LogRecords,
-        Params, RevealSource, SealInfo, Verdict, evaluate, exit_code,
+        Params, RevealSource, SealInfo, UnknownRecord, Verdict, evaluate, exit_code,
     },
 };
 use serde_json::json;
@@ -115,7 +115,7 @@ fn every_assessment_committed_before_the_reveal() {
     );
     assert_eq!(r.log_commitments.len(), 3);
     assert_eq!(r.unopened_commitments, Vec::<String>::new());
-    assert_eq!(exit_code(&[r], &[]), 0);
+    assert_eq!(exit_code(&[r], &[], &[]), 0);
 }
 
 /// `E ≤ revealed_at` passes, at the boundary too; one millisecond later is not proven.
@@ -147,7 +147,7 @@ fn the_boundary() {
     let r = check(inc, &log, &sealed_at(t_late + 1), &p);
     assert_eq!(r.assessments[0].verdict, Verdict::NotProven);
     assert_eq!(r.assessments[0].margin_ms, Some(-1));
-    assert_eq!(exit_code(&[r], &[]), 4);
+    assert_eq!(exit_code(&[r], &[], &[]), 4);
     // The skew is part of the bound.
     p.clock_skew_ms = 0;
     p.revealed_at = Some(t_late + 1000);
@@ -266,7 +266,7 @@ fn pending_until_sealed_and_mirrored() {
     assert_eq!(verdicts(&r), vec![Verdict::Pending, Verdict::Pending]);
     assert!(r.assessments[1].detail.contains("isn't mirrored"));
     assert_eq!(r.verdict, IncidentVerdict::Pending);
-    assert_eq!(exit_code(&[r], &[]), 4);
+    assert_eq!(exit_code(&[r], &[], &[]), 4);
 }
 
 #[test]
@@ -302,7 +302,7 @@ fn not_in_the_log() {
     assert_eq!(r.verdict, IncidentVerdict::Fail);
     let r = check(inc, &log_of(&[]), &sealed_at(T0), &p);
     assert_eq!(verdicts(&r), vec![Verdict::NotInLog; 2]);
-    assert_eq!(exit_code(&[r], &[]), 3);
+    assert_eq!(exit_code(&[r], &[], &[]), 3);
 }
 
 #[test]
@@ -450,6 +450,21 @@ fn records_are_classified() {
     assert_eq!(log.records, vec![(1, mine)]);
     assert_eq!(log.unknown_records, 2);
     assert_eq!(
+        log.unknown,
+        vec![
+            UnknownRecord {
+                leaf: 4,
+                class: "unknown-version",
+                kind: None
+            },
+            UnknownRecord {
+                leaf: 5,
+                class: "unknown-kind",
+                kind: Some("future-kind/1".into())
+            },
+        ]
+    );
+    assert_eq!(
         log.anomalies.iter().map(|a| a.leaf).collect::<Vec<_>>(),
         vec![3, 8]
     );
@@ -464,20 +479,108 @@ fn exit_codes() {
     let pass = check(inc, &log_of(&[record("p", &specs[0])]), &sealed_at(T0), &p);
     let pending = check(inc, &log_of(&[record("p", &specs[0])]), &|_| None, &p);
     let fail = check(inc, &log_of(&[]), &sealed_at(T0), &p);
-    assert_eq!(exit_code(std::slice::from_ref(&pass), &[]), 0);
-    assert_eq!(exit_code(&[pass.clone(), pending.clone()], &[]), 4);
-    assert_eq!(exit_code(&[pending, fail, pass.clone()], &[]), 3);
-    assert_eq!(exit_code(&[], &[]), 0);
+    assert_eq!(exit_code(std::slice::from_ref(&pass), &[], &[]), 0);
+    assert_eq!(exit_code(&[pass.clone(), pending.clone()], &[], &[]), 4);
+    assert_eq!(
+        exit_code(&[pending, fail.clone(), pass.clone()], &[], &[]),
+        3
+    );
+    assert_eq!(exit_code(&[], &[], &[]), 0);
     // A malformed record anywhere fails the run, whatever the incidents' verdicts (O28).
     let anomaly = Anomaly {
         leaf: 9,
         error: "malformed".into(),
     };
     assert_eq!(
-        exit_code(std::slice::from_ref(&pass), std::slice::from_ref(&anomaly)),
+        exit_code(
+            std::slice::from_ref(&pass),
+            std::slice::from_ref(&anomaly),
+            &[]
+        ),
         3
     );
-    assert_eq!(exit_code(&[], &[anomaly]), 3);
+    assert_eq!(exit_code(&[], std::slice::from_ref(&anomaly), &[]), 3);
+    // A record this build can't read: never a pass (exit 4 at best); a failure still wins.
+    let unknown = UnknownRecord {
+        leaf: 10,
+        class: "unknown-kind",
+        kind: Some("assessment-commitment/2".into()),
+    };
+    let u = std::slice::from_ref(&unknown);
+    assert_eq!(exit_code(std::slice::from_ref(&pass), &[], u), 4);
+    assert_eq!(exit_code(&[], &[], u), 4);
+    assert_eq!(exit_code(&[pass.clone(), fail.clone()], &[], u), 3);
+    assert_eq!(exit_code(std::slice::from_ref(&pass), &[anomaly], u), 3);
+}
+
+/// A reveal time (served or given) or a submission time later than the verifier's clock plus
+/// `P_clock_skew` is from the future: it fails. At the bound it doesn't.
+#[test]
+fn times_from_the_future_fail() {
+    let specs = three();
+    let log = log_of(&specs.iter().map(|s| record("ft", s)).collect::<Vec<_>>());
+    let seal = sealed_at(T0);
+    let now = T0 + 600_000;
+    // A given reveal time: at now + skew it stands; 1 ms later it fails the incident.
+    let inc = incidents(&[served_incident("ft", &specs)]).remove(0);
+    let mut p = params();
+    p.revealed_at = Some(now + SKEW);
+    let r = check_at(&inc, &log, &seal, &p, now);
+    assert_eq!(r.verdict, IncidentVerdict::Pass);
+    p.revealed_at = Some(now + SKEW + 1);
+    let r = check_at(&inc, &log, &seal, &p, now);
+    assert_eq!(r.verdict, IncidentVerdict::Fail);
+    assert!(r.notes.iter().any(|n| n.contains("from the future")));
+    assert_eq!(verdicts(&r), vec![Verdict::CommittedBeforeReveal; 3]);
+    // A served one, likewise.
+    let mut v = served_incident("ft", &specs);
+    v["incident"]["assessment"]["revealedAt"] = json!("2030-01-01T00:00:00Z");
+    let inc = incidents(&[v]).remove(0);
+    let r = check_at(&inc, &log, &seal, &params(), now);
+    assert_eq!(r.revealed_at_source, RevealSource::Served);
+    assert_eq!(r.verdict, IncidentVerdict::Fail);
+    // A submission time: at now + skew it stands (the default reveal time is that submission);
+    // 1 ms later it fails the assessment.
+    let late = vec![spec(T0, 1), spec(T0 + 10_000, 2), spec(now + SKEW, 3)];
+    let log = log_of(&late.iter().map(|s| record("fs", s)).collect::<Vec<_>>());
+    let inc = incidents(&[served_incident("fs", &late)]).remove(0);
+    let r = check_at(&inc, &log, &seal, &params(), now);
+    assert_eq!(r.verdict, IncidentVerdict::Pass, "{r:#?}");
+    let later = vec![spec(T0, 1), spec(T0 + 10_000, 2), spec(now + SKEW + 1, 3)];
+    let log = log_of(&later.iter().map(|s| record("fs", s)).collect::<Vec<_>>());
+    let inc = incidents(&[served_incident("fs", &later)]).remove(0);
+    let r = check_at(&inc, &log, &seal, &params(), now);
+    assert_eq!(r.assessments[2].verdict, Verdict::SubmittedInFuture);
+    assert!(r.assessments[2].detail.contains("from the future"));
+    assert_eq!(r.verdict, IncidentVerdict::Fail);
+    assert_eq!(exit_code(&[r], &[], &[]), 3);
+}
+
+/// `T_late + 1 s + P_clock_skew` overflowing reports an out-of-range clock skew, not a seal
+/// without attested time; still not proven.
+#[test]
+fn an_overflowing_bound_names_the_skew() {
+    let specs = vec![spec(T0, 1)];
+    let inc = &incidents(&[served_incident("ov", &specs)])[0];
+    let log = log_of(&[record("ov", &specs[0])]);
+    let mut p = params();
+    p.revealed_at = Some(T0 + 600_000);
+    p.clock_skew_ms = u64::MAX - T0;
+    let r = check_at(inc, &log, &sealed_at(T0), &p, LATER);
+    assert_eq!(r.assessments[0].verdict, Verdict::NotProven);
+    assert!(
+        r.assessments[0].detail.contains("out of range"),
+        "{}",
+        r.assessments[0].detail
+    );
+    assert_eq!(r.assessments[0].existence_bound_ms, None);
+    let none = |leaf: u64| {
+        let mut s = sealed_at(T0)(leaf)?;
+        s.t_late_ms = None;
+        Some(s)
+    };
+    let r = check_at(inc, &log, &none, &params(), LATER);
+    assert!(r.assessments[0].detail.contains("no attested time"));
 }
 
 /// The revealing submission passes only within `submitted_at + P_mmd + P_reveal_margin`: an

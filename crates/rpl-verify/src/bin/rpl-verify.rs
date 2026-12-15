@@ -11,7 +11,8 @@
 //! `mirror_dir` a clean clone of the checkpoint mirror. Exit codes: 0 every check passed; 1 usage,
 //! configuration or input error; 2 transient (the network, a tile that doesn't authenticate); 3 a
 //! check failed, a malformed record is in the log, or the log and mirror didn't verify (a scan
-//! alarm, a fork, a mirror that doesn't verify: no verdict is given); 4 nothing failed, but something is pending or not proven. See the
+//! alarm, a fork, a mirror that doesn't verify: no verdict is given); 4 nothing failed, but
+//! something is pending or not proven, or the log holds a record this build can't read. See the
 //! crate's README.
 
 use std::{collections::BTreeMap, path::PathBuf, process::ExitCode, time::Duration};

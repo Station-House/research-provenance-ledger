@@ -343,3 +343,96 @@ fn reveal_times_from_both_shapes() {
     bad["assessments"][0]["revealed_at"] = json!(5);
     assert!(parse(&serde_json::to_vec(&bad).unwrap(), "b").is_err());
 }
+
+/// The served incident's `revealedAt` and its view's: a JSON `null` in either is none (the other
+/// still counts); both served must agree; a non-string is refused.
+#[test]
+fn incident_and_view_reveal_times() {
+    let base = served_incident("rv", &[spec(1_796_860_800_000, 1)]);
+    let read = |v: &Value| parse(&serde_json::to_vec(v).unwrap(), "x").map(|p| p.revealed_at);
+    // The incident's null doesn't hide the view's.
+    let mut v = base.clone();
+    v["incident"]["revealedAt"] = Value::Null;
+    v["incident"]["assessment"]["revealedAt"] = json!("2026-12-10T00:00:05Z");
+    assert_eq!(read(&v).unwrap().as_deref(), Some("2026-12-10T00:00:05Z"));
+    // Nor the view's null the incident's.
+    let mut v = base.clone();
+    v["incident"]["revealedAt"] = json!("2026-12-10T00:00:05Z");
+    v["incident"]["assessment"]["revealedAt"] = Value::Null;
+    assert_eq!(read(&v).unwrap().as_deref(), Some("2026-12-10T00:00:05Z"));
+    // Both, the same time written differently: fine.
+    let mut v = base.clone();
+    v["incident"]["revealedAt"] = json!("2026-12-10T00:00:05Z");
+    v["incident"]["assessment"]["revealedAt"] = json!("2026-12-10T00:00:05.000Z");
+    assert!(read(&v).unwrap().is_some());
+    // Disagreeing: an input error.
+    v["incident"]["assessment"]["revealedAt"] = json!("2026-12-10T00:00:06Z");
+    let e = read(&v).unwrap_err();
+    assert!(e.0.contains("two different reveal times"), "{e}");
+    // A non-string in either: an input error, whatever the other says.
+    let mut v = base.clone();
+    v["incident"]["revealedAt"] = json!("2026-12-10T00:00:05Z");
+    v["incident"]["assessment"]["revealedAt"] = json!(5);
+    assert!(read(&v).is_err());
+    let mut v = base.clone();
+    v["incident"]["revealedAt"] = json!(true);
+    assert!(read(&v).is_err());
+    // Both null: none (the default reveal time applies).
+    let mut v = base;
+    v["incident"]["revealedAt"] = Value::Null;
+    v["incident"]["assessment"]["revealedAt"] = Value::Null;
+    assert_eq!(read(&v).unwrap(), None);
+}
+
+/// With provenance, a missing (`null`) served commitment is uncheckable: never a pass on the
+/// recomputed commitment alone.
+#[test]
+fn provenance_without_a_commitment_is_uncheckable() {
+    let mut v = served_incident("nc", &[spec(1_796_860_800_000, 1)]);
+    at(&mut v)["provenance"]["commitment"] = Value::Null;
+    let a = first(&v).unwrap();
+    assert_eq!(a.recomputed, Err(Uncheckable::MalformedCommitment));
+    assert_eq!(a.served_commitment, None);
+}
+
+/// Across inputs, the same payload counts once only if the served commitments agree too:
+/// otherwise both are kept, so the differing one surfaces as a mismatch.
+#[test]
+fn a_differing_served_commitment_is_kept() {
+    let v = served_incident("dc", &[spec(1_796_860_800_000, 1)]);
+    let mut w = v.clone();
+    at(&mut w)["provenance"]["commitment"] = json!("ab".repeat(32));
+    let both = group(vec![
+        parse(&serde_json::to_vec(&v).unwrap(), "v").unwrap(),
+        parse(&serde_json::to_vec(&w).unwrap(), "w").unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(both[0].assessments.len(), 2);
+    assert_eq!(
+        both[0].assessments[1].served_commitment.as_deref(),
+        Some("ab".repeat(32).as_str())
+    );
+    let same = group(vec![
+        parse(&serde_json::to_vec(&v).unwrap(), "v").unwrap(),
+        parse(&serde_json::to_vec(&v).unwrap(), "v2").unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(same[0].assessments.len(), 1);
+}
+
+/// A revealed served view with no assessments is an input error (it would silently drop out).
+#[test]
+fn a_revealed_view_without_assessments_is_refused() {
+    let mut v = served_incident("empty", &[spec(1_796_860_800_000, 1)]);
+    v["incident"]["assessment"]["assessments"] = json!([]);
+    let e = parse(&serde_json::to_vec(&v).unwrap(), "x").err().unwrap();
+    assert!(e.0.contains("empty"), "{e}");
+    let view = v["incident"]["assessment"].take();
+    assert!(
+        parse(
+            &serde_json::to_vec(&json!({ "assessment": view })).unwrap(),
+            "y"
+        )
+        .is_err()
+    );
+}

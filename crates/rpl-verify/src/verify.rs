@@ -75,6 +75,20 @@ pub struct Anomaly {
     pub error: String,
 }
 
+/// A record entry this build can't read: a later record version, or a kind it doesn't know. It
+/// keeps the run from passing (at best exit 4): the count check needs every commitment for the
+/// incident, and a later kind may carry one, so only a newer verifier can vouch for the count.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UnknownRecord {
+    /// Its leaf index.
+    pub leaf: u64,
+    /// `unknown-version` (a first line `rpl-record/v<N>`, `<N>` not 1) or `unknown-kind`.
+    pub class: &'static str,
+    /// The kind, for `unknown-kind` (from a well-formed `kind` line, so `<name>/<version>` in
+    /// lowercase ASCII); `None` for `unknown-version`.
+    pub kind: Option<String>,
+}
+
 /// What the log holds that the check reads: its records for the context, in log order.
 #[derive(Clone, Debug, Default)]
 pub struct LogRecords {
@@ -87,8 +101,11 @@ pub struct LogRecords {
     pub records: Vec<(u64, AssessmentCommitment)>,
     /// Malformed record entries, in log order (any context: a malformed one has none).
     pub anomalies: Vec<Anomaly>,
-    /// Entries of a record version or kind this build doesn't read (skipped).
+    /// Entries of a record version or kind this build doesn't read: how many.
     pub unknown_records: u64,
+    /// Those entries, in log order (any context: this build can't tell). Any one keeps the run
+    /// from passing (at best exit 4).
+    pub unknown: Vec<UnknownRecord>,
 }
 
 impl LogRecords {
@@ -100,17 +117,21 @@ impl LogRecords {
                     self.records.push((leaf, r));
                 }
             }
-            EntryClass::Record(_)
-            | EntryClass::UnknownRecordVersion
-            | EntryClass::UnknownRecordKind(_) => {
-                self.unknown_records += 1;
-            }
+            // A kind this build parses but doesn't check (none yet), or one it doesn't know.
+            EntryClass::Record(r) => self.unknown(leaf, "unknown-kind", Some(r.kind().to_owned())),
+            EntryClass::UnknownRecordKind(kind) => self.unknown(leaf, "unknown-kind", Some(kind)),
+            EntryClass::UnknownRecordVersion => self.unknown(leaf, "unknown-version", None),
             EntryClass::MalformedRecord(e) => self.anomalies.push(Anomaly {
                 leaf,
                 error: e.to_string(),
             }),
             _ => {}
         }
+    }
+
+    fn unknown(&mut self, leaf: u64, class: &'static str, kind: Option<String>) {
+        self.unknown_records += 1;
+        self.unknown.push(UnknownRecord { leaf, class, kind });
     }
 }
 
@@ -178,6 +199,9 @@ pub enum Verdict {
     NotProven,
     /// Submitted after the reveal time it's checked against: the times contradict each other.
     SubmittedAfterReveal,
+    /// Its `submittedAt` is after the verifier's clock plus `P_clock_skew`: a time from the
+    /// future, so provably false.
+    SubmittedInFuture,
     /// The expected entry isn't in the log's checkpoint, and `P_mmd` has passed since its
     /// submission.
     NotInLog,
@@ -315,14 +339,17 @@ pub struct Report {
     pub checked_at: String,
     /// Records for the context.
     pub context_records: usize,
-    /// Record entries of an unknown version or kind (skipped).
+    /// Record entries of an unknown version or kind: how many.
     pub unknown_records: u64,
+    /// Those entries: any one keeps the run from passing (at best exit 4); a newer verifier may
+    /// read them.
+    pub unknown: Vec<UnknownRecord>,
     /// Malformed record entries: any fails the run (exit 3), whatever the incidents' verdicts.
     pub anomalies: Vec<Anomaly>,
     /// Each incident's result.
     pub incidents: Vec<IncidentReport>,
     /// The exit code: 0 all passed, 3 something failed (or an anomaly), 4 something pending or
-    /// not proven.
+    /// not proven, or a record this build can't read.
     pub exit_code: u8,
 }
 
@@ -330,15 +357,20 @@ pub struct Report {
 pub const REPORT_SCHEMA: &str = "rpl-verify/assessments/v1";
 
 /// The run's exit code: 3 if any anomaly (a malformed record) or any incident fails, else 4 if
-/// any is pending or not proven, else 0.
+/// the log holds a record this build can't read or any incident is pending or not proven, else 0.
 #[must_use]
-pub fn exit_code(incidents: &[IncidentReport], anomalies: &[Anomaly]) -> u8 {
+pub fn exit_code(
+    incidents: &[IncidentReport],
+    anomalies: &[Anomaly],
+    unknown: &[UnknownRecord],
+) -> u8 {
     if !anomalies.is_empty() {
         return 3;
     }
     match incidents.iter().map(|i| i.verdict).max() {
         Some(IncidentVerdict::Fail) => 3,
         Some(IncidentVerdict::NotProven | IncidentVerdict::Pending) => 4,
+        _ if !unknown.is_empty() => 4,
         _ => 0,
     }
 }
@@ -371,7 +403,8 @@ fn reveal_of(incident: &Incident, params: &Params) -> Result<(UnixMillis, Reveal
 
 /// Checks one incident against the log's records. `seal_of(leaf)` is the first counted seal
 /// including `leaf`; `now_ms` is the verifier's clock (an entry missing from the log is pending
-/// until its submission plus `P_mmd`).
+/// until its submission plus `P_mmd`; a reveal or submission time after it plus `P_clock_skew`
+/// fails).
 ///
 /// # Errors
 ///
@@ -410,6 +443,21 @@ pub fn evaluate(
         notes
             .push("the incident id isn't a valid record incident: no entry can name it".to_owned());
     }
+    // A served or given reveal time later than now (plus the skew) is provably false: the
+    // revealed data is being read now. (The default, the latest submission, is checked with each
+    // submission below.)
+    let now_bound = now_ms.saturating_add(params.clock_skew_ms);
+    let future_reveal =
+        revealed_at_source != RevealSource::LatestSubmission && revealed_at_ms > now_bound;
+    if future_reveal {
+        notes.push(format!(
+            "the reveal time {} ({}) is after the verifier's clock {} plus P_clock_skew: a time \
+             from the future",
+            format_rfc3339(revealed_at_ms),
+            revealed_at_source.as_str(),
+            format_rfc3339(now_ms)
+        ));
+    }
     let assessments = incident
         .assessments
         .iter()
@@ -431,7 +479,7 @@ pub fn evaluate(
         .collect::<Vec<_>>();
     let (unopened, count_fails, count_not_proven) =
         count_check(incident, &log_commitments, &mut notes);
-    let incident_fails = !valid_incident || count_fails;
+    let incident_fails = !valid_incident || count_fails || future_reveal;
     let incident_not_proven = count_not_proven;
     if incident.assessments.len() < ASSESSMENTS_PER_INCIDENT {
         notes.push(format!(
@@ -590,6 +638,17 @@ fn assess(a: &crate::input::Assessment, cx: &Ctx<'_>, revealing: bool) -> Assess
             ),
         ));
     }
+    if a.submitted_at_ms > cx.now_ms.saturating_add(params.clock_skew_ms) {
+        failures.push((
+            Verdict::SubmittedInFuture,
+            format!(
+                "submitted at {} (as served), after the verifier's clock {} plus P_clock_skew: a \
+                 time from the future",
+                a.submitted_at,
+                format_rfc3339(cx.now_ms)
+            ),
+        ));
+    }
     let mut missing_pending = None;
     if let Some(missing) = find_entry(
         cx.incident,
@@ -722,23 +781,34 @@ fn time_verdict(
     clock_skew_ms: u64,
     r: &mut AssessmentReport,
 ) -> (Verdict, String) {
-    let bound = s
-        .t_late_ms
-        .and_then(|t| t.checked_add(ONE_SECOND_MS)?.checked_add(clock_skew_ms));
     r.t_late = s.t_late_ms.map(format_rfc3339);
-    r.existence_bound_ms = bound;
-    r.existence_bound = bound.map(format_rfc3339);
-    r.margin_ms = bound.map(|e| i128::from(revealed_at_ms) - i128::from(e));
-    match bound {
-        None => (
+    let Some(t_late) = s.t_late_ms else {
+        return (
             Verdict::NotProven,
             "the seal carries no attested time".to_owned(),
-        ),
-        Some(e) if e <= revealed_at_ms => (
+        );
+    };
+    let Some(bound) = t_late
+        .checked_add(ONE_SECOND_MS)
+        .and_then(|t| t.checked_add(clock_skew_ms))
+    else {
+        return (
+            Verdict::NotProven,
+            format!(
+                "T_late + 1 s + P_clock_skew is out of range: the clock skew ({clock_skew_ms} ms) \
+                 is too large"
+            ),
+        );
+    };
+    r.existence_bound_ms = Some(bound);
+    r.existence_bound = Some(format_rfc3339(bound));
+    r.margin_ms = Some(i128::from(revealed_at_ms) - i128::from(bound));
+    match bound {
+        e if e <= revealed_at_ms => (
             Verdict::CommittedBeforeReveal,
             "existed strictly before E, at or before the reveal".to_owned(),
         ),
-        Some(e) if r.revealing_bound_ms.is_some_and(|b| e <= b) => (
+        e if r.revealing_bound_ms.is_some_and(|b| e <= b) => (
             Verdict::Revealing,
             format!(
                 "the submission that revealed the others (default reveal time): E is {} ms after \
@@ -747,7 +817,7 @@ fn time_verdict(
                 r.revealing_bound_ms.map(format_rfc3339).unwrap_or_default()
             ),
         ),
-        Some(e) if r.revealing_bound_ms.is_some() => (
+        e if r.revealing_bound_ms.is_some() => (
             Verdict::NotProven,
             format!(
                 "the submission that revealed the others, appended late: E is after submission + \
@@ -756,7 +826,7 @@ fn time_verdict(
                 e - revealed_at_ms
             ),
         ),
-        Some(e) => (
+        e => (
             Verdict::NotProven,
             format!(
                 "E is {} ms after the reveal time: attested time can't show it was appended \
@@ -846,7 +916,7 @@ pub async fn verify<H: Http, M: Mirror, C: Clock>(
         }
         out.push(r);
     }
-    let exit_code = exit_code(&out, &log.anomalies);
+    let exit_code = exit_code(&out, &log.anomalies, &log.unknown);
     Ok(Report {
         schema: REPORT_SCHEMA,
         origin: report.log.origin.clone(),
@@ -862,6 +932,7 @@ pub async fn verify<H: Http, M: Mirror, C: Clock>(
         checked_at: format_rfc3339(now_ms),
         context_records: log.records.len(),
         unknown_records: log.unknown_records,
+        unknown: log.unknown,
         anomalies: log.anomalies,
         incidents: out,
         exit_code,

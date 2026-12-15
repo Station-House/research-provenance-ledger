@@ -21,8 +21,8 @@ use rpl_tlog::{BatchTree, ReceiptWire, memlog::MemLog, time::committed_before};
 use rpl_verify::{
     input::{Incident, hex},
     verify::{
-        DEFAULT_CONTEXT, DEFAULT_WRITER, IncidentVerdict, Params, Report, Verdict, VerifyError,
-        verify,
+        DEFAULT_CONTEXT, DEFAULT_WRITER, IncidentVerdict, Params, Report, UnknownRecord, Verdict,
+        VerifyError, verify,
     },
 };
 use support::{Spec, incidents, record, record_by, served_incident, spec};
@@ -138,7 +138,7 @@ async fn every_verdict_from_one_log() {
         )
         .to_bytes(),
     );
-    append(&world, b"rpl-record/v1\nkind future-kind/1\n");
+    let unknown_leaf = append(&world, b"rpl-record/v1\nkind future-kind/1\n");
     let bad_leaf = append(
         &world,
         b"rpl-record/v1\nkind assessment-commitment/1\ntier x\n",
@@ -167,15 +167,17 @@ async fn every_verdict_from_one_log() {
     // late: revealed before E = t0 + 3 s.
     p.revealed_at_by_incident
         .insert("late-incident".into(), t0 + 2_999);
-    // the rest: an hour on (the pass incident keeps its own default).
+    // the rest: at t0 + 90 s, after every submission and before the verifier's clock at the
+    // second check (a reveal time after the verifier's clock is from the future, and fails); the
+    // pass incident keeps its own default.
     p.revealed_at_by_incident
-        .insert("extra-incident".into(), t0 + 3_600_000);
+        .insert("extra-incident".into(), t0 + 90_000);
     p.revealed_at_by_incident
-        .insert("missing-incident".into(), t0 + 3_600_000);
+        .insert("missing-incident".into(), t0 + 90_000);
     p.revealed_at_by_incident
-        .insert("mismatch-incident".into(), t0 + 3_600_000);
+        .insert("mismatch-incident".into(), t0 + 90_000);
     p.revealed_at_by_incident
-        .insert("pending-incident".into(), t0 + 3_600_000);
+        .insert("pending-incident".into(), t0 + 90_000);
     // Within P_mmd of its submission, the missing commitment is pending (the platform may still be
     // appending it); once P_mmd has passed, it fails.
     let r = check(&world, &mirror, &incidents, &p).await.unwrap();
@@ -190,6 +192,14 @@ async fn every_verdict_from_one_log() {
     assert_eq!(r.log_size, world.checkpoint().size);
     assert_eq!(r.mirror_head_size, mirror.head_checkpoint().map(|c| c.size));
     assert_eq!(r.unknown_records, 1);
+    assert_eq!(
+        r.unknown,
+        vec![UnknownRecord {
+            leaf: unknown_leaf,
+            class: "unknown-kind",
+            kind: Some("future-kind/1".into())
+        }]
+    );
     assert_eq!(r.anomalies.len(), 1);
     assert_eq!(r.anomalies[0].leaf, bad_leaf);
 
@@ -237,7 +247,7 @@ async fn every_verdict_from_one_log() {
     assert_eq!(i.assessments[0].verdict, Verdict::Mismatch);
 
     let i = by_name(&r, "pending-incident");
-    assert_eq!(i.verdict, IncidentVerdict::Pending);
+    assert_eq!(i.verdict, IncidentVerdict::Pending, "{i:#?}");
     assert_eq!(i.assessments[0].verdict, Verdict::Pending);
 
     assert_eq!(r.exit_code, 3);
@@ -266,10 +276,42 @@ async fn an_anomaly_fails_an_otherwise_clean_run() {
     let incs = incidents(&[served_incident("fine", &specs)]);
     let mut p = params();
     p.revealed_at = Some(START_MS + 3_000);
+    // The verifier runs after the reveal (a reveal time after its clock is from the future).
+    world.now.set(START_MS + 10_000);
     let r = check(&world, &mirror, &incs, &p).await.unwrap();
     assert_eq!(r.incidents[0].verdict, IncidentVerdict::Pass);
     assert_eq!(r.anomalies.len(), 1);
     assert_eq!(r.exit_code, 3);
+}
+
+/// A record this build can't read (an unknown version or kind) keeps an otherwise clean run from
+/// passing: exit 4, reported apart from the incidents (a newer verifier may read it).
+#[tokio::test]
+async fn an_unreadable_record_keeps_a_clean_run_from_passing() {
+    for entry in [
+        &b"rpl-record/v2\nanything\n"[..],
+        &b"rpl-record/v1\nkind assessment-commitment/2\nwhatever follows\n"[..],
+    ] {
+        let world = World::new();
+        let mirror = MemMirror::default();
+        let specs = vec![spec(START_MS, 1)];
+        append_all(&world, "fine", &specs);
+        let leaf = append(&world, entry);
+        seal(&world, &mirror).await;
+        let incs = incidents(&[served_incident("fine", &specs)]);
+        let mut p = params();
+        p.revealed_at = Some(START_MS + 3_000);
+        world.now.set(START_MS + 10_000);
+        let r = check(&world, &mirror, &incs, &p).await.unwrap();
+        assert_eq!(r.incidents[0].verdict, IncidentVerdict::Pass);
+        assert_eq!(r.anomalies.len(), 0);
+        assert_eq!(r.unknown.len(), 1);
+        assert_eq!(r.unknown[0].leaf, leaf);
+        assert_eq!(r.exit_code, 4);
+        let text = rpl_verify::text::render(&r);
+        assert!(text.contains("UNREADABLE RECORD"), "{text}");
+        assert!(text.contains("NOT A PASS"), "{text}");
+    }
 }
 
 /// A clean log: exit 0, with the operator's receipt time beside each found entry.
@@ -292,6 +334,7 @@ async fn a_clean_pass_with_operator_times() {
     let incs = incidents(&[served_incident("clean", &specs)]);
     let mut p = params();
     p.revealed_at = Some(t0 + 3_000);
+    world.now.set(t0 + 10_000);
     let r = check(&world, &mirror, &incs, &p).await.unwrap();
     assert_eq!(r.exit_code, 0, "{r:#?}");
     let a = &r.incidents[0].assessments;
@@ -359,7 +402,8 @@ async fn sealed_but_not_mirrored_is_pending() {
     assert!(run(&world, &config(&world), &mirror).await.is_err());
     let incs = incidents(&[served_incident("later", &late)]);
     let mut p = params();
-    p.revealed_at = Some(START_MS + 3_600_000);
+    p.revealed_at = Some(START_MS + 3_000);
+    world.now.set(START_MS + 10_000);
     let r = check(&world, &mirror, &incs, &p).await.unwrap();
     assert_eq!(r.counted_seals, 2);
     let a = &r.incidents[0].assessments[0];

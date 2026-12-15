@@ -11,6 +11,7 @@ fn verdict_word(v: Verdict) -> &'static str {
         Verdict::Pending => "PENDING",
         Verdict::NotProven => "NOT PROVEN",
         Verdict::SubmittedAfterReveal => "FAIL (submitted after the reveal)",
+        Verdict::SubmittedInFuture => "FAIL (submitted in the future)",
         Verdict::NotInLog => "FAIL (not in the log)",
         Verdict::Mismatch => "FAIL (commitment mismatch)",
         Verdict::Uncheckable => "FAIL (uncheckable)",
@@ -52,11 +53,17 @@ pub fn render(r: &Report) -> String {
         r.reveal_margin_ms,
         r.checked_at
     );
-    if r.unknown_records > 0 {
+    for u in &r.unknown {
         let _ = writeln!(
             s,
-            "note: {} record(s) of a version or kind this build doesn't read (skipped)",
-            r.unknown_records
+            "UNREADABLE RECORD (keeps the run from passing): a record of {} at leaf {}: the log \
+             holds records this verifier can't read, so the commitment counts can't be vouched \
+             for; a newer verifier may read them",
+            u.kind.as_deref().map_or_else(
+                || "an unknown record version".to_owned(),
+                |k| format!("the unknown kind {k}")
+            ),
+            u.leaf
         );
     }
     for a in &r.anomalies {
@@ -96,6 +103,14 @@ pub fn render(r: &Report) -> String {
                  the incidents' verdicts"
             }
             3 => "result: a check FAILED",
+            4 if !r.unknown.is_empty()
+                && r.incidents
+                    .iter()
+                    .all(|i| i.verdict == IncidentVerdict::Pass) =>
+            {
+                "result: NOT A PASS: every incident's checks passed, but the log holds records \
+                 this verifier can't read (see UNREADABLE RECORD above): a newer verifier may"
+            }
             _ => "result: nothing failed, but something is pending or not proven",
         }
     );

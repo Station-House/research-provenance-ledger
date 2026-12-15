@@ -72,7 +72,8 @@ pub enum Uncheckable {
     NoCommitment,
     /// A commitment version this verifier doesn't recompute.
     UnknownVersion(String),
-    /// The served commitment isn't 64 lowercase hex digits.
+    /// With provenance, the served commitment is missing (`null`) or isn't 64 lowercase hex
+    /// digits.
     MalformedCommitment,
     /// A value in the payload has no canonical form ([`CanonError`]).
     Canonical(CanonError),
@@ -91,7 +92,7 @@ impl std::fmt::Display for Uncheckable {
                 "commitment version {v} isn't one this verifier recomputes"
             ),
             Self::MalformedCommitment => {
-                f.write_str("the served commitment isn't 64 lowercase hex digits")
+                f.write_str("the served commitment is missing or isn't 64 lowercase hex digits")
             }
             Self::Canonical(e) => write!(f, "the payload has no canonical JSON: {e}"),
             Self::ExportSchema(v) => write!(
@@ -274,8 +275,11 @@ fn assessment(f: &Fields<'_>, at: &str) -> Result<Assessment, InputError> {
         ))
     } else if served_commitment
         .as_deref()
-        .is_some_and(|c| parse_commitment_hex(c).is_none())
+        .and_then(parse_commitment_hex)
+        .is_none()
     {
+        // With provenance, a commitment must be served: a missing (`null`) one is as uncheckable
+        // as a malformed one, never a pass on the recomputed commitment alone.
         Err(Uncheckable::MalformedCommitment)
     } else {
         Ok(())
@@ -437,15 +441,16 @@ pub fn parse(bytes: &[u8], name: &str) -> Result<Parsed, InputError> {
     let Some(top) = v.as_object() else {
         return err(format!("{name}: not a JSON object"));
     };
-    let (view, revealed_at, at) = if let Some(inc) = top.get("incident") {
+    // The served incident's own `revealedAt`, if any (a JSON `null` is none).
+    let (view, incident_revealed_at, at) = if let Some(inc) = top.get("incident") {
         let Some(inc) = inc.as_object() else {
             return err(format!("{name}: \"incident\" isn't an object"));
         };
         let view = field(inc, "assessment", &format!("{name}: incident"))?;
-        let ra = inc.get("revealedAt").or_else(|| view.get("revealedAt"));
+        let ra = reveal_field(inc, "revealedAt", &format!("{name}: incident"))?;
         (view, ra, format!("{name}: incident.assessment"))
     } else if let Some(view) = top.get("assessment") {
-        (view, view.get("revealedAt"), format!("{name}: assessment"))
+        (view, None, format!("{name}: assessment"))
     } else if let Some(rows) = top.get("assessments") {
         let Some(rows) = rows.as_array() else {
             return err(format!("{name}: \"assessments\" isn't an array"));
@@ -483,10 +488,21 @@ pub fn parse(bytes: &[u8], name: &str) -> Result<Parsed, InputError> {
     let Some(list) = field(view, "assessments", &at)?.as_array() else {
         return err(format!("{at}: \"assessments\" isn't an array"));
     };
-    let revealed_at = match revealed_at {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(_) => return err(format!("{at}: \"revealedAt\" isn't a string")),
+    // A revealed view always has assessments (the third revealed them); an empty list would
+    // silently drop the input from every incident.
+    if list.is_empty() {
+        return err(format!("{at}: revealed, but \"assessments\" is empty"));
+    }
+    // The view's and the incident's reveal times: either may be served (a `null` is none); both
+    // served must agree.
+    let view_revealed_at = reveal_field(view, "revealedAt", &at)?;
+    let revealed_at = match (incident_revealed_at, view_revealed_at) {
+        (Some(a), Some(b)) if differ(&a, &b) => {
+            return err(format!(
+                "{at}: two different reveal times (incident.revealedAt and incident.assessment.revealedAt)"
+            ));
+        }
+        (a, b) => a.or(b),
     };
     let mut assessments = list
         .iter()
@@ -514,7 +530,8 @@ pub fn parse(bytes: &[u8], name: &str) -> Result<Parsed, InputError> {
 }
 
 /// Groups the parsed inputs by incident (in order of first appearance), dropping an assessment
-/// that appears twice (the same canonical payload, or the same served commitment with none).
+/// that appears twice (the same canonical payload and the same served commitment; or, with no
+/// payload, the same served commitment and submission time).
 ///
 /// # Errors
 ///
@@ -555,11 +572,13 @@ pub fn group(inputs: Vec<Parsed>) -> Result<Vec<Incident>, InputError> {
                     _ => inc.served_revealed_at = Some(r.clone()),
                 }
             }
+            // The same assessment twice only if the served commitments agree too: otherwise both
+            // are kept, so a differing served commitment surfaces as a mismatch.
             let dup = inc
                 .assessments
                 .iter()
                 .any(|b| match (&a.payload, &b.payload) {
-                    (Some(x), Some(y)) => x == y,
+                    (Some(x), Some(y)) => x == y && a.served_commitment == b.served_commitment,
                     _ => {
                         a.served_commitment.is_some()
                             && a.served_commitment == b.served_commitment
