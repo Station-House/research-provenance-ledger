@@ -179,8 +179,10 @@ pub struct WriterConfig {
     pub name: String,
     /// The name of the Worker secret holding its bearer token: `[A-Z][A-Z0-9_]*`, distinct from
     /// every other writer's and from every other secret the Worker reads ([`OTHER_SECRETS`]).
-    /// Until the secret is set (non-empty), the writer's requests are refused.
-    pub secret: String,
+    /// Until the secret is set (non-empty), the writer's requests are refused. The JSON key is
+    /// `secret`; the field is named for what it holds, a binding's name, never a token.
+    #[serde(rename = "secret")]
+    pub binding: String,
     /// The record kinds it may append (each one this build knows,
     /// `rpl_tlog::record::KNOWN_KINDS`): non-empty, no duplicates.
     pub kinds: Vec<String>,
@@ -229,17 +231,17 @@ fn validate_writers(writers: &[WriterConfig], external: bool) -> Result<(), Stri
                 w.name
             ));
         }
-        if !valid_secret_name(&w.secret) {
+        if !valid_secret_name(&w.binding) {
             return Err(format!(
                 "writers[{i}].secret {:?}: a Worker secret name, [A-Z][A-Z0-9_]*",
-                w.secret
+                w.binding
             ));
         }
-        if OTHER_SECRETS.contains(&w.secret.as_str()) {
+        if OTHER_SECRETS.contains(&w.binding.as_str()) {
             return Err(format!(
                 "writers[{i}].secret {:?} is a secret the Worker reads for another purpose \
                  ({}): give the writer its own",
-                w.secret,
+                w.binding,
                 OTHER_SECRETS.join(", ")
             ));
         }
@@ -267,7 +269,7 @@ fn validate_writers(writers: &[WriterConfig], external: bool) -> Result<(), Stri
     if !distinct(writers.iter().map(|w| &w.name)) {
         return Err("writers: two writers with the same name".into());
     }
-    if !distinct(writers.iter().map(|w| &w.secret)) {
+    if !distinct(writers.iter().map(|w| &w.binding)) {
         return Err("writers: two writers with the same secret".into());
     }
     Ok(())
@@ -726,7 +728,7 @@ mod tests {
                 c.writers,
                 [WriterConfig {
                     name: "platform".into(),
-                    secret: "WRITER_TOKEN_PLATFORM".into(),
+                    binding: "WRITER_TOKEN_PLATFORM".into(),
                     kinds: vec!["assessment-commitment/1".into()],
                     contexts: vec!["stationhouse/incident-assessments/pilot-1".into()],
                 }],
@@ -741,7 +743,7 @@ mod tests {
         let base: Config = serde_json::from_str(include_str!("../config.dev.json")).unwrap();
         let w = |name: &str, secret: &str| WriterConfig {
             name: name.into(),
-            secret: secret.into(),
+            binding: secret.into(),
             kinds: vec!["assessment-commitment/1".into()],
             contexts: vec!["stationhouse/incident-assessments/pilot-1".into()],
         };
@@ -763,10 +765,10 @@ mod tests {
             refused(&|ws| ws[1].name = bad.into(), "writers[1].name");
         }
         for bad in ["", "writer", "1A", "_A", "A-B", "A B", "AÉ"] {
-            refused(&|ws| ws[1].secret = bad.into(), "writers[1].secret");
+            refused(&|ws| ws[1].binding = bad.into(), "writers[1].secret");
         }
         for other in OTHER_SECRETS {
-            refused(&|ws| ws[0].secret = other.into(), "for another purpose");
+            refused(&|ws| ws[0].binding = other.into(), "for another purpose");
         }
         refused(&|ws| ws[1].kinds.clear(), "writers[1].kinds: at least one");
         refused(
@@ -798,7 +800,7 @@ mod tests {
         }
         refused(&|ws| ws[1].name = "platform".into(), "the same name");
         refused(
-            &|ws| ws[1].secret = "WRITER_TOKEN_PLATFORM".into(),
+            &|ws| ws[1].binding = "WRITER_TOKEN_PLATFORM".into(),
             "the same secret",
         );
         // The JSON shape: unknown fields refused, `writers` optional (default none).

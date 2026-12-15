@@ -180,7 +180,7 @@ fn authenticated_writer<'w>(
     let mut count = 0u32;
     let mut index = 0u32;
     for (i, w) in (0u32..).zip(writers) {
-        let token = secret(&w.secret);
+        let token = secret(&w.binding);
         if token.as_deref().is_none_or(String::is_empty) {
             // One stable alert kind for every writer, `writer token is unset` (the alert
             // Worker's kind cuts at the `(`): production's IGNORED_KINDS lists it, so a token
@@ -189,7 +189,7 @@ fn authenticated_writer<'w>(
             log::error!(
                 "{}: {WRITER_TOKEN_UNSET} ({}, writer {}): refusing that writer's records",
                 CONFIG.name,
-                w.secret,
+                w.binding,
                 w.name
             );
         }
@@ -1091,7 +1091,7 @@ mod tests {
     fn writer(name: &str, secret: &str, context: &str) -> WriterConfig {
         WriterConfig {
             name: name.into(),
-            secret: secret.into(),
+            binding: secret.into(),
             kinds: vec![rpl_tlog::record::ASSESSMENT_COMMITMENT_KIND.into()],
             contexts: vec![context.into()],
         }
