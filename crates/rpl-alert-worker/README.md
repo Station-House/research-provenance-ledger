@@ -20,7 +20,7 @@ its end-to-end test) and `production` (`rpl-alert`), with no routes and no `work
 | A line at **any level** starting with `ALERT`, `SAFETY STOP` or `STOPPED` (after a `<name>: ` prefix) | A tag logged at a lower level by mistake still pages |
 | Every **uncaught exception** | A Rust panic is `RuntimeError: unreachable` |
 | Every **abnormal outcome** | Anything but `ok`, except `canceled` and `responseStreamDisconnected` on a request (the client went away): `exception`, `exceededCpu`, `exceededMemory`, `scriptNotFound`, `unknown`, and any outcome added later. A trace with an event but no outcome counts as `unknown` |
-| **Not**: a kind listed in `IGNORED_KINDS` | Production lists `SUBMIT_TOKEN is unset`: production leaves `SUBMIT_TOKEN` unset on purpose (SPEC §7.9, D69) and the sequencer logs that at error level on every `POST /add-entry`, so anyone on the Internet could otherwise page the operator |
+| **Not**: a kind listed in `IGNORED_KINDS` | Production lists `SUBMIT_TOKEN is unset`: production leaves `SUBMIT_TOKEN` unset on purpose (SPEC §7.9, D69) and the sequencer logs that at error level on every `POST /add-entry`, so anyone on the Internet could otherwise page the operator. And `writer token is unset`: the sequencer logs that on every `POST /add-record` while a writer's token is unset, which is how records are stopped (docs/DEPLOY.md R7); the writer alerts on its own `401`s |
 
 Each alert has a **kind**, the de-duplication key: the line without its `<name>: ` prefix, digits
 as `#`, long base64 or hex tokens as `…`, cut at the first `(`, `[`, `;` or `:` after the tag
@@ -114,7 +114,7 @@ exact handler under `wrangler dev`. (`build.rs` and the `syn` build-dependency o
 | `SLACK_WEBHOOK_URL` | secret | The environment's own Slack incoming webhook URL: staging's channel for `rpl-alert-staging`, production's for `rpl-alert` (the CTO creates both). `wrangler -e <env> secret put SLACK_WEBHOOK_URL` |
 | `RPL_ENV` | var | `staging`, `production` (`dev` locally): named in every message |
 | `PUBLISHER_SCRIPT` | var | `rpl-publisher-staging`, `rpl-publisher`: whose clean runs clear |
-| `IGNORED_KINDS` | var | `|`-separated kinds that never page: production `SUBMIT_TOKEN is unset`, staging none |
+| `IGNORED_KINDS` | var | `\|`-separated kinds that never page: production `SUBMIT_TOKEN is unset\|writer token is unset`, staging none |
 | `WEBHOOK_PREFIX` | var | `https://hooks.slack.com/services/` (dev: `http://127.0.0.1:`) |
 | `ALERT_STATE` | Durable Object | class `AlertState`, one object named `alerts` |
 

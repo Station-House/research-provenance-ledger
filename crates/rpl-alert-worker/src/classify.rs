@@ -73,8 +73,10 @@ pub struct Producers {
     /// Kinds of log lines that never page in this deployment (the `IGNORED_KINDS` variable,
     /// `|`-separated). Production sets `SUBMIT_TOKEN is unset`: the sequencer logs it at error
     /// level on every `POST /add-entry`, and production leaves `SUBMIT_TOKEN` unset on purpose
-    /// (SPEC §7.9, D69), so anyone could otherwise page the operator. The line still counts
-    /// as a warning (the run isn't clean).
+    /// (SPEC §7.9, D69), so anyone could otherwise page the operator. And `writer token is
+    /// unset`, logged on every `POST /add-record` once a writer's token is deleted (records
+    /// stopped on purpose; the writer alerts on its `401`s). The line still counts as a warning
+    /// (the run isn't clean).
     pub ignored: Vec<String>,
 }
 
@@ -507,6 +509,16 @@ mod tests {
                 "SUBMIT_TOKEN is unset",
             ),
             (
+                "production: writer token is unset (WRITER_TOKEN_PLATFORM, writer platform): \
+                 refusing that writer's records",
+                "writer token is unset",
+            ),
+            (
+                "production: writer token is unset (WRITER_TOKEN_OTHER, writer other): refusing \
+                 that writer's records",
+                "writer token is unset",
+            ),
+            (
                 "production: sequencer request failed: Network connection lost.",
                 "sequencer request failed",
             ),
@@ -560,9 +572,15 @@ mod tests {
 
     #[test]
     fn ignored_kinds() {
-        let p = Producers::new(" rpl-publisher ", "SUBMIT_TOKEN is unset| |other");
+        let p = Producers::new(
+            " rpl-publisher ",
+            "SUBMIT_TOKEN is unset| |writer token is unset|other",
+        );
         assert_eq!(p.publisher, "rpl-publisher");
-        assert_eq!(p.ignored, ["SUBMIT_TOKEN is unset", "other"]);
+        assert_eq!(
+            p.ignored,
+            ["SUBMIT_TOKEN is unset", "writer token is unset", "other"]
+        );
         let item = TraceItem {
             script_name: Some("rpl-log".into()),
             event: Some(
@@ -576,6 +594,11 @@ mod tests {
                 line(
                     "error",
                     "production: SEAL_TOKEN is unset: refusing every request it gates",
+                ),
+                line(
+                    "error",
+                    "production: writer token is unset (WRITER_TOKEN_PLATFORM, writer platform): \
+                     refusing that writer's records",
                 ),
             ],
             outcome: Some("ok".into()),

@@ -235,6 +235,23 @@ Each writer's token (`writers[].secret`) opens only `/add-record`, and only for 
 records (above). All are compared the same way (constant time, over SHA-256 digests) and fail
 closed.
 
+An unset or empty one is logged at error level on every request it gates: `<name>: SUBMIT_TOKEN
+is unset: …` (or `SEAL_TOKEN`), and for a writer `<name>: writer token is unset (<secret>, writer
+<writer>): refusing that writer's records`, one line per unset writer. The alert Worker's kind
+for the writers' line is `writer token is unset` whichever writer it names; production's
+`IGNORED_KINDS` lists it and `SUBMIT_TOKEN is unset`, since both are unset on purpose there
+(`SUBMIT_TOKEN` always; a writer's token when records are stopped, docs/DEPLOY.md R7) and anyone
+could otherwise page the operator. A writer whose token is unset by mistake sees `401`s and alerts
+on its side.
+
+**All three must be Worker secrets, never `vars`.** The Worker reads each with workers-rs's
+`Env::secret`, which in the pinned workers-rs 0.8.5 returns any string binding of that name: a
+`wrangler secret` or a plaintext `vars` entry (`Secret` and `Var` are the same type there). No
+`wrangler.jsonc` environment has `vars` today; one named `SUBMIT_TOKEN`, `SEAL_TOKEN` or a
+writer's secret would make that token a public value of the deployment's configuration. Put
+tokens only with `wrangler secret put` (or `.dev.vars` locally), and never add a `vars` entry with
+such a name.
+
 ## Receipts
 
 Every sequencing round `[old_size, new_size)` with at least one entry gets one `ReceiptBatch`

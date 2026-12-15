@@ -13,7 +13,10 @@ writers append records (`rpl-tlog` 0.7.0's `rpl-record/v1`, the kind
 - `POST /add-record` (RPL's own mode, any bootstrap phase; `404` in external-genesis mode): the
   writer's token, exactly one `Authorization: Bearer`, compared in constant time over SHA-256
   digests against every configured writer's (no early exit; an unset or empty secret matches
-  nothing and is logged; a token two writers share, or equal to `SUBMIT_TOKEN`'s or
+  nothing and is logged as `writer token is unset (<secret>, writer <writer>)`, one alert kind
+  for every writer, which production's alert Worker ignores as it does `SUBMIT_TOKEN is unset`,
+  so stopping records by deleting the secret doesn't let anyone page the operator; a token two
+  writers share, or equal to `SUBMIT_TOKEN`'s or
   `SEAL_TOKEN`'s value, is refused), else `401`; the body 1 to `min(1024, max_entry_size)`
   bytes, else `400`; `rpl_tlog::Record::from_bytes`, strictly, else `400` with a short reason
   that never echoes the body; the record's writer, kind and context the authenticated writer's,

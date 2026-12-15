@@ -152,6 +152,10 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     only.to_str().ok()?.strip_prefix("Bearer ")
 }
 
+/// The head of the line logged for a writer whose secret is unset or empty, and so its alert
+/// kind (`crates/rpl-alert-worker`, `IGNORED_KINDS`).
+pub(crate) const WRITER_TOKEN_UNSET: &str = "writer token is unset";
+
 /// The configured writer whose token the request carries (`secret(name)`: the Worker's secret
 /// `name`, if set), for `POST /add-record`.
 ///
@@ -178,8 +182,12 @@ fn authenticated_writer<'w>(
     for (i, w) in (0u32..).zip(writers) {
         let token = secret(&w.secret);
         if token.as_deref().is_none_or(String::is_empty) {
+            // One stable alert kind for every writer, `writer token is unset` (the alert
+            // Worker's kind cuts at the `(`): production's IGNORED_KINDS lists it, so a token
+            // deleted on purpose ("stop records", docs/DEPLOY.md R7) doesn't let anyone page the
+            // operator with unauthenticated requests. The writer sees `401` and alerts on its side.
             log::error!(
-                "{}: {} (writer {}) is unset: refusing that writer's records",
+                "{}: {WRITER_TOKEN_UNSET} ({}, writer {}): refusing that writer's records",
                 CONFIG.name,
                 w.secret,
                 w.name
