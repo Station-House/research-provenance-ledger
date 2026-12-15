@@ -1,7 +1,8 @@
 // The entrypoint follows the shape of Azul's `ct_worker` frontend (Copyright (c) 2025
 // Cloudflare, Inc.; BSD-3-Clause, https://opensource.org/licenses/BSD-3-Clause).
 
-//! The Worker's HTTP API (the crate README documents it): `POST /add-entry`, the operator's
+//! The Worker's HTTP API (the crate README documents it): `POST /add-entry`, the writers'
+//! `POST /add-record`, the operator's
 //! `POST /seal` and `POST /seal/nudge` (timestamp-authority phase) and `POST /init`,
 //! `GET /receipt/<index>`, and the public objects `GET /checkpoint`, `GET /tile/...` and
 //! `GET /receipt-batch/...`.
@@ -23,10 +24,11 @@ use rpl_tlog::{
     Checkpoint, LeafIndex, Note,
     api::SEAL_FLOOR_HEADER,
     genesis::BootstrapPhase,
+    record::{MAX_RECORD_LEN, Record, RecordError, is_record_entry},
     seal::{MAX_SEAL_RECORD_LEN, is_reserved_entry, is_seal_nudge},
 };
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq as _;
+use subtle::{Choice, ConditionallySelectable as _, ConstantTimeEq as _};
 use tlog_checkpoint::CheckpointText;
 use tlog_entry::{PendingLogEntry, PendingLogEntryBlob, TlogTilesPendingLogEntry};
 use tlog_tiles::{PathElem, Tile};
@@ -43,6 +45,7 @@ use crate::{
         BATCH_KEY_PREFIX, BatchObject, ListFrom, ListPage, batch_key, find_batch_start,
         parse_batch_key,
     },
+    config::WriterConfig,
     init::INIT_ENDPOINT,
     seal::{SEAL_ENDPOINT, SEAL_NUDGE_ENDPOINT, SealOutcome},
 };
@@ -82,6 +85,7 @@ async fn main(req: HttpRequest, env: Env, _ctx: Context) -> Result<axum::http::R
     }
     let response = Router::new()
         .route("/add-entry", post(add_entry))
+        .route("/add-record", post(add_record))
         .route("/seal", post(seal))
         .route("/seal/nudge", post(seal_nudge))
         .route("/init", post(init))
@@ -130,20 +134,85 @@ fn authorized(headers: &HeaderMap, expected: Option<&str>) -> bool {
     let Some(expected) = expected.filter(|t| !t.is_empty()) else {
         return false;
     };
-    let mut values = headers.get_all(header::AUTHORIZATION).iter();
-    let (Some(only), None) = (values.next(), values.next()) else {
-        // None, or more than one: ambiguous, refused.
-        return false;
-    };
-    let Some(given) = Some(only)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-    else {
+    let Some(given) = bearer_token(headers) else {
         return false;
     };
     let a = Sha256::digest(given.as_bytes());
     let b = Sha256::digest(expected.as_bytes());
     bool::from(a.as_slice().ct_eq(b.as_slice()))
+}
+
+/// The token of the request's one `Authorization: Bearer <token>` header; `None` without one,
+/// with more than one (ambiguous, refused), or with another scheme.
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let (Some(only), None) = (values.next(), values.next()) else {
+        return None;
+    };
+    only.to_str().ok()?.strip_prefix("Bearer ")
+}
+
+/// The configured writer whose token the request carries (`secret(name)`: the Worker's secret
+/// `name`, if set), for `POST /add-record`.
+///
+/// The request must carry exactly one `Authorization: Bearer <token>`. The token's SHA-256
+/// digest is compared in constant time with **every** writer's (no early exit: the time doesn't
+/// depend on which writer, if any, matches); a writer whose secret is unset or empty matches
+/// nothing and is logged, as [`authorized_by_secret`] logs an unset secret. Exactly one writer
+/// must match: a token that two writers share is refused (and logged). And a token equal to
+/// `SUBMIT_TOKEN`'s or `SEAL_TOKEN`'s value is refused too, so neither credential opens this
+/// route even if an operator reused its value for a writer.
+fn authenticated_writer<'w>(
+    secret: impl Fn(&str) -> Option<Zeroizing<String>>,
+    headers: &HeaderMap,
+    writers: &'w [WriterConfig],
+) -> Option<&'w WriterConfig> {
+    let given = Sha256::digest(bearer_token(headers)?.as_bytes());
+    let matches = |token: Option<&Zeroizing<String>>| -> Choice {
+        let set = token.is_some_and(|t| !t.is_empty());
+        let expected = Sha256::digest(token.map_or(&b""[..], |t| t.as_bytes()));
+        given.as_slice().ct_eq(expected.as_slice()) & Choice::from(u8::from(set))
+    };
+    let mut count = 0u32;
+    let mut index = 0u32;
+    for (i, w) in (0u32..).zip(writers) {
+        let token = secret(&w.secret);
+        if token.as_deref().is_none_or(String::is_empty) {
+            log::error!(
+                "{}: {} (writer {}) is unset: refusing that writer's records",
+                CONFIG.name,
+                w.secret,
+                w.name
+            );
+        }
+        let hit = matches(token.as_ref());
+        count += u32::from(hit.unwrap_u8());
+        index = u32::conditional_select(&index, &i, hit);
+    }
+    let reused = [SUBMIT_TOKEN_SECRET, SEAL_TOKEN_SECRET]
+        .into_iter()
+        .fold(Choice::from(0), |acc, name| {
+            acc | matches(secret(name).as_ref())
+        });
+    if bool::from(reused) {
+        log::error!(
+            "{}: add-record refused a token equal to {SUBMIT_TOKEN_SECRET} or \
+             {SEAL_TOKEN_SECRET}: neither may open it (give each writer its own token)",
+            CONFIG.name
+        );
+        return None;
+    }
+    match count {
+        1 => writers.get(usize::try_from(index).ok()?),
+        0 => None,
+        _ => {
+            log::error!(
+                "{}: add-record refused a token that {count} writers share: give each its own",
+                CONFIG.name
+            );
+            None
+        }
+    }
 }
 
 /// How much of a rejected (oversize) body is read and discarded before answering, so the
@@ -275,6 +344,43 @@ fn nudge_entry() -> AxumResponse {
     )
 }
 
+/// The `add-entry` refusal for a body that starts with the record prefix: only `/add-record`
+/// appends records, after validating them and their writer.
+fn record_entry() -> AxumResponse {
+    plain(
+        StatusCode::BAD_REQUEST,
+        "entries starting with rpl-record/ are reserved for records\n",
+    )
+}
+
+/// `add-entry`'s refusal of `data` if it starts with a prefix RPL's own mode (`rpl_mode`)
+/// reserves, in every bootstrap phase: the seal record's, the seal nudge's and the record's.
+/// An external-genesis log's entries are opaque, so nothing is reserved there.
+fn reserved_prefix(rpl_mode: bool, data: &[u8]) -> Option<AxumResponse> {
+    if !rpl_mode {
+        None
+    } else if is_reserved_entry(data) {
+        Some(reserved_entry())
+    } else if is_seal_nudge(data) {
+        Some(nudge_entry())
+    } else if is_record_entry(data) {
+        Some(record_entry())
+    } else {
+        None
+    }
+}
+
+/// `POST /add-record`'s answer in external-genesis mode (`rpl_mode` false): `404`, since
+/// records are RPL's and such a log's entries are opaque.
+fn records_unavailable(rpl_mode: bool) -> Option<AxumResponse> {
+    (!rpl_mode).then(|| {
+        plain(
+            StatusCode::NOT_FOUND,
+            "no records in an external-genesis log\n",
+        )
+    })
+}
+
 /// `POST /add-entry`.
 #[worker::send]
 async fn add_entry(State(env): State<Env>, headers: HeaderMap, body: Body) -> AxumResponse {
@@ -288,20 +394,110 @@ async fn add_entry(State(env): State<Env>, headers: HeaderMap, body: Body) -> Ax
             "the entry must be 1 to max_entry_size bytes\n",
         );
     };
-    // RPL's own mode reserves the seal-record and seal-nudge prefixes (in every bootstrap
-    // phase); an external-genesis log's entries are opaque.
-    if crate::log().genesis.is_some() {
-        if is_reserved_entry(&data) {
-            return reserved_entry();
-        }
-        if is_seal_nudge(&data) {
-            return nudge_entry();
-        }
+    if let Some(refused) = reserved_prefix(crate::log().genesis.is_some(), &data) {
+        return refused;
     }
     match sequence_and_receipt(&env, data.to_vec()).await {
         Ok(resp) => resp,
         Err(e) => internal(e),
     }
+}
+
+/// The largest `/add-record` body: [`MAX_RECORD_LEN`], or `max_entry_size` if smaller.
+fn max_record_body() -> usize {
+    MAX_RECORD_LEN.min(usize::try_from(CONFIG.max_entry_size).unwrap_or(usize::MAX))
+}
+
+/// The `400` for a body that isn't a record this build accepts: a short reason naming the
+/// defect, never anything from the body.
+fn malformed_record(e: &RecordError) -> AxumResponse {
+    let reason = match e {
+        RecordError::NotARecord | RecordError::UnknownVersion => {
+            "malformed record: not an rpl-record/v1 record\n"
+        }
+        RecordError::UnknownKind(_) => "malformed record: a record kind this log doesn't accept\n",
+        RecordError::TooLong { .. } => "malformed record: too long\n",
+        RecordError::CarriageReturn => "malformed record: a carriage return\n",
+        RecordError::NotAscii => "malformed record: a byte outside ASCII\n",
+        RecordError::MissingFinalNewline => "malformed record: no final newline\n",
+        RecordError::MissingField { .. } | RecordError::UnexpectedField { .. } => {
+            "malformed record: a field missing, out of order, repeated or unknown\n"
+        }
+        RecordError::InvalidValue { .. } => "malformed record: a field's value is invalid\n",
+        RecordError::WrongTier { .. } => "malformed record: a tier the kind doesn't allow\n",
+        RecordError::WrongCommitmentVersion { .. } => {
+            "malformed record: a commitment version the kind doesn't allow\n"
+        }
+        RecordError::TrailingBytes { .. } => "malformed record: bytes after the last field\n",
+        _ => "malformed record\n",
+    };
+    plain(StatusCode::BAD_REQUEST, reason)
+}
+
+/// Whether `writer` may append `record`: the record names it as its writer, and its kind and
+/// context are among the writer's.
+fn in_scope(writer: &WriterConfig, record: &Record) -> bool {
+    record.writer() == writer.name
+        && writer.kinds.iter().any(|k| k == record.kind())
+        && writer.contexts.iter().any(|c| c == record.context())
+}
+
+/// `POST /add-record`'s checks after the writer's token ([`authenticated_writer`], `401`): the
+/// body's length (`body` is `None` if it isn't 1 to [`max_record_body`] bytes; `400`), the
+/// record (`400`), and the writer's scope (`403`). Returns the record, or the refusal.
+fn check_record(
+    writer: &WriterConfig,
+    body: Option<&[u8]>,
+) -> std::result::Result<Record, AxumResponse> {
+    let body = body.ok_or_else(|| {
+        plain(
+            StatusCode::BAD_REQUEST,
+            "the record must be 1 to 1024 bytes (and at most max_entry_size)\n",
+        )
+    })?;
+    let record = Record::from_bytes(body).map_err(|e| malformed_record(&e))?;
+    if !in_scope(writer, &record) {
+        return Err(plain(
+            StatusCode::FORBIDDEN,
+            "the record's writer, kind or context isn't the authenticated writer's\n",
+        ));
+    }
+    Ok(record)
+}
+
+/// `POST /add-record`: a writer's record (RPL's own mode only; `404` in external-genesis
+/// mode): the writer's token ([`authenticated_writer`], before the body is read), then
+/// [`check_record`], then sequenced and answered exactly as `add-entry` (the same receipt,
+/// headers, refusals and deduplication).
+#[worker::send]
+async fn add_record(State(env): State<Env>, headers: HeaderMap, body: Body) -> AxumResponse {
+    if let Some(resp) = records_unavailable(crate::log().genesis.is_some()) {
+        return resp;
+    }
+    let Some(writer) = authenticated_writer(|n| env_secret(&env, n), &headers, &CONFIG.writers)
+    else {
+        return unauthorized();
+    };
+    let data = read_entry(body, max_record_body()).await;
+    let record = match check_record(writer, data.as_deref()) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    // The body is the record's canonical encoding (Record::from_bytes is canonical).
+    let resp = match sequence_and_receipt(&env, record.to_bytes()).await {
+        Ok(resp) => resp,
+        Err(e) => return internal(e),
+    };
+    if let Some(index) = resp.headers().get(LEAF_INDEX_HEADER) {
+        log::info!(
+            "{}: add-record: writer {}, kind {}, leaf index {}",
+            CONFIG.name,
+            writer.name,
+            record.kind(),
+            index.to_str().unwrap_or("?")
+        );
+    }
+    resp
 }
 
 /// `POST /seal`: the operator's seal request, handled by the Sequencer Durable Object
@@ -879,6 +1075,242 @@ mod tests {
                 "text/plain; charset=utf-8"
             );
         }
+    }
+
+    const PILOT: &str = "stationhouse/incident-assessments/pilot-1";
+    const OTHER_CONTEXT: &str = "example.org/other";
+
+    fn writer(name: &str, secret: &str, context: &str) -> WriterConfig {
+        WriterConfig {
+            name: name.into(),
+            secret: secret.into(),
+            kinds: vec![rpl_tlog::record::ASSESSMENT_COMMITMENT_KIND.into()],
+            contexts: vec![context.into()],
+        }
+    }
+
+    /// Two writers: `platform` (`WRITER_TOKEN_PLATFORM`, the pilot context) and `other`
+    /// (`WRITER_TOKEN_OTHER`, another context).
+    fn writers() -> Vec<WriterConfig> {
+        vec![
+            writer("platform", "WRITER_TOKEN_PLATFORM", PILOT),
+            writer("other", "WRITER_TOKEN_OTHER", OTHER_CONTEXT),
+        ]
+    }
+
+    /// A Worker whose `SUBMIT_TOKEN` is `submit-secret`, `SEAL_TOKEN` `seal-secret`,
+    /// `WRITER_TOKEN_OTHER` `other-secret`, and `WRITER_TOKEN_PLATFORM` `platform` (unset if
+    /// `None`).
+    fn secrets(platform: Option<&str>) -> impl Fn(&str) -> Option<Zeroizing<String>> + '_ {
+        move |name: &str| {
+            let v = match name {
+                SUBMIT_TOKEN_SECRET => Some("submit-secret"),
+                SEAL_TOKEN_SECRET => Some("seal-secret"),
+                "WRITER_TOKEN_OTHER" => Some("other-secret"),
+                "WRITER_TOKEN_PLATFORM" => platform,
+                _ => None,
+            };
+            v.map(|s| Zeroizing::new(s.to_owned()))
+        }
+    }
+
+    /// The authenticated writer's name, if any.
+    fn who(platform: Option<&str>, auth: Option<&str>) -> Option<String> {
+        let ws = writers();
+        authenticated_writer(secrets(platform), &headers(auth), &ws).map(|w| w.name.clone())
+    }
+
+    fn record(writer: &str, context: &str) -> Vec<u8> {
+        rpl_tlog::record::AssessmentCommitment::new(writer, context, "hugging-face", [7; 32])
+            .unwrap()
+            .to_bytes()
+    }
+
+    /// `POST /add-record`'s gate: exactly one bearer token, equal to exactly one configured
+    /// writer's set, non-empty secret; `SUBMIT_TOKEN` and `SEAL_TOKEN` never open it.
+    #[test]
+    fn add_record_authenticates_each_writer_by_its_own_token() {
+        let p = Some("platform-secret");
+        assert_eq!(
+            who(p, Some("Bearer platform-secret")).as_deref(),
+            Some("platform")
+        );
+        assert_eq!(
+            who(p, Some("Bearer other-secret")).as_deref(),
+            Some("other")
+        );
+        for refused in [
+            None,
+            Some("Bearer wrong"),
+            Some("Bearer "),
+            Some("Bearer platform-secret "),
+            Some("bearer platform-secret"),
+            Some("Basic platform-secret"),
+            Some("platform-secret"),
+            Some("Bearer submit-secret"),
+            Some("Bearer seal-secret"),
+        ] {
+            assert_eq!(who(p, refused), None, "{refused:?}");
+        }
+        // Two Authorization headers, even both right: refused.
+        let mut two = headers(Some("Bearer platform-secret"));
+        two.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer platform-secret"),
+        );
+        assert!(authenticated_writer(secrets(p), &two, &writers()).is_none());
+        // The writer's secret unset or empty: it matches nothing (fail closed), not even an
+        // empty token; the other writer still works.
+        for unset in [None, Some("")] {
+            for given in [None, Some("Bearer "), Some("Bearer platform-secret")] {
+                assert_eq!(who(unset, given), None, "{unset:?} {given:?}");
+            }
+            assert_eq!(
+                who(unset, Some("Bearer other-secret")).as_deref(),
+                Some("other")
+            );
+        }
+        // A token two writers share is refused (ambiguous).
+        assert_eq!(who(Some("other-secret"), Some("Bearer other-secret")), None);
+        // A writer token equal to SUBMIT_TOKEN's or SEAL_TOKEN's value opens nothing.
+        assert_eq!(
+            who(Some("submit-secret"), Some("Bearer submit-secret")),
+            None
+        );
+        assert_eq!(who(Some("seal-secret"), Some("Bearer seal-secret")), None);
+        // No writers configured: nothing opens it.
+        assert!(
+            authenticated_writer(secrets(p), &headers(Some("Bearer platform-secret")), &[])
+                .is_none()
+        );
+    }
+
+    /// After authentication: the body's length (`400`), the record (`400`, a reason that
+    /// never echoes the body), and the writer's scope (`403`); each writer opens only its own
+    /// records.
+    #[test]
+    fn add_record_refusals() {
+        let ws = writers();
+        let (platform, other) = (&ws[0], &ws[1]);
+        let ok = record("platform", PILOT);
+        assert_eq!(check_record(platform, Some(&ok)).unwrap().to_bytes(), ok);
+        let theirs = record("other", OTHER_CONTEXT);
+        assert_eq!(
+            check_record(other, Some(&theirs)).unwrap().to_bytes(),
+            theirs
+        );
+
+        let status = |w: &WriterConfig, body: Option<&[u8]>| {
+            let resp = check_record(w, body).unwrap_err();
+            assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+            resp.status()
+        };
+        // Empty or oversize (read_entry gives None).
+        assert_eq!(status(platform, None), StatusCode::BAD_REQUEST);
+        // Not a record, or not one this build accepts.
+        for bad in [
+            &b"an ordinary entry"[..],
+            b"rpl-record/v2\n",
+            b"rpl-record/v1\nkind future-kind/1\n",
+            &ok[..ok.len() - 1],
+            &[&ok[..], b"x\n"].concat(),
+            &ok.iter().map(u8::to_ascii_uppercase).collect::<Vec<_>>(),
+        ] {
+            assert_eq!(
+                status(platform, Some(bad)),
+                StatusCode::BAD_REQUEST,
+                "{bad:?}"
+            );
+        }
+        // Another writer's record, the writer's record in another context, each writer's
+        // token against the other's record: 403.
+        assert_eq!(
+            status(platform, Some(&record("other", PILOT))),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(platform, Some(&record("platform", OTHER_CONTEXT))),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(status(platform, Some(&theirs)), StatusCode::FORBIDDEN);
+        assert_eq!(status(other, Some(&ok)), StatusCode::FORBIDDEN);
+        // A kind the writer isn't allowed: 403 (no second kind exists yet, so a writer with
+        // none of this one's).
+        let mut no_kind = writer("platform", "WRITER_TOKEN_PLATFORM", PILOT);
+        no_kind.kinds = vec!["some-other-kind/1".into()];
+        assert_eq!(status(&no_kind, Some(&ok)), StatusCode::FORBIDDEN);
+        // The body limit.
+        assert_eq!(
+            max_record_body(),
+            rpl_tlog::record::MAX_RECORD_LEN.min(usize::try_from(CONFIG.max_entry_size).unwrap())
+        );
+    }
+
+    /// A malformed record's `400` names the defect, never a value from the body.
+    #[test]
+    fn malformed_record_reasons_never_echo_the_body() {
+        let body = String::from_utf8(record("platform", PILOT))
+            .unwrap()
+            .replace("hugging-face", "Secret-Slug");
+        let e = Record::from_bytes(body.as_bytes()).unwrap_err();
+        let resp = malformed_record(&e);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let text = block_on(axum::body::to_bytes(resp.into_body(), usize::MAX)).unwrap();
+        let text = std::str::from_utf8(&text).unwrap();
+        assert_eq!(text, "malformed record: a field's value is invalid\n");
+        let e = Record::from_bytes(b"rpl-record/v1\nkind secret-kind/1\n").unwrap_err();
+        let text = block_on(axum::body::to_bytes(
+            malformed_record(&e).into_body(),
+            usize::MAX,
+        ))
+        .unwrap();
+        assert!(!std::str::from_utf8(&text).unwrap().contains("secret"));
+    }
+
+    /// RPL's mode reserves the three prefixes on `add-entry`; external-genesis mode reserves
+    /// none, and has no `/add-record` (`404`).
+    #[test]
+    fn reserved_prefixes_by_mode() {
+        let record_entry = record("platform", PILOT);
+        let refusals = [
+            (&b"rpl-seal-record/v1\n1\n"[..], "rpl-seal-record/"),
+            (&rpl_tlog::seal::seal_nudge_entry(7)[..], "rpl-seal-nudge/"),
+            (&record_entry[..], "rpl-record/"),
+            (b"rpl-record/v9\nanything", "rpl-record/"),
+        ];
+        for (data, prefix) in refusals {
+            let resp = reserved_prefix(true, data).expect("refused in RPL's mode");
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let text = block_on(axum::body::to_bytes(resp.into_body(), usize::MAX)).unwrap();
+            assert!(
+                std::str::from_utf8(&text).unwrap().contains(prefix),
+                "{prefix}"
+            );
+            assert!(
+                reserved_prefix(false, data).is_none(),
+                "opaque in external mode"
+            );
+        }
+        assert!(reserved_prefix(true, b"an ordinary entry").is_none());
+        assert!(reserved_prefix(true, b"rpl-record").is_none());
+        assert!(records_unavailable(true).is_none());
+        assert_eq!(
+            records_unavailable(false).unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    /// The secrets a writer may not use are exactly the Worker's others.
+    #[test]
+    fn the_other_secrets_are_the_workers() {
+        assert_eq!(
+            crate::config::OTHER_SECRETS,
+            [
+                crate::signer::SIGNING_KEY_SECRET,
+                SUBMIT_TOKEN_SECRET,
+                SEAL_TOKEN_SECRET
+            ]
+        );
     }
 
     #[test]

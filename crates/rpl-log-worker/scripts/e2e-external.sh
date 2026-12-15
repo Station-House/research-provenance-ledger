@@ -4,8 +4,9 @@
 #
 # 1. In a new temporary directory: a throwaway opaque leaf 0 (random bytes, never parsed),
 #    three throwaway code-1 keys (`rpl-ops keygen`: A and B listed in the config, C not), and an
-#    external-genesis config: config.dev.json with another origin and an `external_genesis`
-#    block (leaf 0's pin, a tenant's context prefix and key-ID domain, keys A and B);
+#    external-genesis config: config.dev.json with another origin, without its writers, and
+#    an `external_genesis` block (leaf 0's pin, a tenant's context prefix and key-ID domain,
+#    keys A and B);
 # 2. `wrangler -e dev dev` built from them (RPL_CONFIG_FILE, RPL_GENESIS_FILE: the dev
 #    overrides) on fresh local state, with key A as LOG_SIGNING_KEY (.dev.vars, saved and
 #    restored), runs `external_1_under_key_a` (tests/e2e_external.rs);
@@ -96,6 +97,8 @@ const fs = require("fs");
 const c = JSON.parse(fs.readFileSync("config.dev.json", "utf8"));
 c.origin = process.env.ORIGIN;
 c.test_only_hooks = false;
+// Records are RPL-mode only: an external-genesis config has no writers (build.rs refuses them).
+delete c.writers;
 c.external_genesis = {
   pin: process.env.PIN,
   context_prefix: process.env.PREFIX,

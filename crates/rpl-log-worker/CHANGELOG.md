@@ -2,6 +2,44 @@
 
 Earlier versions are recorded in the repository's history and SPEC §7.1's import bullet.
 
+## 0.6.0 (2026-12-14)
+
+**Records** (README, "Records"): `POST /add-record`, a validated route through which configured
+writers append records (`rpl-tlog` 0.7.0's `rpl-record/v1`, the kind
+`assessment-commitment/1`), each with its own bearer token. Built on `rpl-tlog` 0.7.0.
+
+### Added
+
+- `POST /add-record` (RPL's own mode, any bootstrap phase; `404` in external-genesis mode): the
+  writer's token, exactly one `Authorization: Bearer`, compared in constant time over SHA-256
+  digests against every configured writer's (no early exit; an unset or empty secret matches
+  nothing and is logged; a token two writers share, or equal to `SUBMIT_TOKEN`'s or
+  `SEAL_TOKEN`'s value, is refused), else `401`; the body 1 to `min(1024, max_entry_size)`
+  bytes, else `400`; `rpl_tlog::Record::from_bytes`, strictly, else `400` with a short reason
+  that never echoes the body; the record's writer, kind and context the authenticated writer's,
+  else `403`; then sequenced and answered exactly as `add-entry` (the same receipt, headers,
+  `429`/`503`/`500` and deduplication). Logs the writer, kind and leaf index at `info`, never
+  the token.
+- `config.<env>.json`: an optional `writers` list (`name`, `secret`, `kinds`, `contexts`;
+  default none), validated by `build.rs` and at every startup: names `valid_writer` and
+  distinct; secret names `[A-Z][A-Z0-9_]*`, distinct, and none of `LOG_SIGNING_KEY`,
+  `SUBMIT_TOKEN` and `SEAL_TOKEN`; kinds this build knows and contexts `valid_context`, each list
+  non-empty without duplicates; no writers in external-genesis mode. Every committed config has
+  one writer, `platform` (secret `WRITER_TOKEN_PLATFORM`, kind `assessment-commitment/1`,
+  context `stationhouse/incident-assessments/pilot-1`); the secret stays unset until the
+  records deploy, so the route fails closed.
+- Tests: unit tests of every authentication case, every refusal code, the prefix refusals by
+  mode, `404` in external-genesis mode and the writers' validation; `scripts/e2e.sh` adds a
+  dev writer token and checks the route end to end, with records before and between the seals
+  and the seal scan unchanged; `scripts/e2e-external.sh` drops the writers from its derived
+  config and checks `/add-record`'s `404` and an `rpl-record/` entry accepted as opaque.
+
+### Changed
+
+- `POST /add-entry` in RPL's own mode also refuses entries starting with `rpl-record/` (`400`,
+  "entries starting with rpl-record/ are reserved for records"), beside the seal-record and
+  seal-nudge prefixes.
+
 ## 0.5.0 (2026-12-14)
 
 **External-genesis mode** (README, "External-genesis mode"): the Worker can sequence another
