@@ -174,7 +174,7 @@ and context `ctx-b`), and the adversary may also name an unconfigured writer (`e
 | Seal records and nudges | Built by their routes; their contents (the seal floor, tokens, the one-at-a-time gate, D57, D59, D60) only refuse more requests and are not modelled. The seal scan's validity checks and counting are `rpl-tlog`'s (§7.2); this model shows only which entries it reads. |
 | Readers' builds | Readers know the same kinds as the sequencer. A reader on an older build skips a newer kind as `UnknownRecordKind` (forward compatibility). |
 | `MAX_LEN`, `MAX_RECORD_LEN` | The instance bound (6 leaves) is dropped in Lean. `MAX_RECORD_LEN` is in O29's `parse`; a valid record encodes to at most 450 bytes (`encode_length`). |
-| External-genesis mode | Out of model: there `/add-entry` reserves no prefix and `/seal` answers `404` (another tenant's log). |
+| External-genesis mode | Out of model: there `/add-entry` reserves no prefix and `/seal`, `/seal/nudge` and `/add-record` answer `404` (another tenant's log). |
 
 ### Running
 
