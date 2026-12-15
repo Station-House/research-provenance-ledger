@@ -13,16 +13,19 @@ For every vector it checks that
 - `parse` of the entry gives back the record, and `classify` reads it as that record.
 
 So the Rust encoder and the Lean model agree byte for byte on every vector, and the Lean parser
-and classifier accept what the Rust wrote.
+and classifier accept what the Rust wrote. The file's `leaf_hash` (`SHA-256(0x00 ‖ entry)`) is
+not checked here (Lean core has no SHA-256); the Rust test checks it.
 
 `lake exe record-vectors --check-classify <file>` checks
 `crates/rpl-tlog/tests/vectors/record-classify-v1.txt` (vectors `vector`, `entry` (hex),
 `class`: `record`, `unknown-version`, `unknown-kind`, `malformed`, `seal-record`, `seal-nudge`
 or `other`, as `rpl_tlog::record::classify` gives them for an entry other than leaf 0): the Lean
-`classify` gives every entry the same class, and every `record` entry re-encodes to itself. The file's `leaf_hash` (`SHA-256(0x00 ‖ entry)`) is
-not checked here (Lean core has no SHA-256); the Rust test checks it. Lines starting with `#`
-are comments; a vector is a block of `key: value` lines starting with `vector: <name>`, with the
-keys `writer`, `context`, `incident`, `commitment` (hex), `entry` (hex) and `leaf_hash` (hex).
+`classify` gives every entry the same class, and every `record` entry re-encodes to itself.
+
+In both files lines starting with `#` are comments, and a vector is a block of `key: value` lines
+starting with `vector: <name>`: in `record-v1.txt` with exactly the keys `writer`, `context`,
+`incident`, `commitment` (hex), `entry` (hex) and `leaf_hash` (hex), and in
+`record-classify-v1.txt` with exactly `entry` and `class`, each once.
 -/
 
 open ProvenanceLedger.RecordFormat
@@ -112,6 +115,10 @@ def className : EntryClass → String
 
 /-- Checks one classification vector; its name, or an error. -/
 def checkClass (v : Vector) : Except String String := do
+  let keys := ["entry", "class"]
+  unless v.fields.length == keys.length &&
+      keys.all (fun k => (v.fields.filter (·.1 == k)).length == 1) do
+    throw s!"vector {v.name}: the keys must be exactly {keys}, each once"
   let entry ← unhex (← get v "entry")
   let want ← get v "class"
   unless ["record", "unknown-version", "unknown-kind", "malformed", "seal-record", "seal-nudge",
