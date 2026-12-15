@@ -93,7 +93,7 @@ module recordsCore {
     allowedKinds(w).contains(e.kind), allowedContexts(w).contains(e.context),
   }
 
-  // RECORDS-FORMAT.md's `classify` (leaf 0 is handled by the caller, by index: `readAt`)
+  // `rpl-tlog`'s `record::classify` (leaf 0 is handled by the caller, by index: `readAt`)
   pure def classify(e: Entry): Class = match e.head {
     | SealRec => CSealRecord
     | SealNudge => CSealNudge
