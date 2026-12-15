@@ -1012,15 +1012,30 @@ leaf hash, the covering seal's size and record index, and the mirror commit.
 Nothing here is done from this repository. In the platform's own repository and production
 environment only (never staging or development):
 
-- the **same token value** as a secret of the platform's Worker, put from the file of R1
-  (`wrangler secret put <its secret name> -e production < "$SECRETS/production-writer-token-platform"`),
-  never pasted into a chat, a ticket, a log or a command line;
-- a **service binding** to `rpl-log` in the platform's `wrangler` configuration, for its
-  production environment only, for example `"services": [{ "binding": "RPL_LOG", "service":
-  "rpl-log" }]`; the platform posts records through it (`env.RPL_LOG.fetch(…)` with `POST
-  /add-record`, the token as `Authorization: Bearer`, the record as the body). A service
-  binding stays inside the account: the request reaches `rpl-log`'s front end without crossing
-  the public Custom Domain, and the token is still checked as for any request.
+- the **same token value** as a secret of the platform's Worker, from the file of R1, never
+  pasted into a chat, a ticket, a log or a command line;
+- a **service binding** to `rpl-log` for the platform's production environment only, for example
+  `{ "binding": "RPL_LOG", "service": "rpl-log" }`; the platform posts records through it
+  (`env.RPL_LOG.fetch(…)` with `POST /add-record`, the token as `Authorization: Bearer`, the
+  record as the body). A service binding stays inside the account: the request reaches
+  `rpl-log`'s front end without crossing the public Custom Domain, and the token is still
+  checked as for any request.
+
+**The platform isn't deployed with wrangler.** Its infrastructure code (Alchemy) rebuilds each
+Worker's secrets from the platform repository's GitHub `production` environment on every
+deploy, so a `wrangler secret put` on the platform's Worker would be lost at its next deploy.
+Instead, each step with the CTO's go:
+
+1. the token into that environment, from the file:
+   `gh secret set <its secret name> --env production < "$SECRETS/production-writer-token-platform"`;
+2. the platform's production switch for records turned on (a GitHub `production` variable);
+3. the platform's workflow that copies those variables to its Workers' builds run;
+4. the platform deployed. The `RPL_LOG` binding is in the platform's infrastructure code, for
+   production only and only with the switch on; nobody adds it by hand.
+
+The platform repository's `docs/ci-secrets.md` is the reference for these steps. The
+platform's own alerts about records (its `401`s, a reveal it keeps holding) post to the same
+Slack channel as the log's, prefixed `platform rpl-anchoring:`.
 
 What the platform sends, when, and how it handles each answer is [`docs/RECORDS.md`](RECORDS.md).
 
