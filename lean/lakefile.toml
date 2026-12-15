@@ -17,3 +17,9 @@ name = "ProvenanceLedger"
 [[lean_exe]]
 name = "merkle-vectors"
 root = "MerkleVectors"
+
+# `lake exe record-vectors --check <file>`: `crates/rpl-tlog/tests/vectors/record-v1.txt`
+# (written by rpl-tlog) checked against the Lean record encoding (O29).
+[[lean_exe]]
+name = "record-vectors"
+root = "RecordVectors"

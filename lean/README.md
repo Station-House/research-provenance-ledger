@@ -18,6 +18,7 @@ lake env lean AxiomCheck.lean   # every theorem: propext and Quot.sound only
 | `ProvenanceLedger/Records.lean` | O28, the append paths in RPL mode (`spec/quint/records.qnt`): its seven invariants, proved for every reachable state under every configuration (writers, allowlists, known kinds, leaked tokens, `SUBMIT_TOKEN` set or not), with no bound. A leaf's class is fixed by the route that appended it (`readAt_eq`): only `/seal` appends seal records and only `/seal/nudge` nudges, for the operator only; every `rpl-record/` entry was appended by `/add-record` for the writer whose token authenticated it, within its allowlists; a leaked token adds only its own writer's records; the reader never yields a record for a log-level entry and never meets an anomaly; the seal scan reads only `/seal`'s entries; with `SUBMIT_TOKEN` unset `/add-entry` appends nothing. |
 | `ProvenanceLedger/RecordFormat.lean` | O29, the `rpl-record/v1` encoding over bytes (`List UInt8`), kind `assessment-commitment/1`: canonicity (`parse_canonical`), round trip (`parse_encode`), injectivity on valid records; the three prefixes pairwise non-prefixes, no entry starting with two (`startsWith_disjoint`), an encoded record starting with `rpl-record/v1\n` and neither seal prefix nor a genesis format byte (`encode_prefixes`); `classify` yields `record r` exactly when `parse` gives `r` (`classify_record_iff`); and the bridge to `Records.lean`: byte-level `classify` is the model's `classify` of an entry's abstraction (`classify_abstract`), `/add-entry`'s byte-level refusal is the model's (`entryRoute_iff`), what `/add-record` accepts is the model's `recordOk` (`recordRoute_sound`). The format's example entry is checked by the kernel (`example_parse`, `example_encode`). |
 | `ProvenanceLedger/Witness/Records.lean`, `ProvenanceLedger/Witness/RecordFormat.lean` | `wit` and `drop_` for every theorem with hypotheses; `records.qnt`'s `run` tests replayed (the refusals on `Enabled`); the grammar's refusals kernel-checked on the example entry with one defect each (two spaces, uppercase hex, leading zeros, `\r`, a missing final newline, trailing bytes, reordered, duplicate and missing lines, a non-ASCII byte, an empty value, the length bounds, another tier, a first line that isn't a canonical version line such as `rpl-record/v1\r` or `rpl-record/v01`), and a hypothetical prefix `rpl-seal` breaking the prefixes' disjointness. |
+| `RecordVectors.lean` | `lake exe record-vectors --check <file>`: `rpl-tlog`'s record vectors (`record-v1.txt`) checked against the Lean record encoding. |
 | `MerkleVectors.lean` | `lake exe merkle-vectors`: the conformance vectors the Rust tests check `tlog_core` against. |
 
 ## The Merkle bridge (SPEC §20 O27)
@@ -77,6 +78,15 @@ model:
 cd lean
 lake exe merkle-vectors --check ../crates/rpl-tlog/tests/vectors/merkle.txt
 ```
+
+The record encoding has its own check: `lake exe record-vectors --check
+../crates/rpl-tlog/tests/vectors/record-v1.txt` (`RecordVectors.lean`) reads the vectors
+`rpl-tlog` writes (`tests/v0_7_0.rs`, `record_test_vectors`) and checks, for each, that its
+fields are a valid record, its entry bytes are the Lean `encode` of them, and the Lean `parse` and
+`classify` give back the record (the leaf hash is the Rust test's). And
+`Witness/RecordFormat.lean`'s `rust_classification_table` checks the Lean `classify` against every
+case of `rpl-tlog`'s classification tests (`every_refusal`'s version, kind and whole-entry cases,
+`classification`), including `RecordError::MalformedVersion`'s.
 
 The SHA-256 encoding itself (`record_hash`, `node_hash`, `EMPTY_HASH`) is outside the model;
 `tlog_core`'s own tests check it, among them its Merkle Tree Certificates subtree test vectors.

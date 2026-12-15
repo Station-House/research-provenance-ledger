@@ -139,6 +139,93 @@ theorem opaque_class : classify bytes!"hello\n" = .other := by decide +kernel
 theorem genesis_byte_class : classify (3 :: example_bytes) = .other := by decide +kernel
 theorem empty_class : classify [] = .other := by decide +kernel
 
+/-! ## `rpl-tlog`'s classification table
+
+The inputs of `crates/rpl-tlog/tests/v0_7_0.rs`'s `every_refusal` (its version, kind and
+whole-entry sections) and `classification` tests, with the class the Rust asserts for each
+(`MalformedVersion` and every other parse error are `malformedRecord`; `NotARecord` is `other`,
+or `sealRecord` for a seal record): the Lean `classify` gives the same class on every one. -/
+
+/-- The class the Rust test asserts. -/
+inductive Want
+  | other
+  | sealRecord
+  | sealNudge
+  | record
+  | unknownVersion
+  | unknownKind (k : Bytes)
+  | malformed
+deriving DecidableEq
+
+def agrees : EntryClass → Want → Bool
+  | .other, .other | .sealRecord, .sealRecord | .sealNudge, .sealNudge => true
+  | .record _, .record | .unknownRecordVersion, .unknownVersion | .malformedRecord, .malformed => true
+  | .unknownRecordKind k, .unknownKind k' => decide (k = k')
+  | _, _ => false
+
+/-- The example with every `\n` as `\r\n`. -/
+def crlf (b : Bytes) : Bytes := b.flatMap fun x => if x = NL then [13, NL] else [x]
+
+def rustTable : List (Bytes × Want) :=
+  [ -- every_refusal: the magic and the version
+    ([], .other), (bytes!"hello", .other), (bytes!"rpl-seal-record/v1\n", .sealRecord),
+    (bytes!"rpl-record", .other), (bytes!" " ++ example_bytes, .other),
+    (bytes!"rpl-record/", .malformed),
+    (bytes!"rpl-record/v2\nkind a/1\n", .unknownVersion),
+    (bytes!"rpl-record/v10\n", .unknownVersion),
+    (bytes!"rpl-record/v999999999\n" ++ [0xff], .unknownVersion),
+    (bytes!"rpl-record/V1\n", .malformed), (bytes!"rpl-record/v01\n", .malformed),
+    (bytes!"rpl-record/v0\n", .malformed), (bytes!"rpl-record/v1000000000\n", .malformed),
+    (bytes!"rpl-record/vX\n", .malformed), (bytes!"rpl-record/v\n", .malformed),
+    (bytes!"rpl-record/\n", .malformed), (bytes!"rpl-record/v+2\n", .malformed),
+    (bytes!"rpl-record/v-2\n", .malformed), (bytes!"rpl-record/ v2\n", .malformed),
+    (bytes!"rpl-record/v2 \n", .malformed), (bytes!"rpl-record/v2\r\n", .malformed),
+    (bytes!"rpl-record/v1x\n", .malformed), (bytes!"rpl-record/v1", .malformed),
+    (bytes!"rpl-record/v2", .malformed), (bytes!"rpl-record/v1\r\n", .malformed),
+    -- every_refusal: the kind line
+    (RECORD_MAGIC, .malformed),
+    (bytes!"rpl-record/v1\nkind assessment-commitment/1", .malformed),
+    (join (exLines.eraseIdx 1), .malformed),
+    (withLine 1 bytes!"kindassessment-commitment/1", .malformed),
+    (withLine 1 bytes!"Kind assessment-commitment/1", .malformed),
+    (withLine 1 bytes!"kind  assessment-commitment/1", .malformed),
+    (withLine 1 bytes!"kind assessment-commitment/1 ", .malformed),
+    (withLine 1 bytes!"kind assessment-commitment/1\r", .malformed),
+    (withLine 1 bytes!"kind assessment-commitment/01", .malformed),
+    (withLine 1 bytes!"kind Assessment-commitment/1", .malformed),
+    (withLine 1 bytes!"kind ", .malformed),
+    (withLine 1 bytes!"kind assessment-commitmént/1", .malformed),
+    (withLine 1 bytes!"kind assessment-commitment/2",
+      .unknownKind bytes!"assessment-commitment/2"),
+    (bytes!"rpl-record/v1\nkind future-kind/7\n", .unknownKind bytes!"future-kind/7"),
+    -- every_refusal: whole-entry rules
+    (example_bytes ++ List.replicate MAX_RECORD_LEN 120, .malformed),
+    (crlf example_bytes, .malformed),
+    (withLine 5 bytes!"incident hugging-face\r", .malformed),
+    (example_bytes ++ [13], .malformed),
+    -- classification
+    (bytes!"rpl-seal-record/v9\nanything", .sealRecord),
+    (bytes!"rpl-seal-nudge/v1\n7\n", .sealNudge), (bytes!"rpl-seal-nudge/", .sealNudge),
+    ([0x02, 114, 112, 108], .other), (bytes!"entry 1", .other),
+    (bytes!"rpl-recordx/v1\n", .other), (bytes!"RPL-RECORD/v1\n", .other),
+    (bytes!" rpl-record/v1\n", .other), (bytes!"rpl-seal-record", .other),
+    (bytes!"rpl-seal-nudge", .other), (bytes!"rpl-seal/v1\n", .other),
+    (bytes!"rpl-record/v1\r\nkind assessment-commitment/1\n", .malformed),
+    (bytes!"rpl-record/v2\nanything at all " ++ [0xff], .unknownVersion),
+    (bytes!"rpl-record/v1\nkind future-kind/3\nwhatever " ++ [0xff] ++ bytes!"\r\n",
+      .unknownKind bytes!"future-kind/3"),
+    (bytes!"rpl-record/v1\nkind later/1\n" ++ List.replicate 4000 120,
+      .unknownKind bytes!"later/1"),
+    (bytes!"rpl-record/v1\nkind Bad/1\n", .malformed),
+    (bytes!"rpl-record/v1\nkind assessment-commitment/1\n", .malformed),
+    (example_bytes, .record) ]
+
+/-- **The Lean `classify` agrees with `rpl-tlog`'s on every case of its tests.** -/
+theorem rust_classification_table :
+    rustTable.all (fun (b, w) => agrees (classify b) w) = true := by decide +kernel
+
+#guard rustTable.length == 61
+
 /-! ## Prefixes -/
 
 /-- A hypothetical prefix `rpl-seal` would be a prefix of both seal prefixes: no longer disjoint. -/
