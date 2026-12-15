@@ -26,13 +26,17 @@ commitment <commitment>
 ```
 
 - `<incident>`: the catalog's public slug, `[a-z0-9][a-z0-9-]{0,99}` (for example `hugging-face`).
+  The slug `rpl-smoke-test` is **reserved**: the log's records deploy may append one record for
+  it (docs/DEPLOY.md R5), so the platform must never import an incident with that slug (its count
+  check would see an extra commitment).
 - `<commitment>`: the assessment's commitment, 64 lowercase hex digits, computed by the platform
   (commitment version 1, below).
 - Nothing else about the assessment goes in: not the GitHub id, member id, names, answers, salt,
   task id or assessment id. The salted commitment is itself the assessment's unique handle.
-- The log refuses any other bytes on this route (`400`), any other writer, kind or context for the
-  platform's token (`403`), and refuses `rpl-record/` entries on every other route, so every
-  record in the log came through this route, well formed.
+- The log refuses any other bytes on this route (`400`, an unknown kind included), a well-formed
+  record of a known kind whose writer, kind or context isn't the platform's (`403`), and
+  `rpl-record/` entries on every other route, so every record in the log came through this route,
+  well formed.
 
 The entry is a pure function of (incident, commitment): build it from the template above, after
 checking `<incident>` against the pattern and `<commitment>` against `[0-9a-f]{64}`.
@@ -73,16 +77,19 @@ escapes them, but no other implementation can parse them back from the served JS
 
 ### Responses
 
+The route checks, in this order: the log's mode, the token, the body's length, the record, the
+writer's scope; then it sequences. Every refusal before sequencing appends nothing.
+
 | Status | Meaning | What the platform does |
 |---|---|---|
 | `200`, body a receipt (`application/vnd.rpl-entry-receipt.v1`), header `rpl-leaf-index` | Sequenced | Check and store the receipt (§3) |
 | `503` with `rpl-leaf-index` and `Retry-After` | Sequenced; the receipt isn't readable yet | `GET /receipt/<leaf-index>` after `Retry-After`, then as `200` |
-| `503` without `rpl-leaf-index`, `429`, a network error or timeout | Not known to be sequenced | Retry the **same bytes** with backoff |
-| `400` | Malformed entry, or too long | A platform bug: don't retry; alert |
-| `401` | Token missing, wrong, or unset on the log | Configuration: alert; retry later |
-| `403` | Writer, kind or context not allowed | Configuration: alert; don't retry |
-| `404` | The route doesn't exist (the log predates it) | Alert; retry later |
-| `500` | Internal error | Alert; retry later |
+| `503` without `rpl-leaf-index` (the sequencer unavailable, or sequencing failed), `429` (the pool is full), a network error or timeout | Not known to be sequenced | Retry the **same bytes** with backoff |
+| `400` | The body is empty or longer than 1024 bytes; or it isn't an `rpl-record/v1` record; or its kind isn't one the log knows; or it is malformed (any of `rpl_tlog::record`'s refusals). The reason names the defect, never the body | A platform bug: don't retry; alert |
+| `401` | No `Authorization: Bearer` header, more than one, or another scheme; a token that isn't the writer's; the writer's secret unset or empty on the log (records stopped, docs/DEPLOY.md R7); a token two writers share, or equal to `SUBMIT_TOKEN`'s or `SEAL_TOKEN`'s value | Not recorded. Configuration: alert; retry later |
+| `403` | A well-formed record of a known kind whose writer, kind or context isn't the authenticated writer's (the log's configuration) | A platform bug or a configuration change: alert; don't retry |
+| `404` | The log is in external-genesis mode (no records), or the route doesn't exist (the log predates it) | Alert; retry later |
+| `500` | Internal error (possibly after sequencing: a retry of the same bytes then returns the first leaf's receipt) | Alert; retry the same bytes later |
 
 **Retries are safe.** The same bytes are the same entry. The log de-duplicates identical entries
 while its cache holds them and answers with the first leaf index. If a duplicate is sequenced
@@ -91,7 +98,9 @@ changes no verdict.
 
 Retries must survive the request that submitted the assessment: a sweep (for example the
 platform's cron) re-sends every counted assessment that has no stored receipt, and alerts when one
-has waited longer than `P_mmd` (60 min).
+has waited longer than `P_mmd` (60 min). So that every attempt, in any invocation, checks the
+receipt against the same bound (§3, check 4), the platform stores **`rpl_first_attempt_at`**, its
+own time, with the assessment **before** its first `POST /add-record`, and never changes it.
 
 ## 3. The receipt: what the platform checks and stores
 
@@ -110,16 +119,19 @@ line, then the signed batch note. The platform parses it and checks, without ver
    receipt was issued. Because a retry or a `GET /receipt` can return the receipt of an earlier
    attempt, the platform checks
    `first_attempt_started − P_clock_skew ≤ sequenced_at ≤ now + P_clock_skew`,
-   where `first_attempt_started` is when it first sent this entry. On the first attempt's `200`
-   this is `Receipt::check_terms` up to the request's own duration.
+   where `first_attempt_started` is the stored `rpl_first_attempt_at` (§2), read back on every
+   attempt, the cron sweep's included. On the first attempt's `200` this is
+   `Receipt::check_terms` up to the request's own duration.
 
 A receipt that fails any check is treated as a refusal before receipt (SPEC §7.1): it isn't stored
 as the assessment's receipt, and the platform alerts (a misbehaving or misconfigured log).
 
-**Signatures are left to relying parties for now** (*reading*). The platform and the log are run
-by the same operator, so a receipt's signature proves little to the platform itself; its value is
-as third-party evidence (O9a), and relying parties verify it with `rpl-verify` or
-`rpl_tlog::receipt::Receipt::from_wire`. The platform stores the raw receipt so it stays
+**The signatures and the batch inclusion proof are left to relying parties for now**
+(*reading*). The platform and the log are run by the same operator, so a receipt's signature
+proves little to the platform itself; its value is as third-party evidence (O9a). The inclusion
+proof (`entry_hash` to the batch root) is cheap to check, but only the batch note's signature
+binds that root to the log, so checked alone it shows nothing a forger couldn't also compute.
+Relying parties verify both with `rpl-verify` or `rpl_tlog::receipt::Receipt::from_wire`. The platform stores the raw receipt so it stays
 verifiable. A WebAssembly build of `rpl-tlog`'s receipt check is the later option if the platform
 should verify signatures itself; no TypeScript port of the post-quantum signatures is planned.
 
@@ -127,6 +139,7 @@ should verify signatures itself; no TypeScript port of the post-quantum signatur
 
 | Field | Content |
 |---|---|
+| `rpl_first_attempt_at` | The platform's own time, written before the first `POST /add-record` and never changed (§2; check 4's `first_attempt_started`) |
 | `rpl_leaf_index` | The leaf index (an integer; it stays below 2^53) |
 | `rpl_receipt` | The receipt bytes exactly as received (ASCII text) |
 | `rpl_sequenced_at`, `rpl_merge_deadline` | From the batch note, milliseconds since the Unix epoch |
@@ -145,13 +158,44 @@ it: the verifier then says **not proven** (it is still in the log, and the opera
 may show it in time, but no guarantee reads that time).
 
 **Recommendation:** hold the reveal until every one of the incident's three commitments is
-receipted and `now ≥ max(merge_deadline) + 5 min` (at most about 65 min after the third
-receipt), then reveal, record `revealed_at`, and serve it as `revealedAt`. By `merge_deadline`
-every receipted entry is in a mirrored seal, or the log has committed a provable fault (O9a), and
-the 5 min covers the spread of a seal's timestamps. This matches the spec's rule that preregistered
-commitments wait for a mirrored seal before their reveal (§21). A faster hold (until the mirror's
-latest counted seal covers the three leaves) needs the platform to read the mirror and is a later
-option.
+receipted and **both**
+
+1. `now ≥ max(merge_deadline) + P_reveal_margin` (5 min; at most about 65 min after the third
+   receipt), **and**
+2. the mirror's head checkpoint has a size **greater than the largest of the incident's three
+   `rpl_leaf_index` values**,
+
+then reveal, record `revealed_at`, and serve it as `revealedAt`. If (1) holds and (2) doesn't,
+**keep holding and alert**: the log or its publisher has stalled, and a reveal now would leave the
+incident's last commitments permanently not proven (sealed after the reveal). **The reveal is the
+one action whose timing can't be repaired later**; a held reveal costs only time. Resume
+checking, and reveal once (2) holds.
+
+By `merge_deadline` every receipted entry is in a mirrored seal, or the log has committed a
+provable fault (O9a); the 5 min covers the spread of a seal's timestamps. This matches the spec's
+rule that preregistered commitments wait for a mirrored seal before their reveal (§21).
+
+**Reading the mirror's head (2).** The public file `checkpoint` of the checkpoint mirror
+repository, `Station-House/rpl-checkpoints`, branch `main`:
+
+```
+https://raw.githubusercontent.com/Station-House/rpl-checkpoints/main/checkpoint
+```
+
+It is a signed checkpoint note: its first line is the origin, `rpl.stationhouse.ai/log`; its
+second the tree size, a decimal integer (`0` or `[1-9][0-9]*`, below 2^53); then the root hash, a
+blank line and the signatures. The platform reads it **without verifying signatures**: it splits
+the text at `\n`, requires line 1 to be exactly `rpl.stationhouse.ai/log` and line 2 to match
+that pattern, and parses line 2 as the size. Anything else (a fetch error, another origin, a
+malformed size) counts as (2) not holding. GitHub's raw host may serve a copy up to a few
+minutes old, which only delays the reveal, the safe direction.
+
+The size check is a stall detector, not a proof: it can't tell which seal the mirrored checkpoint
+belongs to. An entry appended while a seal run was in flight is covered by that run's mirrored
+checkpoint but sealed only by the next run; if the publisher stopped right after, (1) and (2)
+would both hold with that entry unsealed. Its merge deadline makes that a provable fault of the
+log (O9a), and the verifier then reports the entry as not proven, never as passing. Reading the
+seal itself (the mirrored entry's seal record) would close the gap and is a later option.
 
 Without a hold, the verifier still checks everything else, and reports the last commitments
 before the reveal as not proven rather than as failures.
@@ -175,7 +219,10 @@ show it preceded the reveal); **fail**. If the platform serves no `revealedAt`, 
 defaults to the latest submission. The third assessment, whose own submission is the reveal, is
 then **revealing**: it passes if `E ≤ submitted_at + P_mmd + P_reveal_margin`, which a commitment
 appended promptly achieves. A malformed `rpl-record/` entry anywhere in the log fails the run,
-because the count check relies on every record having come through the validated route (O28).
+because the count check relies on every record having come through the validated route (O28); a
+record of a version or kind the verifier doesn't know keeps the run from passing (exit 4: a newer
+verifier may read it). A reveal or submission time later than the verifier's clock (plus
+`P_clock_skew`) fails.
 **The platform should serve `revealedAt`** with each revealed assessment (and `revealed_at` in the
 export), so all three commitments are checked against the actual reveal.
 
@@ -193,5 +240,14 @@ excluded assessments, so check an incident from its served JSON, which includes 
 - **The incident slug is permanent.** A slug that named a private person would stay in the log;
   the catalog's slugs are reviewed when incidents are imported (*reading*: a platform-side check).
 - **The reveal time** is the platform's statement (above).
+- **The log shows each incident's progress before its reveal.** Every record names its incident
+  in clear (D14) and is sequenced within `P_batch` of its submission, so anyone reading the tiles
+  learns, before the reveal, how many counted assessments each incident has and when each was
+  appended. A prospective third assessor can see that they would be the one to reveal, and
+  submission times can be correlated with an assessor's public activity. Public by count already
+  (D14; the platform shows progress counts); the timing is the addition, and it is permanent.
+- **The reserved slug.** If docs/DEPLOY.md R5's smoke record is appended, the log holds a
+  commitment for the incident `rpl-smoke-test` forever; the platform must never import an
+  incident with that slug (§1).
 - **No signature check on the platform** (§3): a forged receipt from a compromised log path would
   be stored; relying parties catch it, since a forged receipt's entry isn't in the mirrored log.

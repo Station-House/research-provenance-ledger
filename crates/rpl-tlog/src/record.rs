@@ -133,6 +133,12 @@
 //!      `rpl-verify` does: the count needs every record to have come through the route);
 //! 4. anything else: [`EntryClass::Other`], an opaque entry.
 //!
+//! **Skipped isn't vouched for.** A reader skips an unknown version or kind because it can't read
+//! it, not because it is harmless: a later kind may carry what the reader is counting (a second
+//! commitment for an incident, say). A reader whose check needs every record of its kind or
+//! context therefore can't pass while the log holds one (`rpl-verify` reports it apart and never
+//! exits 0), and must be upgraded when the log learns a version or kind.
+//!
 //! **The prefixes are disjoint.** None of `rpl-record/`, `rpl-seal-record/` and
 //! `rpl-seal-nudge/` is a prefix of another (`rpl-record/` differs from the other two at its
 //! fifth byte, `r` against `s`, and the other two differ at their tenth, `r` against `n`), and

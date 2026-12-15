@@ -860,6 +860,7 @@ And before anything changes, the log's state, for R4's comparison:
 ```sh
 curl -fsS "$LOG/checkpoint" > "$SECRETS/production-checkpoint-before-records"
 head -2 "$SECRETS/production-checkpoint-before-records"   # rpl.stationhouse.ai/log, the size
+git -C "$SECRETS/mirror-production" pull --ff-only        # the mirror as it is now, not as last pulled
 "$RPL_PUBLISHER" check-mirror --config "$SECRETS/publisher-production.toml"
 echo "exit $?"     # 0
 ```
@@ -898,7 +899,17 @@ R4 waits for it.
 
 ### R3. Deploy the sequencer 0.6.0
 
-**[CF: changes]** `rpl-log` from the tag (R0), with `config.production.json`'s writer:
+First **[CF: changes]** the alert Worker from the same tag, for its new `IGNORED_KINDS` (its code
+is unchanged): production now also ignores `writer token is unset`, which the sequencer logs at
+error level on every `POST /add-record` while the writer's secret is unset (R7's "stop records";
+otherwise anyone could page the operator then). The platform alerts on its own `401`s instead.
+
+```sh
+walert deploy -e production
+walert deployments list -e production   # the new version on top
+```
+
+Then **[CF: changes]** `rpl-log` from the tag (R0), with `config.production.json`'s writer:
 
 ```sh
 wlog deploy -e production
@@ -925,23 +936,26 @@ printf 'header = "Authorization: Bearer %s"\n' "$(cat "$SECRETS/production-seal-
 curl -sS -o /dev/null -w '%{http_code}\n' -X POST --data-binary x "$LOG/add-entry"    # 401: SUBMIT_TOKEN is unset
 ```
 
-With the writer's token, two requests the Worker must refuse before sequencing anything: a body
-that isn't a record (`400`), and a well-formed record in a context the writer isn't allowed
-(`403`):
+With the writer's token, one request the Worker must refuse before sequencing anything: a body
+that isn't a record (`400`). It can't append, whatever the configuration: the route parses the
+body as a record (`Record::from_bytes`) before anything else, sequences only the parsed record's
+canonical bytes, and `not a record` doesn't parse.
 
 ```sh
 wauth() { printf 'header = "Authorization: Bearer %s"\n' "$(cat "$SECRETS/production-writer-token-platform")"; }
 wauth | curl -sS -o /dev/null -w '%{http_code}\n' -X POST -K - --data-binary 'not a record' "$LOG/add-record"   # 400
-printf 'rpl-record/v1\nkind assessment-commitment/1\ntier platform-recorded\nwriter platform\ncontext example.org/not-allowed\nincident rpl-smoke-test\ncommitment-version 1\ncommitment %s\n' \
-    "$(printf '%064d' 0)" > "$SECRETS/production-out-of-scope-record"
-wauth | curl -sS -o /dev/null -w '%{http_code}\n' -X POST -K - \
-    --data-binary @"$SECRETS/production-out-of-scope-record" "$LOG/add-record"       # 403
 curl -fsS "$LOG/checkpoint" | head -2         # the size hasn't moved because of these
 ```
 
+**No production probe sends a well-formed record**, not even one the writer isn't allowed (the
+`403` case): if the deployed configuration were wrong, it would append a permanent record. The
+`403` refusals (another writer, kind or context) are covered by the unit tests and
+`crates/rpl-log-worker/scripts/e2e.sh` against the same code.
+
 A `401` with the writer's token means the secret isn't set on the running version: check
 `wlog secret list` and wait out R2's five minutes. The Worker's logs (`wlog tail -e production
---format pretty`) show no `WRITER_TOKEN_PLATFORM … is unset` line once it is.
+--format pretty`) show no `writer token is unset (WRITER_TOKEN_PLATFORM, writer platform)` line
+once it is.
 
 ### R5. The smoke record (the CTO decides whether to run it)
 
@@ -953,7 +967,9 @@ the fixed public string (ASCII, no newline)
     rpl-smoke-test: the production records deploy, rpl-log-worker 0.6.0
 
 so it commits to nothing secret; it is the test vector `production-smoke-test` in
-`crates/rpl-tlog/tests/vectors/record-v1.txt`. If the CTO declines, skip to R6 and check the
+`crates/rpl-tlog/tests/vectors/record-v1.txt`. Its slug is then **reserved for good**: the
+platform must never import an incident named `rpl-smoke-test`, whose count check would see this
+commitment (docs/RECORDS.md §1, §6). If the CTO declines, skip to R6 and check the
 platform's first real record with the same commands instead (its receipt and its bytes).
 
 ```sh
@@ -1019,9 +1035,13 @@ What the platform sends, when, and how it handles each answer is [`docs/RECORDS.
   `rpl-publisher` and upload `scan-state` and `mirror-tip` before deploying, or its first run
   scans from leaf 0 in one invocation.
 - **Stop records at once.** **[CF: changes]** `wlog secret delete WRITER_TOKEN_PLATFORM -e
-  production`: every `/add-record` is then `401` (the route fails closed; the Worker logs the
-  unset secret on each attempt). Records already appended stay in the log. The platform must
-  treat the `401` as "not recorded" (docs/RECORDS.md).
+  production`: every `/add-record` is then `401` (the route fails closed). The Worker logs
+  `writer token is unset (WRITER_TOKEN_PLATFORM, writer platform)` at error level on each
+  attempt, but **it doesn't page**: its kind, `writer token is unset`, is in production's
+  `IGNORED_KINDS` (R3), so unauthenticated requests can't page the operator while records are
+  stopped. The platform alerts on its own `401`s, so an accidentally unset secret is still seen.
+  Records already appended stay in the log. The platform must treat the `401` as "not recorded"
+  (docs/RECORDS.md).
 - **Roll the code back.** **[CF: changes]** redeploy the previous tag: check out
   `deploy-production-v1` (`rpl-log-worker` 0.4.3) in the deploy checkout and `wlog deploy -e
   production`, or `wlog rollback <the previous version's ID from R3> -e production`. 0.4.3 has no
@@ -1177,7 +1197,7 @@ the KV namespace, the alert Worker and the mirror.
 | `SLACK_WEBHOOK_URL` (alert Worker secret) | staging's webhook in `rpl-alert-staging`, production's in `rpl-alert` | one Slack channel per environment, so staging's tests never page production's channel |
 | `RPL_SLACK_WEBHOOK_URL` (repository secret) | production's webhook | the freshness workflow pages production only; a staging run is always a dry run |
 | `PUBLISHER_SCRIPT` | `rpl-publisher-staging`, `rpl-publisher` | whose clean runs clear alerts, and whose `SAFETY STOP` and `STOPPED` (`CRITICAL_KINDS`) are never rate-capped |
-| `IGNORED_KINDS` | staging none, production `SUBMIT_TOKEN is unset` | production leaves `SUBMIT_TOKEN` unset on purpose and the log logs that at error level on every `POST /add-entry` |
+| `IGNORED_KINDS` | staging none, production `SUBMIT_TOKEN is unset\|writer token is unset` | production leaves `SUBMIT_TOKEN` unset on purpose and the log logs that at error level on every `POST /add-entry`; likewise a writer's token deleted to stop records (R7), on every `POST /add-record` (the writer alerts on its `401`s instead) |
 | `ALERT_REPEAT_HOURS`, `ALERT_QUIET_HOURS` | `6`, `24` | a repeating alert posts again at most every 6 h; a record not seen for 24 h expires |
 | `MAX_POSTS_PER_HOUR` | `20` per script | a noisy log can't use up the publisher's budget |
 | Freshness schedule | every 15 min (`7,22,37,52 * * * *`), on when `RPL_FRESHNESS_SCHEDULE` = `on` (P9) | off until production is deployed, so an undeployed log doesn't page |
