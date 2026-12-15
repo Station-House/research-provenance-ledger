@@ -11,7 +11,9 @@
 //! every `rpl-record/` entry in the log went through that route.
 //!
 //! This page is the normative description of the format, precise enough for an independent
-//! implementation; `crates/rpl-tlog/tests/vectors/record-v1.txt` holds test vectors.
+//! implementation; `crates/rpl-tlog/tests/vectors/record-v1.txt` holds test vectors of valid
+//! records, and `record-classify-v1.txt` beside it entries of every class ([`classify`]) with
+//! the class each gets.
 //!
 //! # The entry (`rpl-record/v1`)
 //!
@@ -126,7 +128,9 @@
 //!      `rpl-record/vX\n`, `rpl-record/\n`, no newline at all) and a `v1` entry whose `kind`
 //!      line is malformed: [`EntryClass::MalformedRecord`]. Only the sequencer's validated route
 //!      appends `rpl-record/` entries, so a malformed one is evidence against the operator (or
-//!      a bug in the sequencer): readers report it as an anomaly, and never fail on it;
+//!      a bug in the sequencer): readers report it as an anomaly and never crash or panic on it,
+//!      and a verifier whose check relies on record counts fails that check on it (as
+//!      `rpl-verify` does: the count needs every record to have come through the route);
 //! 4. anything else: [`EntryClass::Other`], an opaque entry.
 //!
 //! **The prefixes are disjoint.** None of `rpl-record/`, `rpl-seal-record/` and
@@ -606,15 +610,41 @@ impl<'a> Fields<'a> {
     }
 }
 
-/// The record's kind, from the line after the magic: `kind <kind>\n`, well-formed.
+/// The longest first line after [`RECORD_PREFIX`] that can be well formed, with its newline:
+/// `v` and [`MAX_VERSION_DIGITS`] digits.
+const MAX_VERSION_LINE: usize = 1 + MAX_VERSION_DIGITS + 1;
+
+/// The longest well-formed `kind` line, with its newline: `kind `, a name of
+/// [`MAX_KIND_NAME_LEN`], `/` and a version of [`MAX_VERSION_DIGITS`] digits (79 bytes).
+const MAX_KIND_LINE: usize = "kind ".len() + MAX_KIND_NAME_LEN + 1 + MAX_VERSION_DIGITS + 1;
+
+/// The index of the first `\n` among the first `max` bytes of `bytes`, if any: a well-formed
+/// line is never longer, so the search never reads further.
+fn newline_within(bytes: &[u8], max: usize) -> Option<usize> {
+    bytes[..bytes.len().min(max)]
+        .iter()
+        .position(|&b| b == b'\n')
+}
+
+/// The record's kind, from the line after the magic: `kind <kind>\n`, well-formed. Reads at
+/// most [`MAX_KIND_LINE`] bytes.
 fn kind_line(after_magic: &[u8]) -> Result<&str, RecordError> {
     if after_magic.is_empty() {
         return Err(RecordError::MissingField { field: "kind" });
     }
-    let end = after_magic
-        .iter()
-        .position(|&b| b == b'\n')
-        .ok_or(RecordError::MissingFinalNewline)?;
+    let Some(end) = newline_within(after_magic, MAX_KIND_LINE) else {
+        // The entry ends without a newline; or the line is longer than any well-formed one.
+        return Err(if after_magic.len() < MAX_KIND_LINE {
+            RecordError::MissingFinalNewline
+        } else if after_magic.starts_with(b"kind ") {
+            RecordError::InvalidValue { field: "kind" }
+        } else {
+            RecordError::UnexpectedField {
+                line: 2,
+                expected: "kind",
+            }
+        });
+    };
     let value = after_magic[..end]
         .strip_prefix(b"kind ")
         .ok_or(RecordError::UnexpectedField {
@@ -647,7 +677,8 @@ impl Record {
         let Some(after_prefix) = entry.strip_prefix(RECORD_PREFIX) else {
             return Err(RecordError::NotARecord);
         };
-        let Some(end) = after_prefix.iter().position(|&b| b == b'\n') else {
+        // A first line longer than any well-formed one is malformed: the search stops there.
+        let Some(end) = newline_within(after_prefix, MAX_VERSION_LINE) else {
             return Err(RecordError::MalformedVersion);
         };
         let after_magic = &after_prefix[end + 1..];
@@ -787,7 +818,8 @@ pub enum EntryClass {
     /// `kind` line); skipped.
     UnknownRecordKind(String),
     /// Starts with [`RECORD_PREFIX`] but isn't a well-formed record: an anomaly to report
-    /// (only the sequencer's validated route appends records), never a reason to fail.
+    /// (only the sequencer's validated route appends records). Readers never crash or panic on
+    /// it; a verifier that relies on record counts fails its check on it (as `rpl-verify` does).
     MalformedRecord(RecordError),
     /// Anything else: an opaque entry.
     Other,

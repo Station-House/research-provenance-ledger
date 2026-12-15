@@ -40,6 +40,15 @@ line (`scan_state_verifier()`: now `rpl-tlog/0.7.0 rpl-tsa/0.1.2`), so a scan st
 - `tests/vectors/record-v1.txt`: five vectors (the format's example, a 100-character incident, a
   context with dots, the longest record, and docs/DEPLOY.md's production smoke-test record),
   each with its entry bytes and leaf hash.
+- `tests/vectors/record-classify-v1.txt`: 46 classification vectors, each an entry (hex) and the
+  class `classify` gives it (`record`, `unknown-version`, `unknown-kind`, `malformed`,
+  `seal-record`, `seal-nudge`, `other`): the five valid vectors and the edges where an
+  independent implementation could drift (the version line, the kind line before the length
+  check and at its longest, every whole-entry rule, the reserved prefixes, genesis format
+  bytes), in a format meant for independent checkers (the Lean model's cross-check).
+- `Record::from_bytes` (and so `classify`) searches for a line's newline only as far as the
+  longest well-formed line (11 bytes after `rpl-record/` for the version line, 79 for the `kind`
+  line): a longer line is malformed whatever follows. The classes are unchanged.
 - The example `open_receipt` (`cargo run -p rpl-tlog --example open_receipt -- <genesis>
   <receipt> <entry>`): opens an entry's wire receipt under a genesis, checks it is that entry's,
   and prints what the entry is (`classify`); the operator's check in docs/DEPLOY.md's records
@@ -48,7 +57,7 @@ line (`scan_state_verifier()`: now `rpl-tlog/0.7.0 rpl-tsa/0.1.2`), so a scan st
   another log's genesis, a tampered receipt).
 - Tests (`tests/v0_7_0.rs`): every refusal class, the grammars, canonicity under every
   single-byte substitution, deletion and insertion of random valid records, the classification,
-  the prefix facts, the vectors, and the seal scan with records of every class around and
+  the bounded line searches, the prefix facts, the vectors (both files), and the seal scan with records of every class around and
   between seal records: the same verdict on every entry as with ordinary entries in their
   place, the same counted seals and the same alarm.
 

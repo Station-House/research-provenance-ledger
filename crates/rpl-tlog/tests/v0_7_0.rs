@@ -1070,6 +1070,309 @@ fn record_test_vectors() {
     assert_eq!(unhex(&vectors[0][5].1), EXAMPLE);
 }
 
+/// A class's name in `record-classify-v1.txt`.
+fn class_name(c: &EntryClass) -> &'static str {
+    match c {
+        EntryClass::Record(_) => "record",
+        EntryClass::UnknownRecordVersion => "unknown-version",
+        EntryClass::UnknownRecordKind(_) => "unknown-kind",
+        EntryClass::MalformedRecord(_) => "malformed",
+        EntryClass::SealRecord => "seal-record",
+        EntryClass::SealNudge => "seal-nudge",
+        EntryClass::Other => "other",
+        _ => panic!("a class the vector file doesn't name"),
+    }
+}
+
+/// The classification vectors: (name, entry, expected class). Every class, and the edges where
+/// an independent implementation could drift: the version line, the kind line (before the
+/// length check, and at its longest), every whole-entry rule and the reserved prefixes.
+#[allow(clippy::too_many_lines, reason = "one table of vectors")]
+fn classify_vectors() -> Vec<(String, Vec<u8>, &'static str)> {
+    let concat = |parts: &[&[u8]]| parts.concat();
+    let after_magic = &EXAMPLE[RECORD_MAGIC.len()..];
+    let mut v: Vec<(String, Vec<u8>, &'static str)> = vector_records()
+        .into_iter()
+        .map(|(name, r)| (format!("record-{name}"), r.to_bytes(), "record"))
+        .collect();
+    // A record 1025 bytes long, otherwise of the right shape: its incident line padded.
+    let pad = MAX_RECORD_LEN + 1 - EXAMPLE.len();
+    let too_long = with_line(
+        6,
+        Some(&format!("incident hugging-face{}", "x".repeat(pad))),
+    );
+    assert_eq!(too_long.len(), MAX_RECORD_LEN + 1);
+    // The longest well-formed kind line: a 63-byte name and a 9-digit version (79 bytes with
+    // its newline); one byte longer in the name is malformed.
+    let longest_kind = format!("kind {}/999999999\n", "k".repeat(63));
+    assert_eq!(longest_kind.len(), 79);
+    let mut upper = EXAMPLE.to_vec();
+    let n = upper.len();
+    upper[n - 2] = b'F';
+    let more: Vec<(&str, Vec<u8>, &'static str)> = vec![
+        // The version line.
+        (
+            "v1-crlf",
+            concat(&[b"rpl-record/v1\r\n", after_magic]),
+            "malformed",
+        ),
+        (
+            "v01",
+            concat(&[b"rpl-record/v01\n", after_magic]),
+            "malformed",
+        ),
+        ("v0", b"rpl-record/v0\n".to_vec(), "malformed"),
+        ("vx", b"rpl-record/vX\n".to_vec(), "malformed"),
+        ("empty-version-line", b"rpl-record/\n".to_vec(), "malformed"),
+        ("prefix-only", RECORD_PREFIX.to_vec(), "malformed"),
+        ("v1-no-newline", b"rpl-record/v1".to_vec(), "malformed"),
+        (
+            "ten-digit-version",
+            b"rpl-record/v1000000000\n".to_vec(),
+            "malformed",
+        ),
+        (
+            "long-version-line",
+            concat(&[b"rpl-record/v", &[b'1'; 2000], b"\n"]),
+            "malformed",
+        ),
+        (
+            "v2-junk",
+            b"rpl-record/v2\n\xff\r\x00junk".to_vec(),
+            "unknown-version",
+        ),
+        ("v10", b"rpl-record/v10\n".to_vec(), "unknown-version"),
+        (
+            "v999999999",
+            b"rpl-record/v999999999\n".to_vec(),
+            "unknown-version",
+        ),
+        // The kind line: an unknown kind is decided before anything else is checked.
+        (
+            "unknown-kind-junk",
+            b"rpl-record/v1\nkind future-kind/3\n\xff junk\r\n".to_vec(),
+            "unknown-kind",
+        ),
+        (
+            "unknown-kind-long-body",
+            concat(&[b"rpl-record/v1\nkind later/1\n", &[b'x'; 2000]]),
+            "unknown-kind",
+        ),
+        (
+            "unknown-kind-next-version",
+            concat(&[
+                b"rpl-record/v1\nkind assessment-commitment/2\n",
+                &after_magic[29..],
+            ]),
+            "unknown-kind",
+        ),
+        (
+            "unknown-kind-longest-line",
+            concat(&[RECORD_MAGIC, longest_kind.as_bytes()]),
+            "unknown-kind",
+        ),
+        (
+            "kind-name-too-long",
+            concat(&[
+                RECORD_MAGIC,
+                format!("kind {}/1\n", "k".repeat(64)).as_bytes(),
+            ]),
+            "malformed",
+        ),
+        (
+            "kind-line-without-newline",
+            concat(&[RECORD_MAGIC, b"kind ", &[b'k'; 2000]]),
+            "malformed",
+        ),
+        (
+            "kind-uppercase",
+            b"rpl-record/v1\nkind Bad/1\n".to_vec(),
+            "malformed",
+        ),
+        (
+            "kind-two-spaces",
+            with_line(2, Some("kind  assessment-commitment/1")),
+            "malformed",
+        ),
+        ("magic-only", RECORD_MAGIC.to_vec(), "malformed"),
+        // Whole-entry rules and fields, for the known kind.
+        (
+            "non-ascii-value",
+            with_line(6, Some("incident hugging-f\u{e4}ce")),
+            "malformed",
+        ),
+        ("non-ascii-after", concat(&[EXAMPLE, &[0x80]]), "malformed"),
+        (
+            "cr-in-value",
+            with_line(6, Some("incident hugging-face\r")),
+            "malformed",
+        ),
+        (
+            "missing-final-newline",
+            EXAMPLE[..EXAMPLE.len() - 1].to_vec(),
+            "malformed",
+        ),
+        ("too-long-1025", too_long, "malformed"),
+        ("uppercase-hex", upper, "malformed"),
+        (
+            "wrong-tier",
+            with_line(3, Some("tier self-reported")),
+            "malformed",
+        ),
+        (
+            "wrong-commitment-version",
+            with_line(7, Some("commitment-version 2")),
+            "malformed",
+        ),
+        (
+            "two-spaces-after-field",
+            with_line(4, Some("writer  platform")),
+            "malformed",
+        ),
+        (
+            "trailing-line",
+            concat(&[EXAMPLE, b"extra x\n"]),
+            "malformed",
+        ),
+        ("missing-field", with_line(5, None), "malformed"),
+        // Log-level and opaque entries.
+        (
+            "seal-record",
+            concat(&[SEAL_RECORD_MAGIC, b"anything"]),
+            "seal-record",
+        ),
+        (
+            "seal-record-prefix",
+            SEAL_RECORD_PREFIX.to_vec(),
+            "seal-record",
+        ),
+        ("seal-nudge", seal_nudge_entry(7), "seal-nudge"),
+        (
+            "seal-nudge-prefix",
+            SEAL_NUDGE_PREFIX.to_vec(),
+            "seal-nudge",
+        ),
+        ("genesis-format-3", vec![0x03, b'r', b'p', b'l'], "other"),
+        ("genesis-format-2", vec![0x02, b'r', b'p', b'l'], "other"),
+        ("opaque", b"entry 1".to_vec(), "other"),
+        ("no-slash", b"rpl-record".to_vec(), "other"),
+        ("prefix-lookalike", b"rpl-recordx/v1\n".to_vec(), "other"),
+    ];
+    v.extend(more.into_iter().map(|(n, e, c)| (n.to_owned(), e, c)));
+    v
+}
+
+/// `record-classify-v1.txt`: the classification vectors, checked against the file (rewritten
+/// with `RPL_REGEN_VECTORS=1`), then the file read back strictly, as the Lean checker reads it:
+/// every vector is exactly the lines `vector:`, `entry:` (lowercase hex) and `class:`, blank-line
+/// separated, and `classify` gives each entry its class.
+#[test]
+fn record_classification_vectors() {
+    let mut file = String::from(
+        "# rpl-tlog record classification vectors (rpl-record/v1). See\n\
+         # crates/rpl-tlog/src/record.rs, \"How readers classify an entry\".\n\
+         # Each vector is three lines: its name, the entry bytes (lowercase hex), and the class\n\
+         # rpl_tlog::record::classify gives an entry other than leaf 0: record, unknown-version,\n\
+         # unknown-kind, malformed, seal-record, seal-nudge or other. Vectors are separated by a\n\
+         # blank line; lines starting with '#' are comments.\n",
+    );
+    for (name, entry, class) in classify_vectors() {
+        assert_eq!(class_name(&classify(&entry)), class, "{name}");
+        write!(
+            file,
+            "\nvector: {name}\nentry: {}\nclass: {class}\n",
+            hex(&entry)
+        )
+        .unwrap();
+    }
+    let path = vectors_path("record-classify-v1.txt");
+    if std::env::var("RPL_REGEN_VECTORS").as_deref() == Ok("1") {
+        std::fs::write(&path, &file).unwrap();
+    }
+    let want = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        file, want,
+        "record-classify-v1.txt differs; regenerate with RPL_REGEN_VECTORS=1 if intended"
+    );
+
+    // Read back strictly, independently of the writer above.
+    let body: Vec<&str> = want.lines().filter(|l| !l.starts_with('#')).collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut names = std::collections::BTreeSet::new();
+    let mut count = 0;
+    for chunk in body.split(|l| l.is_empty()).filter(|c| !c.is_empty()) {
+        let [name, entry, class] = chunk else {
+            panic!("a vector of {} lines: {chunk:?}", chunk.len())
+        };
+        let name = name.strip_prefix("vector: ").unwrap();
+        let entry = entry.strip_prefix("entry: ").unwrap();
+        let class = class.strip_prefix("class: ").unwrap();
+        assert!(names.insert(name.to_owned()), "{name} twice");
+        assert!(
+            !entry.is_empty()
+                && entry.len() % 2 == 0
+                && entry
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{name}"
+        );
+        assert_eq!(class_name(&classify(&unhex(entry))), class, "{name}");
+        seen.insert(class.to_owned());
+        count += 1;
+    }
+    assert_eq!(count, classify_vectors().len());
+    assert_eq!(
+        seen.into_iter().collect::<Vec<_>>(),
+        [
+            "malformed",
+            "other",
+            "record",
+            "seal-nudge",
+            "seal-record",
+            "unknown-kind",
+            "unknown-version"
+        ]
+    );
+}
+
+/// The newline searches are bounded by the longest well-formed line: a longer first or kind
+/// line is malformed whatever follows, and the search never reads past the bound.
+#[test]
+fn line_searches_are_bounded() {
+    // A first line one byte longer than the longest well-formed one (`v` and nine digits).
+    assert_eq!(
+        Record::from_bytes(b"rpl-record/v1234567890\n"),
+        Err(RecordError::MalformedVersion)
+    );
+    assert_eq!(
+        Record::from_bytes(b"rpl-record/v123456789\n"),
+        Err(RecordError::UnknownVersion)
+    );
+    // A kind line longer than 79 bytes, with or without a newline after it.
+    let long = format!("kind {}/1", "k".repeat(200));
+    for tail in ["", "\n"] {
+        let entry = [RECORD_MAGIC, long.as_bytes(), tail.as_bytes()].concat();
+        assert_eq!(
+            Record::from_bytes(&entry),
+            Err(RecordError::InvalidValue { field: "kind" }),
+            "{tail:?}"
+        );
+    }
+    let entry = [RECORD_MAGIC, &[b'x'; 200][..], b"\n"].concat();
+    assert_eq!(
+        Record::from_bytes(&entry),
+        Err(RecordError::UnexpectedField {
+            line: 2,
+            expected: "kind"
+        })
+    );
+    // A short kind line without a newline: the entry ends.
+    assert_eq!(
+        Record::from_bytes(b"rpl-record/v1\nkind a/1"),
+        Err(RecordError::MissingFinalNewline)
+    );
+}
+
 const ORIGIN: &str = "records.example/log";
 /// A `genTime` inside the fixture certificates' validity.
 const T0: u64 = 1_800_000_000;
