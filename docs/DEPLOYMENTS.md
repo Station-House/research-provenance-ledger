@@ -9,11 +9,11 @@ The record of what is deployed, from which commit, and what was verified. The ru
 |---|---|
 | Deployed from | `main` at `a655c4d` (tag `deploy-production-v1`) |
 | Origin | `rpl.stationhouse.ai/log`, served at `https://rpl.stationhouse.ai` |
-| Workers | `rpl-alert` (2026-12-11), `rpl-log` (2026-12-11), `rpl-publisher` (2026-12-11; 0.2.0 since 2026-12-14, below), all in one Cloudflare account, region `wnam` |
+| Workers | `rpl-alert` (2026-12-11; redeployed 2026-12-15, below), `rpl-log` (2026-12-11; 0.6.0 since 2026-12-15, below), `rpl-publisher` (2026-12-11; 0.2.0 since 2026-12-14, below), all in one Cloudflare account, region `wnam` |
 | Genesis | `crates/rpl-log-worker/genesis.production.bin`, approved by the CTO on 2026-12-10 (D70) |
 | Genesis pin (entry 0's leaf hash) | `f7e3b32d710af49abca2fdd15caeb22f8789346e10839c473a077c90e202d893` |
 | Signing key | genesis log key 0, the active key (note key ID `abdaf196`); key 1, the standby, stays offline |
-| `SUBMIT_TOKEN` | unset: `POST /add-entry` answers `401`; only the genesis and seal records are appended (D69) |
+| `SUBMIT_TOKEN` | unset: `POST /add-entry` answers `401`; only the genesis, seal records and, since 2026-12-15, assessment-commitment records through `POST /add-record` are appended (D69, D74) |
 | Checkpoint mirror | [`Station-House/rpl-checkpoints`](https://github.com/Station-House/rpl-checkpoints) |
 | First seal | the tree of size 1 (the genesis), sealed by the 2026-12-12 00:00 UTC run with all six timestamp authorities; seal record at leaf 1; mirror commit `255929f` (`checkpoints/00000000000000000002`) |
 | Started | `POST /init` on 2026-12-11 at 23:41 UTC; the first checkpoint (size 1) is signed by key 0 |
@@ -38,6 +38,42 @@ Runbook P10, steps 0 to 3, with the CTO's go for each step that changed anything
 
 The sequencer and the alert Worker are unchanged. The freshness workflow (P9) stays as it is
 (step 4).
+
+### 2026-12-15: records, the sequencer 0.6.0
+
+The first record kind, assessment commitments (D74, SPEC §9.1, [`RECORDS.md`](RECORDS.md)), by
+runbook R0 to R5 ("Deploying records to production"), with the CTO's go for each step that
+changed anything (UTC):
+
+- **R0:** deployed from `main` at `252651e` (tag `sequencer-v0.6.0`). Before any change, the log
+  was at size 2 and `check-mirror` passed: one checkpoint, head size 2, one counted seal.
+- **R1, R2:** the writer's token was generated locally and never printed, then put as
+  `WRITER_TOKEN_PLATFORM` at 03:45. The secrets are now `LOG_SIGNING_KEY`, `SEAL_TOKEN` and
+  `WRITER_TOKEN_PLATFORM`; there is still no `SUBMIT_TOKEN`.
+- **R3:** `rpl-alert` was redeployed at 03:49 (version `3280aa0c`, `IGNORED_KINDS` adding
+  `writer token is unset`). Then `rpl-log` 0.6.0 was deployed at 03:50 (version `a47c34a2`; the
+  version before it, R2's secret change, is `b37d7944`).
+- **R4,** after the Durable Object's five-minute deferral:
+  - `/add-record` answers `401` with no token, a wrong token or `SEAL_TOKEN`, and `/add-entry`
+    answers `401`.
+  - The writer's token with a body that isn't a record gets `400`.
+  - The size stayed at 2, and `check-mirror` passed.
+- **R5, the smoke record:** leaf 2, sequenced at 03:57:18 (`sequenced_at` 1797307038692).
+  - Its leaf hash is `52414518f69262d60c6295b2b0cc25f9bf4a411ae97be6905b43e4905ab1cbd2`, the
+    test vector `production-smoke-test`.
+  - `open_receipt` accepted its receipt (origin, genesis pin, leaf, leaf hash and every field of
+    the entry), and `GET /receipt/2` served the same bytes again.
+  - The 04:00 publisher run sealed the tree of size 3, which contains it. That seal record, with
+    all six timestamp authorities' tokens, is at leaf 3. Its mirror commit is `72c19b4`
+    (`checkpoints/00000000000000000004`).
+  - After it, `check-mirror` passes: two checkpoints, head size 4, two counted seals.
+
+The incident slug `rpl-smoke-test` is now reserved for good (`RECORDS.md` §1, §6). The publisher
+is unchanged (R7): its next redeploy needs `bootstrap-worker-state` first. The platform's side
+(R6) is the platform session's, with the CTO's go for its own Cloudflare steps.
+
+Learned: wrangler's custom build runs `worker-build` from the shell's `PATH`, so `~/.cargo/bin`
+must be on it. A first attempt at R3 failed at the build, before anything was uploaded.
 
 ## Staging (2026-12-11, torn down on 2026-12-12)
 
