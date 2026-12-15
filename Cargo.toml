@@ -9,6 +9,7 @@ members = [
     "crates/rpl-sig",
     "crates/rpl-tlog",
     "crates/rpl-tsa",
+    "crates/rpl-verify",
 ]
 
 [workspace.package]

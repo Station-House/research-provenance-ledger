@@ -23,7 +23,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Format
         run: cargo fmt --all --check
-      # Every workspace crate: rpl-sig, rpl-tlog, rpl-tsa, rpl-ops, rpl-publisher,
+      # Every workspace crate: rpl-sig, rpl-tlog, rpl-tsa, rpl-ops, rpl-publisher, rpl-verify,
       # rpl-log-worker and rpl-publisher-worker (built natively here; the Workers' end-to-end
       # tests are #[ignore]d and run in the e2e job).
       - name: Clippy
