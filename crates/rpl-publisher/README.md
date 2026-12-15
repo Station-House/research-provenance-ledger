@@ -169,6 +169,11 @@ the genesis, the log's checkpoint extends every one, the log's scan raises no al
 covers a counted seal record), and checks that the head copy `<dir>/checkpoint` is byte-identical
 to the largest entry; it reads only and creates nothing.
 
+The configuration file's parsing is the library's (`rpl_publisher::file_config`), shared with the
+relying party's verifier (`crates/rpl-verify`), which reads the same file; `check_mirror_scan`
+is `check-mirror`'s verification keeping its scan and the log's entries, which that verifier
+reads records from.
+
 `mirror_dir` must exist: neither command creates it, so a mistyped or unmounted path is an error
 (exit 5), never a new, empty mirror. `seal-once` creates `checkpoints/` in it on the first run;
 `check-mirror` requires both.
@@ -317,7 +322,9 @@ detect a rewrite of what they pinned, nothing more.
   tile. `src/log.rs`'s unit test: the same tampered tile is `TileRead` in each of
   `prove_extends`, the scan and `entries`, and a malformed bundle is too.
 - `tests/check_mirror.rs`: an entry without a seal, out-of-order entries, a head that isn't the
-  largest, a forked entry, a stale, missing or foreign head copy, options out of range.
+  largest, a forked entry, a stale, missing or foreign head copy, options out of range;
+  `check_mirror_scan` reports what `check_mirror` does and serves the log's entries and each
+  one's first counted seal.
 - `tests/dir_mirror.rs`: the layout, atomic publishing, immutability, an interrupted publish, every
   refusal, the writers' lock (held lock, overlapping writers on threads), the head repair after a
   crash through an idle `seal_once`, a foreign head copy (never overwritten, exit 4) and one with

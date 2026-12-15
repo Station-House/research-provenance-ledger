@@ -153,6 +153,37 @@ signature line is about 16.7 KB, leaving about 48.7 KB for the tokens: six to el
 tokens (4.2 to 7.6 KiB each with certificates), above `P_k_tsa ≥ 3`. One token from each of six
 public authorities (37.1 KB measured) makes a record of about 54.4 KB, with 11 KB to spare.
 
+## Records (`POST /add-record`)
+
+A **record** (`rpl-tlog`'s `record` module, normative for the format: `rpl-record/v1`) is an
+entry with a meaning readers agree on: its kind, trust tier (SPEC D68), writer, context and the
+kind's fields, in one strict, canonical text of at most 1024 bytes. The first kind is
+`assessment-commitment/1`: a platform's salted SHA-256 commitment to one blinded incident
+assessment, appended when the assessment is submitted, so that once the incident's assessments
+are revealed anyone can check that each was fixed before the reveal. It names the incident's
+public slug and carries the commitment, nothing else (no assessment, no salt, no identifier of a
+person or an assessment).
+
+Records come only through `POST /add-record`, for a **writer** configured in `writers`
+([Configuration](#configuration)) with its own bearer token (a Worker secret named in the
+configuration): the Worker authenticates the token against every writer's in constant time,
+parses the body strictly as a record (`rpl_tlog::Record::from_bytes`), checks that the record
+names that writer and one of its kinds and contexts, and then sequences it exactly as
+`add-entry` sequences an entry (the same receipt, headers, refusals and deduplication).
+`add-entry` refuses any entry starting with `rpl-record/`, so every record in the log went
+through these checks; a malformed `rpl-record/` entry in the log would be evidence against the
+operator (readers classify entries with `rpl_tlog::record::classify`). The seal scan ignores
+records (they are ordinary entries to it), and a record needs a seal like any other entry.
+Production has one writer, `platform` (secret `WRITER_TOKEN_PLATFORM`, kind
+`assessment-commitment/1`, context `stationhouse/incident-assessments/pilot-1`), called by the
+platform's Worker; until that secret is set the route refuses everything. Writers are RPL's own
+mode only: an external-genesis log's entries are opaque, and `/add-record` answers `404` there.
+
+What a record proves beyond any entry (its bytes, position and seal time): that the sequencer
+accepted it from the writer whose token it was given. The entry carries no signature by the
+writer, so readers take the writer's identity, and the tier `platform-recorded`, on the
+operator's word.
+
 ## HTTP API
 
 | Request | Response |
@@ -164,7 +195,12 @@ public authorities (37.1 KB measured) makes a record of about 54.4 KB, with 11 K
 | | `503` with `rpl-leaf-index` and `Retry-After`: sequenced, but the receipt batch can't be read yet; retry `GET /receipt/<index>` |
 | | `503` without `rpl-leaf-index`: the sequencer or batcher failed (with batchers, a full pool also surfaces here); retry |
 | | `500`: an existing batch doesn't hold this entry at the index the sequencer returned (logged with `error!`; never answered with another entry's receipt) |
-| | `400` also for an entry starting with `rpl-seal-record/` (only `/seal` appends seal records) or `rpl-seal-nudge/` (only `/seal/nudge` appends a nudge) |
+| | `400` also for an entry starting with `rpl-seal-record/` (only `/seal` appends seal records), `rpl-seal-nudge/` (only `/seal/nudge` appends a nudge) or `rpl-record/` (only `/add-record` appends records); RPL's own mode only, an external-genesis log reserves no prefix |
+| `POST /add-record` (RPL's own mode, any bootstrap phase), body one record (`rpl-record/v1`, `application/octet-stream`), header `Authorization: Bearer <writer token>` | `200`, body the record's receipt (`rpl-entry-receipt/v1`), header `rpl-leaf-index`, exactly as `add-entry`, including `429`, both `503`s and `500`; the same bytes again get the same receipt while the dedup cache holds them |
+| | `401` with `WWW-Authenticate: Bearer`: no token, a token that is no configured writer's (the writer's secret unset or empty matches nothing), more than one `Authorization` header, a token two writers share, or a token equal to `SUBMIT_TOKEN`'s or `SEAL_TOKEN`'s value (neither credential ever opens this route) |
+| | `400`: empty, longer than 1024 bytes (or `max_entry_size`), or not a record this build accepts (malformed, another format version, an unknown kind); a short reason, never echoing the body |
+| | `403`: the record names another writer than the token's, or a kind or context the writer isn't configured for |
+| | `404`: external-genesis mode (no records there) |
 | `POST /seal` (timestamp-authority phase only), body an `rpl-seal-request/v1`, header `Authorization: Bearer <SEAL_TOKEN>` | `200`, body the seal record's receipt (`rpl-entry-receipt/v1`), header `rpl-leaf-index`, as `add-entry`; `503` with `rpl-leaf-index` if its receipt batch isn't readable yet |
 | | `401`: missing or wrong token (`SUBMIT_TOKEN` doesn't open it), or `SEAL_TOKEN` unset (fails closed) |
 | | `404`: the genesis isn't in the timestamp-authority phase |
@@ -192,10 +228,29 @@ bytes: the batch object is written once and never re-signed.
 
 The `add-entry` response is `no-store`.
 
-`SUBMIT_TOKEN` is an **interim operator gate**, not the ledger's authentication: record-level
-authentication comes with SPEC §9's records. `SEAL_TOKEN` is the operator's own credential for
-`/seal`, `/seal/nudge` and `/init`, separate from `SUBMIT_TOKEN` so a submitter can never append
-a seal record or a nudge; both are compared the same way and fail closed.
+`SUBMIT_TOKEN` is an **interim operator gate**, not the ledger's authentication, and stays unset
+in production. `SEAL_TOKEN` is the operator's own credential for `/seal`, `/seal/nudge` and
+`/init`, separate from `SUBMIT_TOKEN` so a submitter can never append a seal record or a nudge.
+Each writer's token (`writers[].secret`) opens only `/add-record`, and only for that writer's
+records (above). All are compared the same way (constant time, over SHA-256 digests) and fail
+closed.
+
+An unset or empty one is logged at error level on every request it gates: `<name>: SUBMIT_TOKEN
+is unset: …` (or `SEAL_TOKEN`), and for a writer `<name>: writer token is unset (<secret>, writer
+<writer>): refusing that writer's records`, one line per unset writer. The alert Worker's kind
+for the writers' line is `writer token is unset` whichever writer it names; production's
+`IGNORED_KINDS` lists it and `SUBMIT_TOKEN is unset`, since both are unset on purpose there
+(`SUBMIT_TOKEN` always; a writer's token when records are stopped, docs/DEPLOY.md R7) and anyone
+could otherwise page the operator. A writer whose token is unset by mistake sees `401`s and alerts
+on its side.
+
+**All three must be Worker secrets, never `vars`.** The Worker reads each with workers-rs's
+`Env::secret`, which in the pinned workers-rs 0.8.5 returns any string binding of that name: a
+`wrangler secret` or a plaintext `vars` entry (`Secret` and `Var` are the same type there). No
+`wrangler.jsonc` environment has `vars` today; one named `SUBMIT_TOKEN`, `SEAL_TOKEN` or a
+writer's secret would make that token a public value of the deployment's configuration. Put
+tokens only with `wrangler secret put` (or `.dev.vars` locally), and never add a `vars` entry with
+such a name.
 
 ## Receipts
 
@@ -467,6 +522,27 @@ both against their geneses on every run:
 | `clean_interval_secs` | Cleaner period | `60` | `600` |
 | `location_hint` | DO location hint (honoured when the Durable Object is first created) | `null` | `wnam` (the CTO's region, the buckets' location too; final once created) |
 | `test_only_hooks` | **TEST-ONLY** hooks for `scripts/e2e.sh` (default `false`). The hook code exists only in a build with the `test-only-hooks` cargo feature (only the `dev` wrangler environment's build enables it), and `build.rs` refuses a config that sets this without it. They take effect only if the embedded genesis also pins nothing but TEST-ONLY authorities (`test-only-tsa-…`, as `rpl-ops dev-setup --test-only-tsa-dir` writes): `POST /seal` with `rpl-test-only-drop-seal-record: 1` then moves the floor and drops the record, as a crash before its round would. A real log's genesis names real authorities, so they stay off. `scripts/e2e.sh` builds with `.dev/config.json`, a copy of this file with the hooks on | `false` | `false` |
+| `writers` | The writers that may append records through `POST /add-record` (default none: the route refuses everything); below | one, as production's | `platform` |
+
+`writers` is a list of `{ "name", "secret", "kinds", "contexts" }`: the writer's name, which its
+records must carry (`[a-z][a-z0-9-]{0,31}`); the **name** of the Worker secret holding its token
+(`[A-Z][A-Z0-9_]*`; the token itself is never in the config); the record kinds it may append (each
+one this build knows, today only `assessment-commitment/1`); and the contexts it may append them in
+(each a valid record context). The build and every startup refuse a list with an invalid name,
+kind or context, an empty or repeated kind or context, two writers with the same name or the same
+secret, a secret named `LOG_SIGNING_KEY`, `SUBMIT_TOKEN` or `SEAL_TOKEN`, or any writer in
+external-genesis mode. Every committed config (dev, staging and production) has the one writer
+`platform`, secret `WRITER_TOKEN_PLATFORM`, kind `assessment-commitment/1`, context
+`stationhouse/incident-assessments/pilot-1`; a unit test checks it. Adding a writer, kind or
+context is a config change and a redeploy; until a writer's secret is set
+(`wrangler secret put WRITER_TOKEN_PLATFORM -e production`), its requests are refused.
+
+Two rules about the tokens' **values** hold at request time (the config holds only secret
+names, so the build can't check them): a token that is the value of two writers' secrets opens
+neither (`401`, logged: give each writer its own token), and a token equal to `SUBMIT_TOKEN`'s or
+`SEAL_TOKEN`'s value opens no writer (`401`, logged), so neither credential ever opens
+`/add-record`, even if an operator reused its value for a writer. Generate every writer's token
+fresh (docs/DEPLOY.md, "Deploying records to production").
 
 `external_genesis` (absent in every committed config) switches the Worker to [external-genesis
 mode](#external-genesis-mode).
@@ -606,7 +682,8 @@ RPL_GENESIS_FILE=.dev/genesis.bin npx wrangler -e dev dev       # local only (Mi
   `cargo run -p rpl-tlog --example test_only_seal_request -- <checkpoint file> a,b,c` mints a
   TEST-ONLY seal request over a checkpoint fetched from `GET /checkpoint` (post it with
   `Authorization: Bearer $SEAL_TOKEN`). Never use either for a real log. `.dev.vars` holds
-  `LOG_SIGNING_KEY`, `SUBMIT_TOKEN` and `SEAL_TOKEN`. Genesis
+  `LOG_SIGNING_KEY`, `SUBMIT_TOKEN` and `SEAL_TOKEN`; to try `POST /add-record` locally, add
+  `WRITER_TOKEN_PLATFORM=<a token>` to it (`scripts/e2e.sh` does). Genesis
   format 3 (`rpl-tlog` 0.6.0: timestamp authorities pinned by issuing CA); regenerate
   `genesis.dev.bin` with
   `cargo run -p rpl-ops -- genesis --params crates/rpl-log-worker/genesis.dev.json --out
@@ -627,7 +704,12 @@ RPL_GENESIS_FILE=.dev/genesis.bin npx wrangler -e dev dev       # local only (Mi
   `.dev/test-only-standby.vars`, `rpl-ops dev-setup --test-only-standby-key`), starts
   `wrangler dev` with fresh state in a temporary directory, runs
   `cargo test -p rpl-log-worker --test e2e -- --ignored` (with `SUBMIT_TOKEN` and `SEAL_TOKEN`
-  from `.dev.vars`), and stops wrangler. First, though, **the first start**: on separate fresh
+  from `.dev.vars`, and a fresh `WRITER_TOKEN_PLATFORM` it adds there for the dev writer), and
+  stops wrangler. The record part checks `/add-record`'s `401`s (no token, a wrong one,
+  `SUBMIT_TOKEN`, `SEAL_TOKEN`), `400`s and `403`s, a record's receipt opening under the genesis
+  for its leaf hash, the same bytes again getting the same leaf and receipt, and `add-entry`'s
+  refusal of the `rpl-record/` prefix; records sit before and between the seals, and the scan
+  counts the same seals with no alarm. First, though, **the first start**: on separate fresh
   state with `SUBMIT_TOKEN` removed from `.dev.vars` (a first production deployment), it checks
   that `add-entry` is `401`, `/seal` and `/seal/nudge` are `409` and nothing starts the log, that
   `/init` is `401` without `SEAL_TOKEN` (with `SUBMIT_TOKEN`, or two headers), that two
@@ -670,7 +752,13 @@ RPL_GENESIS_FILE=.dev/genesis.bin npx wrangler -e dev dev       # local only (Mi
   trust none of this: they verify receipts and checkpoints against the genesis.
 - **`SUBMIT_TOKEN` is interim**: one shared bearer token, compared in constant time (over SHA-256
   digests), failing closed when unset. It gates who may submit; it says nothing about what an
-  entry means. Record-level authentication comes with SPEC §9.
+  entry means. It stays unset in production.
+- **Writer tokens** (`POST /add-record`): one bearer token per configured writer, each a Worker
+  secret of its own, compared in constant time against every writer's (no early exit), failing
+  closed when unset; a token opens only its writer's records, in its kinds and contexts. Whoever
+  holds a writer's token can append that writer's records (the entry carries no writer
+  signature), so the token is as sensitive as the writer's word in the log. The production
+  writer's caller is the platform's Worker, through a Cloudflare service binding.
 - **Key custody (SPEC D61).** The composite secret key is a Worker secret (`LOG_SIGNING_KEY`, hex
   of `SigningKey::to_bytes()`, code 1), read only by the Sequencer, with an encrypted offline
   backup and a standby key pinned at genesis (above); for dev it lives in `.dev.vars`

@@ -31,7 +31,7 @@
             "workers_dev": false,
             "vars": {
                 "RPL_ENV": "dev",
-                "IGNORED_KINDS": "SUBMIT_TOKEN is unset",
+                "IGNORED_KINDS": "SUBMIT_TOKEN is unset|writer token is unset",
                 // The deployed-shape fixtures' publisher (tests/fixtures, fed by scripts/e2e.sh).
                 "PUBLISHER_SCRIPT": "rpl-publisher",
                 // TEST-ONLY: the e2e test's fake webhook on loopback.
@@ -102,8 +102,10 @@
                 "RPL_ENV": "production",
                 "PUBLISHER_SCRIPT": "rpl-publisher",
                 // Production leaves SUBMIT_TOKEN unset on purpose (SPEC §7.9, D69), and the
-                // sequencer logs that at error level on every POST /add-entry: not a page.
-                "IGNORED_KINDS": "SUBMIT_TOKEN is unset",
+                // sequencer logs that at error level on every POST /add-entry: not a page. A
+                // writer's token deleted on purpose (records stopped, docs/DEPLOY.md R7) is
+                // logged on every POST /add-record, likewise: the writer alerts on its 401s.
+                "IGNORED_KINDS": "SUBMIT_TOKEN is unset|writer token is unset",
                 "WEBHOOK_PREFIX": "https://hooks.slack.com/services/"
             },
             "limits": {

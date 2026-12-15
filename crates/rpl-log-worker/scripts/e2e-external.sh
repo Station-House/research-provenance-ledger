@@ -4,8 +4,9 @@
 #
 # 1. In a new temporary directory: a throwaway opaque leaf 0 (random bytes, never parsed),
 #    three throwaway code-1 keys (`rpl-ops keygen`: A and B listed in the config, C not), and an
-#    external-genesis config: config.dev.json with another origin and an `external_genesis`
-#    block (leaf 0's pin, a tenant's context prefix and key-ID domain, keys A and B);
+#    external-genesis config: config.dev.json with another origin, without its writers, and
+#    an `external_genesis` block (leaf 0's pin, a tenant's context prefix and key-ID domain,
+#    keys A and B);
 # 2. `wrangler -e dev dev` built from them (RPL_CONFIG_FILE, RPL_GENESIS_FILE: the dev
 #    overrides) on fresh local state, with key A as LOG_SIGNING_KEY (.dev.vars, saved and
 #    restored), runs `external_1_under_key_a` (tests/e2e_external.rs);
@@ -13,7 +14,8 @@
 # 4. restarts under key C, which the config doesn't list: `external_3_key_outside_the_config`,
 #    and checks the Sequencer's refusal in wrangler's log;
 # 5. stops wrangler, restores .dev.vars and removes the temporary directory, whatever the
-#    outcome.
+#    outcome; any exit before the script's last line (a syntax error included, which bash
+#    reports to the EXIT trap as status 0) is a failure, exit 1.
 #
 # Environment: PORT (default 8790). Needs what scripts/e2e.sh needs.
 set -euo pipefail
@@ -53,8 +55,17 @@ stop_wrangler() {
     return 1
 }
 
+# Set only by the script's last line. An exit before it is a failure even when `$?` is 0: bash
+# runs the EXIT trap with `$?` = 0 after a syntax error (and an interrupted run never gets
+# there), so the trap can't rely on `$?` alone.
+completed=0
+
 cleanup() {
     status=$?
+    if [ "$status" -eq 0 ] && [ "$completed" != 1 ]; then
+        echo "the script stopped before its end (a syntax error or an interruption): failing"
+        status=1
+    fi
     stop_wrangler || true
     if [ "$status" -ne 0 ] && [ -f "$log" ]; then
         echo "--- wrangler log (last 60 lines) ---"
@@ -96,6 +107,8 @@ const fs = require("fs");
 const c = JSON.parse(fs.readFileSync("config.dev.json", "utf8"));
 c.origin = process.env.ORIGIN;
 c.test_only_hooks = false;
+// Records are RPL-mode only: an external-genesis config has no writers (build.rs refuses them).
+delete c.writers;
 c.external_genesis = {
   pin: process.env.PIN,
   context_prefix: process.env.PREFIX,
@@ -167,3 +180,4 @@ grep -q "is not one of the configured log keys" "$log" || {
     exit 1
 }
 echo "external-genesis end-to-end test passed (key A, failover to B, key C refused)"
+completed=1

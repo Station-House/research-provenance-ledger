@@ -1,0 +1,38 @@
+[package]
+name = "rpl-verify"
+description = "The Research Provenance Ledger's relying-party verifier: checks that incident assessments' commitments were in a sealed, mirrored log before their reveal, on attested time"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+readme = "README.md"
+
+[[bin]]
+name = "rpl-verify"
+path = "src/bin/rpl-verify.rs"
+
+[dependencies]
+# The log and mirror reading, the seal scan from leaf 0 and the configuration file, exactly as
+# `rpl-publisher check-mirror` runs them (`check_mirror_scan`, `file_config`, `DirMirror`,
+# `ReqwestHttp`).
+rpl-publisher = { path = "../rpl-publisher", version = "0.2.3", features = ["native"] }
+rpl-tlog = { path = "../rpl-tlog", version = "0.7.0" }
+serde.workspace = true
+serde_json = "1.0"
+sha2.workspace = true
+tokio = { version = "1", features = ["rt", "time"] }
+
+[dev-dependencies]
+# TEST-ONLY RFC 3161 tokens and the in-memory sequencer of rpl-publisher's offline fixtures
+# (crates/rpl-publisher/tests/common, included by path; nothing of it ships).
+der = { version = "0.8.3", default-features = false, features = ["alloc", "oid"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8"] }
+rand = "0.10"
+tokio = { version = "1", features = ["macros", "rt"] }
+x509-cert = { version = "0.3.1", default-features = false }
+
+[lints]
+workspace = true

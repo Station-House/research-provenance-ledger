@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.2.3 (2026-12-14)
+
+Built on `rpl-tlog` 0.7.0 (records, `rpl-record/v1`). The seal
+scan reads only seal records, so records are ordinary entries to it (sealed like any other, never
+counted, never an alarm), as the end-to-end test shows with records before and between seals.
+
+### Changed
+
+- **The saved scan state's verifier line changes** (`scan_state_verifier()`: `rpl-tlog/0.6.0
+  rpl-tsa/0.1.2` → `rpl-tlog/0.7.0 rpl-tsa/0.1.2`), so a scan state saved by a build on
+  `rpl-tlog` 0.6.0 isn't resumed by this one: `seal-once --state` scans from leaf 0 once, and a
+  deployed publisher Worker needs `bootstrap-worker-state` (with this version) before it is
+  redeployed on it (`rpl-publisher-worker`'s README, "A verifier upgrade").
+
+### Added
+
+- `check_mirror_scan` and `MirrorScan`: `check_mirror`'s whole verification (the same code
+  path, now shared through a private `verify_mirror`), keeping the complete scan from leaf 0
+  (`MirrorScan::scan`: its counted seals and `first_seal_including`) and the log's entries from
+  the tiles the scan read and checked (`MirrorScan::entries`), for a reader of the log's records
+  that needs exactly `check-mirror`'s verdicts. The whole log's tiles stay in memory.
+- `file_config` (`native`): the CLI's configuration file (`FileConfig`, `FileOptions`,
+  `FileAuthority`, `Loaded`, `load`), moved from the `rpl-publisher` binary unchanged, so
+  `rpl-verify` reads the same file with the same code.
+
 ## 0.2.2 (2026-12-10)
 
 ### Changed

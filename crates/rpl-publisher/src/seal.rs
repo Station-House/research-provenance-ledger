@@ -965,6 +965,27 @@ pub async fn check_mirror_with_state<H: Http, M: Mirror, C: Clock>(
     mirror: &M,
     clock: &C,
 ) -> Result<(MirrorReport, Option<SealScanState>), PublishError> {
+    verify_mirror(log_config, options, http, mirror, clock)
+        .await
+        .map(|v| (v.report, v.state_h))
+}
+
+/// What [`verify_mirror`] verified, and the scan and tiles it verified it with.
+struct Verified<'a> {
+    report: MirrorReport,
+    state_h: Option<SealScanState>,
+    scan: SealScanner<'a>,
+    tiles: TileSet,
+}
+
+/// [`check_mirror`]'s whole verification, keeping the scan and the tiles it read.
+async fn verify_mirror<'a, H: Http, M: Mirror, C: Clock>(
+    log_config: &'a LogConfig,
+    options: &'a Options,
+    http: &'a H,
+    mirror: &M,
+    clock: &'a C,
+) -> Result<Verified<'a>, PublishError> {
     options.check()?;
     let log = LogClient::new(log_config, options, http, clock);
     let notes = mirror.history().await.map_err(mirror_err)?;
@@ -1001,7 +1022,7 @@ pub async fn check_mirror_with_state<H: Http, M: Mirror, C: Clock>(
             .await?;
     }
     // One scan from leaf 0 of L, stopping at the head on the way for its state.
-    let mut scan = SealScanner::new(log.policy(), &l).map_err(PublishError::Scan)?;
+    let mut scan = SealScanner::new(log_config.policy(), &l).map_err(PublishError::Scan)?;
     let state_h = match &head {
         Some(h) => {
             log.scan_to(&mut scan, h.checkpoint().size, &mut tiles)
@@ -1024,12 +1045,83 @@ pub async fn check_mirror_with_state<H: Http, M: Mirror, C: Clock>(
         }
     }
     check_published_head(mirror, &notes, &mirrored).await?;
-    Ok((
-        MirrorReport {
+    Ok(Verified {
+        report: MirrorReport {
             log: l.checkpoint().clone(),
             mirrored: mirrored.iter().map(|c| c.checkpoint().clone()).collect(),
             seals: scan.counted().iter().map(SealSummary::of).collect(),
         },
         state_h,
-    ))
+        scan,
+        tiles,
+    })
+}
+
+/// What [`check_mirror_scan`] verified, with the scan from leaf 0 of the log's checkpoint and
+/// that checkpoint's entries, for a relying party that reads them (`rpl-verify`).
+pub struct MirrorScan<'a> {
+    report: MirrorReport,
+    scan: SealScanner<'a>,
+    tiles: TileSet,
+}
+
+impl<'a> MirrorScan<'a> {
+    /// What [`check_mirror`] reports.
+    #[must_use]
+    pub fn report(&self) -> &MirrorReport {
+        &self.report
+    }
+
+    /// The complete scan from leaf 0 of the log's checkpoint ([`MirrorReport::log`]), with no
+    /// alarm: its counted seals, [`SealScanner::first_seal_including`] and their attestations.
+    #[must_use]
+    pub fn scan(&self) -> &SealScanner<'a> {
+        &self.scan
+    }
+
+    /// The mirror's head (`None` for an empty mirror): the largest mirrored checkpoint, of
+    /// which the log's checkpoint is a verified extension.
+    #[must_use]
+    pub fn mirror_head(&self) -> Option<&Checkpoint> {
+        self.report.mirrored.last()
+    }
+
+    /// The entries `range` of the log's checkpoint, from the tiles the scan read, each checked
+    /// against that checkpoint's root ([`TileSet::entries`]). An empty range is empty.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError::Tiles`] for a range past the checkpoint (or a tile the scan didn't read),
+    /// [`PublishError::TileRead`] for one that doesn't authenticate (neither happens for a range
+    /// within the checkpoint: the scan read and checked every entry).
+    pub fn entries(&self, range: core::ops::Range<u64>) -> Result<Vec<Vec<u8>>, PublishError> {
+        if range.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.tiles
+            .entries(&self.report.log, range)
+            .map_err(tile_error)
+    }
+}
+
+/// [`check_mirror`], keeping the scan from leaf 0 and the log's entries ([`MirrorScan`]): for a
+/// relying party that reads the log's entries (records) and needs each one's first counted seal,
+/// with exactly `check-mirror`'s verdicts. The tiles of the whole log stay in memory.
+///
+/// # Errors
+///
+/// As [`check_mirror`].
+pub async fn check_mirror_scan<'a, H: Http, M: Mirror, C: Clock>(
+    log_config: &'a LogConfig,
+    options: &'a Options,
+    http: &'a H,
+    mirror: &M,
+    clock: &'a C,
+) -> Result<MirrorScan<'a>, PublishError> {
+    let v = verify_mirror(log_config, options, http, mirror, clock).await?;
+    Ok(MirrorScan {
+        report: v.report,
+        scan: v.scan,
+        tiles: v.tiles,
+    })
 }

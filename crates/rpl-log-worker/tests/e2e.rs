@@ -4,7 +4,7 @@
 //! local state, and runs
 //!
 //! ```sh
-//! BASE_URL=http://localhost:8787 SUBMIT_TOKEN=... SEAL_TOKEN=... \
+//! BASE_URL=http://localhost:8787 SUBMIT_TOKEN=... SEAL_TOKEN=... WRITER_TOKEN=... \
 //!   RPL_GENESIS_FILE=.dev/genesis.bin \
 //!   cargo test -p rpl-log-worker --test e2e -- --ignored --nocapture
 //! ```
@@ -13,6 +13,9 @@
 //! authorities (`rpl-ops dev-setup --test-only-tsa-dir ../rpl-tlog/tests/fixtures/tsa`, as
 //! `scripts/e2e.sh` runs it): the test mints its own TEST-ONLY tokens with their committed
 //! keys.
+//!
+//! The record checks (`check_records`) need `WRITER_TOKEN`, the token of `config.dev.json`'s
+//! first writer (its secret, `WRITER_TOKEN_PLATFORM`, in `.dev.vars`; `scripts/e2e.sh` adds it).
 //!
 //! The lost-seal checks need the **TEST-ONLY** hooks: a Worker built with the `test-only-hooks`
 //! feature (the `dev` environment's build) from a config that asks for them (`scripts/e2e.sh`
@@ -36,6 +39,7 @@ use reqwest::{Client, StatusCode};
 use rpl_tlog::{
     BatchTree, Checkpoint, CosignedCheckpoint, Genesis, Hash, Note, Receipt, ReceiptBatch,
     SealRecord, SealRequest, SealScanner, TileError, WitnessPolicy, checkpoint_time, latest_time,
+    record::{AssessmentCommitment, EntryClass, MAX_RECORD_LEN, classify},
     record_hash,
     seal::ScanError,
     tiles::{TileSet, consistency_tiles, entry_tiles, inclusion_tiles, root_tiles},
@@ -50,6 +54,11 @@ struct Ctx {
     base: String,
     token: String,
     seal_token: String,
+    /// The token of `config.dev.json`'s first writer.
+    writer_token: String,
+    /// That writer's name and first context.
+    writer: String,
+    context: String,
     client: Client,
     genesis: Genesis,
     policy: WitnessPolicy,
@@ -62,6 +71,7 @@ impl Ctx {
         let base = std::env::var("BASE_URL").unwrap_or_else(|_| "http://localhost:8787".into());
         let token = std::env::var("SUBMIT_TOKEN").expect("SUBMIT_TOKEN must be set");
         let seal_token = std::env::var("SEAL_TOKEN").expect("SEAL_TOKEN must be set");
+        let writer_token = std::env::var("WRITER_TOKEN").expect("WRITER_TOKEN must be set");
         let genesis_file =
             std::env::var("RPL_GENESIS_FILE").unwrap_or_else(|_| ".dev/genesis.bin".into());
         let genesis = Genesis::from_bytes(&std::fs::read(crate_dir().join(genesis_file)).unwrap())
@@ -74,6 +84,12 @@ impl Ctx {
             base: base.trim_end_matches('/').to_owned(),
             token,
             seal_token,
+            writer_token,
+            writer: config["writers"][0]["name"].as_str().unwrap().to_owned(),
+            context: config["writers"][0]["contexts"][0]
+                .as_str()
+                .unwrap()
+                .to_owned(),
             client: Client::builder()
                 .timeout(Duration::from_secs(120))
                 .build()
@@ -134,7 +150,13 @@ impl Ctx {
     /// Submits `entry` and returns its wire receipt (from the response, or by index after a
     /// `503`).
     async fn submit(&self, entry: Vec<u8>) -> Vec<u8> {
-        let resp = self.post(entry, Some(&self.token)).await;
+        self.submit_to("add-entry", &self.token, entry).await
+    }
+
+    /// Submits `entry` to `path` with `token` and returns its wire receipt (from the
+    /// response, or by index after a `503`).
+    async fn submit_to(&self, path: &str, token: &str, entry: Vec<u8>) -> Vec<u8> {
+        let resp = self.post_to(path, entry, Some(token)).await;
         match resp.status() {
             StatusCode::OK => resp.bytes().await.unwrap().to_vec(),
             StatusCode::SERVICE_UNAVAILABLE => {
@@ -148,7 +170,7 @@ impl Ctx {
                     .unwrap();
                 self.receipt_by_index(index).await
             }
-            s => panic!("add-entry: {s}: {}", resp.text().await.unwrap_or_default()),
+            s => panic!("{path}: {s}: {}", resp.text().await.unwrap_or_default()),
         }
     }
 }
@@ -203,7 +225,8 @@ async fn sequencer_end_to_end() {
     receipts.extend(later_batches(&ctx, salt, &receipts).await);
     let cp = check_checkpoint_and_tiles(&ctx, &receipts).await;
     check_batch_object_and_errors(&ctx, &receipts, &cp).await;
-    check_seals(&ctx, salt).await;
+    let mut records = check_records(&ctx, salt).await;
+    check_seals(&ctx, salt, &mut records).await;
     check_nudge(&ctx).await;
     check_init(&ctx).await;
 }
@@ -550,7 +573,7 @@ fn floor_header(resp: &reqwest::Response) -> Option<u64> {
 /// `POST /seal` end to end: auth, refusals, one record per size under concurrency, the floor,
 /// the `add-entry` refusal of seal records, and the records verifying and counting through
 /// `rpl-tlog` once a later checkpoint covers them.
-async fn check_seals(ctx: &Ctx, salt: u64) {
+async fn check_seals(ctx: &Ctx, salt: u64, records: &mut Vec<(u64, Vec<u8>)>) {
     let sealed = ctx.checkpoint().await.checkpoint().clone();
     let body = Ctx::seal_request(&sealed, &["a", "b", "c"])
         .to_bytes()
@@ -583,7 +606,129 @@ async fn check_seals(ctx: &Ctx, salt: u64) {
         "add-entry refuses the seal record's bytes, the rpl-seal-record/ prefix and the \
          rpl-seal-nudge/ prefix (400)"
     );
-    later_seal_and_scan(ctx, &mut set, &sealed, index, salt).await;
+    // A record between this seal and the next.
+    let between = ctx.record(salt, "between-seals");
+    let wire = ctx
+        .submit_to("add-record", &ctx.writer_token, between.to_bytes())
+        .await;
+    let receipt = Receipt::from_wire(&wire, &ctx.policy).unwrap();
+    assert_eq!(receipt.entry_hash(), between.leaf_hash());
+    assert!(receipt.leaf_index() > index);
+    records.push((receipt.leaf_index(), between.to_bytes()));
+    let head = later_seal_and_scan(ctx, &mut set, &sealed, index, salt).await;
+    // The scan above read the records as ordinary entries: they are in the tiles, each
+    // classifies as its record.
+    for (i, bytes) in records.iter() {
+        let entry = set.entries(&head, *i..*i + 1).unwrap().remove(0);
+        assert_eq!(&entry, bytes);
+        match classify(&entry) {
+            EntryClass::Record(r) => assert_eq!(r.writer(), ctx.writer),
+            other => panic!("leaf {i}: {other:?}"),
+        }
+    }
+    println!(
+        "the scan covered {} records (before and between the seals), none counted, no alarm; \
+         each classifies as its record",
+        records.len()
+    );
+}
+
+// =========================================================================
+// Records (POST /add-record)
+// =========================================================================
+
+impl Ctx {
+    /// An assessment commitment by the dev writer, in its context, for an incident named after
+    /// this run, its commitment derived from `salt` and `tag`.
+    fn record(&self, salt: u64, tag: &str) -> AssessmentCommitment {
+        assessment(&self.writer, &self.context, salt, tag)
+    }
+}
+
+/// An assessment commitment by `writer` in `context`, for an incident named after this run, its
+/// commitment derived from `salt` and `tag`.
+fn assessment(writer: &str, context: &str, salt: u64, tag: &str) -> AssessmentCommitment {
+    use sha2::{Digest, Sha256};
+    let commitment: [u8; 32] = Sha256::digest(format!("e2e {salt} {tag}")).into();
+    AssessmentCommitment::new(writer, context, &format!("e2e-{salt}"), commitment).unwrap()
+}
+
+/// `POST /add-record` end to end: only the dev writer's token opens it (`401` otherwise, and
+/// `SUBMIT_TOKEN` and `SEAL_TOKEN` never do); a malformed, empty or oversize body is `400`; a
+/// record naming another writer or context is `403`; a valid record gets a receipt that opens
+/// under the genesis for the record's leaf hash, the same bytes again get the same leaf index
+/// and receipt; `/add-entry` refuses the record's bytes and the `rpl-record/` prefix. Returns
+/// the record's leaf index and bytes.
+async fn check_records(ctx: &Ctx, salt: u64) -> Vec<(u64, Vec<u8>)> {
+    let record = ctx.record(salt, "first");
+    let bytes = record.to_bytes();
+    for token in [
+        None,
+        Some("wrong-token"),
+        Some(ctx.token.as_str()),
+        Some(ctx.seal_token.as_str()),
+    ] {
+        let resp = ctx.post_to("add-record", bytes.clone(), token).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(resp.headers()["www-authenticate"], "Bearer");
+    }
+    println!("add-record: no token, a wrong one, SUBMIT_TOKEN and SEAL_TOKEN -> 401 (Bearer)");
+    let writer = Some(ctx.writer_token.as_str());
+    for bad in [
+        Vec::new(),
+        vec![b'x'; MAX_RECORD_LEN + 1],
+        b"rpl-record/v1\nkind assessment-commitment/1\n".to_vec(),
+        b"an ordinary entry".to_vec(),
+        bytes[..bytes.len() - 1].to_vec(),
+    ] {
+        let resp = ctx.post_to("add-record", bad, writer).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+    for (w, c) in [
+        ("someone-else", ctx.context.as_str()),
+        (ctx.writer.as_str(), "example.org/another-context"),
+    ] {
+        let other = assessment(w, c, salt, "scope").to_bytes();
+        let resp = ctx.post_to("add-record", other, writer).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{w} {c}");
+    }
+    println!("add-record: empty, oversize and malformed -> 400; another writer or context -> 403");
+
+    let wire = ctx
+        .submit_to("add-record", &ctx.writer_token, bytes.clone())
+        .await;
+    let receipt = Receipt::from_wire(&wire, &ctx.policy).expect("the record's receipt opens");
+    assert_eq!(receipt.entry_hash(), record.leaf_hash());
+    assert_eq!(receipt.entry_hash(), record_hash(&bytes));
+    assert_eq!(receipt.genesis_pin(), &ctx.genesis.pin());
+    assert!(receipt.leaf_index() > 0);
+    let index = receipt.leaf_index();
+    // The same bytes again: deduplicated, the same receipt.
+    let again = ctx
+        .submit_to("add-record", &ctx.writer_token, bytes.clone())
+        .await;
+    assert_eq!(
+        Receipt::from_wire(&again, &ctx.policy)
+            .unwrap()
+            .leaf_index(),
+        index,
+        "a resubmitted record dedups to the same leaf"
+    );
+    assert_eq!(again, wire, "and gets the same receipt");
+    assert_eq!(ctx.receipt_by_index(index).await, wire);
+    println!(
+        "add-record: a receipt at leaf {index} opens under the genesis for the record's leaf \
+         hash; the same bytes again -> the same leaf and receipt"
+    );
+
+    // add-entry refuses the record's bytes and the prefix.
+    for body in [bytes.clone(), b"rpl-record/v2\nanything".to_vec()] {
+        let resp = ctx.post(body, Some(&ctx.token)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(resp.text().await.unwrap().contains("reserved for records"));
+    }
+    println!("add-entry refuses the record's bytes and the rpl-record/ prefix (400)");
+    vec![(index, bytes)]
 }
 
 /// Auth fails closed and needs `SEAL_TOKEN`; malformed, weak and inconsistent requests are
@@ -700,14 +845,15 @@ async fn verify_seal(
 }
 
 /// A smaller size than the floor is refused; a later, larger seal is accepted; scanning the
-/// whole log, both records count, in order, and nothing alarms.
+/// whole log, both records count, in order, and nothing alarms. Returns the checkpoint scanned
+/// (`set` holds every entry under it).
 async fn later_seal_and_scan(
     ctx: &Ctx,
     set: &mut TileSet,
     sealed: &Checkpoint,
     index: u64,
     salt: u64,
-) {
+) -> Checkpoint {
     let mirrored = ctx.checkpoint().await;
     let head = mirrored.checkpoint();
     ctx.fetch_tiles(set, root_tiles(sealed.size - 1, head.size).unwrap())
@@ -777,6 +923,7 @@ async fn later_seal_and_scan(
         "the log's scan: seals (size, index) {counted:?} count, no alarms; the first's T_ckpt is \
          {t_ckpt} ms"
     );
+    mirrored.checkpoint().clone()
 }
 
 /// `POST /seal/nudge`: auth fails closed; refused (`409`, nothing appended) on a log that isn't

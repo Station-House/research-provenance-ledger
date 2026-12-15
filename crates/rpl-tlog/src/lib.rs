@@ -33,6 +33,9 @@
 //!   validity and finality check, and the log-order scan that decides which records count;
 //! - [`scan_state`]: a seal scan's saved progress (`rpl-seal-scan-state/v1`), from which a scan
 //!   resumes reading only the entries after it, exactly as strictly as a scan from leaf 0;
+//! - [`record`]: records (`rpl-record/v1`), the first entries with a meaning readers agree on
+//!   (the kind `assessment-commitment/1`), and the rules by which a reader classifies every
+//!   entry (seal record, seal nudge, record, opaque);
 //! - [`receipt`]: per-batch signed receipts (`rpl-receipt-batch/v1`), per-entry inclusion proofs
 //!   into the batch root, the per-entry receipt wire format (`rpl-entry-receipt/v1`), term checks, and
 //!   the maximum merge delay;
@@ -42,7 +45,7 @@
 //! - [`memlog`]: an in-memory reference log, kept public as the reference fixture for tests and
 //!   conformance against the model.
 //!
-//! **Status: v0.6.0.** Genesis format 3 (timestamp authorities pinned by one to four issuing-CA
+//! **Status: v0.7.0.** Genesis format 3 (timestamp authorities pinned by one to four issuing-CA
 //! certificates; format 2, pinned by signing certificates, D56, still decodes). The
 //! median `T_ckpt` with O9a judged on it (D54), and seal records (D57): in the
 //! timestamp-authority phase a seal's times come from the tokens in its seal record. v0.4.2 added
@@ -55,10 +58,15 @@
 //! after it ([`SealScanner::resume`]); `SealScanner::seal_for` and `first_seal_including` now
 //! answer a `Result` (a breaking change). v0.6.0 adds genesis format 3 and the policy's pin kind
 //! ([`WitnessPolicy::tsa_pin_kind`]); its API is additive, but [`Genesis::new`] now encodes
-//! format 3 and [`WitnessPolicy::policy_digest`] values changed, hence the minor version. Not yet
-//! implemented: the reserved composite witness cosignature, and parameter changes after genesis
-//! (including the cutover out of the timestamp-authority phase, and `P_tsa_list` changes, so a
-//! seal is verified under the genesis's authorities). The sequencer (`crates/rpl-log-worker`, a
+//! format 3 and [`WitnessPolicy::policy_digest`] values changed, hence the minor version.
+//! v0.7.0 adds records ([`record`]: `rpl-record/v1`, the kind `assessment-commitment/1`, and
+//! [`record::classify`]); the API is additive and the seal scan ignores records, but the
+//! crate's version is in a saved seal scan's verifier line
+//! ([`scan_state::scan_state_verifier`]), so a scan state saved by 0.6.0 isn't resumed by 0.7.0
+//! (the scan starts from leaf 0 instead). Not yet implemented: the reserved composite witness
+//! cosignature, and parameter changes after genesis (including the cutover out of the
+//! timestamp-authority phase, and `P_tsa_list` changes, so a seal is verified under the
+//! genesis's authorities). The sequencer (`crates/rpl-log-worker`, a
 //! Cloudflare Worker) builds on this crate.
 //!
 //! Enable the optional `serde` feature for `Serialize` / `Deserialize` on [`ClientSnapshot`],
@@ -72,6 +80,7 @@ pub mod genesis;
 pub mod memlog;
 pub mod mirror;
 pub mod receipt;
+pub mod record;
 pub mod scan_state;
 pub mod seal;
 pub mod tiles;
@@ -106,6 +115,7 @@ pub use receipt::{
     BatchTree, Receipt, ReceiptBatch, ReceiptError, ReceiptStatus, ReceiptWire,
     local_overdue_alarm, receipt_status, receipt_status_with_leaf,
 };
+pub use record::{AssessmentCommitment, EntryClass, Record, RecordError, Tier};
 pub use rpl_sig;
 pub use rpl_tsa;
 /// What a genesis's timestamp-authority pins are hashes of (`rpl_tsa::PinKind`): issuing CAs

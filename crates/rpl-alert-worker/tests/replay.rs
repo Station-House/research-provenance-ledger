@@ -53,7 +53,10 @@ fn whats(m: &Message) -> Vec<(NoticeKind, &str, &str, &str)> {
 fn the_fixtures_in_order() {
     let mut d = Deployment {
         state: dedup::State::default(),
-        producers: Producers::new("rpl-publisher", "SUBMIT_TOKEN is unset"),
+        producers: Producers::new(
+            "rpl-publisher",
+            "SUBMIT_TOKEN is unset|writer token is unset",
+        ),
     };
 
     // Ordinary traffic and an idle alarm: nothing, not even a state request.

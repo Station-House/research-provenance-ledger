@@ -2,6 +2,11 @@
 
 Earlier versions are recorded in the repository's history.
 
+## 0.2.1 (2026-12-14)
+
+Built on `rpl-tlog` 0.7.0 (records, `rpl-record/v1`). No change to this crate's code, commands or
+outputs: the genesis format and `resign-checkpoint` are unchanged.
+
 ## 0.2.0 (2026-12-10)
 
 **Breaking** (hence 0.2.0): the genesis description's timestamp-authority field.

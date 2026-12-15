@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.7.0 (2026-12-14)
+
+**Additive: records** (`rpl-record/v1`), the first entries with a meaning readers agree on, and
+the rules by which a reader classifies every entry. No existing type, function or format
+changes. The minor version because the crate's version is part of a saved seal scan's verifier
+line (`scan_state_verifier()`: now `rpl-tlog/0.7.0 rpl-tsa/0.1.2`), so a scan state saved by
+0.6.0 isn't resumed by 0.7.0: the scan starts from leaf 0 instead, as for any verifier change.
+
+### Added
+
+- Module `record`, normative for the format (its documentation): the envelope (`rpl-record/v1`,
+  `kind`, `tier`, `writer`, `context`) common to every record kind, and the first kind,
+  `assessment-commitment/1` (tier `platform-recorded`; `incident`, `commitment-version 1`, and a
+  32-byte `commitment` as 64 lowercase hex digits): a platform's salted SHA-256 commitment to one
+  blinded incident assessment, appended at submission, so that after the reveal anyone can check
+  the assessment was fixed before it. ASCII only, every line ending with `\n`, one encoding per
+  record (`Record::from_bytes` is strict and canonical: `parse(b) = Ok(r)` implies
+  `r.to_bytes() == b`), at most `MAX_RECORD_LEN` = 1024 bytes (the longest record of this kind is
+  450).
+- `RECORD_PREFIX` (`rpl-record/`), `RECORD_MAGIC`, `MAX_RECORD_LEN`,
+  `ASSESSMENT_COMMITMENT_KIND`, `ASSESSMENT_COMMITMENT_VERSION`, `KNOWN_KINDS` and the field
+  limits; `is_record_entry`; `Tier` (`self-reported`, `platform-recorded`, `replicated`, SPEC
+  D68, ordered ascending; `as_str`, `FromStr`, `Display`); `AssessmentCommitment` (`new`,
+  accessors, `to_bytes`, `leaf_hash`); `Record` (`#[non_exhaustive]`: `from_bytes`, `to_bytes`,
+  `leaf_hash`, `kind`, `tier`, `writer`, `context`); `RecordError` (`#[non_exhaustive]`; its
+  messages name fields, never a value from the entry other than an unknown kind); the grammars
+  `valid_kind`, `valid_writer`, `valid_context` and `valid_incident`.
+- `classify(entry)` and `EntryClass` (`#[non_exhaustive]`, so later versions can add classes): for
+  every entry but leaf 0 (the genesis, identified by its index), `SealRecord` (`rpl-seal-record/`),
+  `SealNudge` (`rpl-seal-nudge/`), `Record`, `UnknownRecordVersion` and `UnknownRecordKind`
+  (skipped, for forward compatibility: `UnknownRecordVersion` only for a first line exactly
+  `rpl-record/v<N>\n`, `<N>` a decimal `[1-9][0-9]{0,8}` other than 1, and `UnknownRecordKind` only
+  for a `v1` entry with a well-formed `kind` line naming an unknown kind; any other first line, such
+  as `rpl-record/v1\r\n`, `rpl-record/v01\n` or no newline, is `RecordError::MalformedVersion`, and
+  so `MalformedRecord`, as is a malformed `kind` line), `MalformedRecord` (an anomaly to report:
+  only the sequencer's validated route appends records) and `Other` (opaque). The three prefixes are
+  pairwise disjoint and none starts with a genesis format byte, checked at compile time.
+- `tests/vectors/record-v1.txt`: five vectors (the format's example, a 100-character incident, a
+  context with dots, the longest record, and docs/DEPLOY.md's production smoke-test record),
+  each with its entry bytes and leaf hash.
+- `tests/vectors/record-classify-v1.txt`: 46 classification vectors, each an entry (hex) and the
+  class `classify` gives it (`record`, `unknown-version`, `unknown-kind`, `malformed`,
+  `seal-record`, `seal-nudge`, `other`): the five valid vectors and the edges where an
+  independent implementation could drift (the version line, the kind line before the length
+  check and at its longest, every whole-entry rule, the reserved prefixes, genesis format
+  bytes), in a format meant for independent checkers (the Lean model's cross-check).
+- `Record::from_bytes` (and so `classify`) searches for a line's newline only as far as the
+  longest well-formed line (11 bytes after `rpl-record/` for the version line, 79 for the `kind`
+  line): a longer line is malformed whatever follows. The classes are unchanged.
+- The example `open_receipt` (`cargo run -p rpl-tlog --example open_receipt -- <genesis>
+  <receipt> <entry>`): opens an entry's wire receipt under a genesis, checks it is that entry's,
+  and prints what the entry is (`classify`); the operator's check in docs/DEPLOY.md's records
+  deploy. Its logic is a function (`open`) that `tests/v0_7_0.rs` includes and tests: a record's
+  fields, the genesis, an opaque entry, and the refusals (a malformed record, another entry,
+  another log's genesis, a tampered receipt).
+- Tests (`tests/v0_7_0.rs`): every refusal class, the grammars, canonicity under every
+  single-byte substitution, deletion and insertion of random valid records, the classification,
+  the bounded line searches, the prefix facts, the vectors (both files), and the seal scan with records of every class around and
+  between seal records: the same verdict on every entry as with ordinary entries in their
+  place, the same counted seals and the same alarm.
+
+### Unchanged
+
+- The seal scan (`SealScanner`) reads only entries starting with the seal record's magic, so it
+  ignores records, as it ignores nudges (now stated in `seal`'s documentation).
+
 ## 0.6.0 (2026-12-10)
 
 **An additive API with two behaviour changes** (hence 0.6.0, not a patch release). Timestamp
