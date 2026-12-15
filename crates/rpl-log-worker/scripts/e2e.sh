@@ -20,7 +20,9 @@
 #    into an empty fake mirror, one commit, and `rpl-publisher check-mirror` verifies that mirror
 #    against the log; then wrangler stops and .dev.vars gets SUBMIT_TOKEN back;
 # 4. on new state, waits until it answers, runs
-#    `cargo test -p rpl-log-worker --test e2e -- --ignored --skip first_start`, then
+#    `cargo test -p rpl-log-worker --test e2e -- --ignored --skip first_start` (the dev writer's
+#    records through `POST /add-record` among them, before and between the seals, with a
+#    token for `config.dev.json`'s writer added to .dev.vars), then
 #    the seal publisher's end-to-end test against the same Worker
 #    (`cargo test -p rpl-publisher --features native --test e2e -- --ignored --exact
 #    publisher_end_to_end`: the `rpl-publisher` CLI seals the log with TEST-ONLY authorities
@@ -70,6 +72,14 @@ fi
 cargo run --quiet -p rpl-ops -- dev-setup --dir "$here" --force \
     --test-only-tsa-dir "$here/../rpl-tlog/tests/fixtures/tsa" --test-only-standby-key
 
+# The dev writer's token (config.dev.json's writer `platform`, whose secret is
+# WRITER_TOKEN_PLATFORM), for POST /add-record: in .dev.vars and in the standby key's vars, so
+# it survives the failover's switch of .dev.vars. Fresh every run, as dev-setup's tokens are.
+writer_token="$(openssl rand -hex 32)"
+for vars in .dev.vars .dev/test-only-standby.vars; do
+    (umask 077 && printf 'WRITER_TOKEN_PLATFORM=%s\n' "$writer_token" >>"$vars")
+done
+
 state="$(mktemp -d "${TMPDIR:-/tmp}/rpl-e2e.XXXXXX")"
 log="$state/wrangler.log"
 wrangler_pid=""
@@ -92,8 +102,17 @@ stop_wrangler() {
     return 1
 }
 
+# Set only by the script's last line. An exit before it is a failure even when `$?` is 0: bash
+# runs the EXIT trap with `$?` = 0 after a syntax error (and an interrupted run never gets
+# there), so the trap can't rely on `$?` alone.
+completed=0
+
 cleanup() {
     status=$?
+    if [ "$status" -eq 0 ] && [ "$completed" != 1 ]; then
+        echo "the script stopped before its end (a syntax error or an interruption): failing"
+        status=1
+    fi
     stop_wrangler || true
     if [ "$status" -ne 0 ] && [ -f "$log" ]; then
         echo "--- wrangler log (last 60 lines) ---"
@@ -166,7 +185,7 @@ if grep -q '^SUBMIT_TOKEN=' .dev.vars; then
 fi
 persist="$state/first-start"
 start_wrangler
-BASE_URL="$base" SUBMIT_TOKEN="$token" SEAL_TOKEN="$seal_token" \
+BASE_URL="$base" SUBMIT_TOKEN="$token" SEAL_TOKEN="$seal_token" WRITER_TOKEN="$writer_token" \
     cargo test -p rpl-log-worker --test e2e -- --ignored --nocapture --exact first_start_with_init
 mkdir "$state/first-start-mirror"
 BASE_URL="$base" SEAL_TOKEN="$seal_token" \
@@ -202,7 +221,7 @@ echo "first start passed: /init, the genesis at size 1, sealed and mirrored, che
 
 persist="$state/state"
 start_wrangler
-BASE_URL="$base" SUBMIT_TOKEN="$token" SEAL_TOKEN="$seal_token" \
+BASE_URL="$base" SUBMIT_TOKEN="$token" SEAL_TOKEN="$seal_token" WRITER_TOKEN="$writer_token" \
     cargo test -p rpl-log-worker --test e2e -- --ignored --nocapture --skip first_start
 publisher_test() {
     BASE_URL="$base" SUBMIT_TOKEN="$token" SEAL_TOKEN="$seal_token" \
@@ -264,3 +283,4 @@ BASE_URL="$base" SUBMIT_TOKEN="$token" SEAL_TOKEN="$seal_token" \
     RPL_PUBLISHER_GENESIS="$here/.dev/genesis.bin" PUB_PORT="$((port + 1))" \
     FAKE_PORT="$((port + 2))" "$here/../rpl-publisher-worker/scripts/e2e.sh"
 echo "end-to-end test passed (including the first start, the failover, the stall, the recovery and the publisher Worker)"
+completed=1

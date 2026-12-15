@@ -32,3 +32,9 @@ jobs:
         run: cd lean && lake env lean -DwarningAsError=true AxiomCheck.lean
       - name: Merkle conformance vectors are up to date with the model
         run: cd lean && lake exe merkle-vectors --check ../crates/rpl-tlog/tests/vectors/merkle.txt
+      - name: Record vectors agree with the Lean record encoding and classification (O29)
+        run: |
+          cd lean
+          lake exe record-vectors --check ../crates/rpl-tlog/tests/vectors/record-v1.txt
+          lake exe record-vectors --check-classify \
+            ../crates/rpl-tlog/tests/vectors/record-classify-v1.txt

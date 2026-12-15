@@ -12,10 +12,13 @@
 //
 // Secrets: LOG_SIGNING_KEY (the log's composite key, read by the Sequencer only), SUBMIT_TOKEN
 // (bearer token for POST /add-entry) and SEAL_TOKEN (the operator's bearer token for POST /seal,
-// POST /seal/nudge and POST /init, separate from SUBMIT_TOKEN). Every gate fails closed when its secret is
-// unset. Dev: `rpl-ops dev-setup` writes them to the gitignored `.dev.vars`, which `wrangler dev`
-// loads. Staging and production: `wrangler secret put` (docs/DEPLOY.md); production leaves
-// SUBMIT_TOKEN unset until records are appended.
+// POST /seal/nudge and POST /init, separate from SUBMIT_TOKEN), and one bearer token per record
+// writer, named by the config's `writers[].secret` (WRITER_TOKEN_PLATFORM for POST /add-record by
+// the `platform` writer). Every gate fails closed when its secret is unset. Dev: `rpl-ops
+// dev-setup` writes the first three to the gitignored `.dev.vars`, which `wrangler dev` loads
+// (scripts/e2e.sh adds WRITER_TOKEN_PLATFORM). Staging and production: `wrangler secret put` (docs/DEPLOY.md); production leaves
+// SUBMIT_TOKEN unset (records come through POST /add-record), and WRITER_TOKEN_PLATFORM unset
+// until the records deploy.
 {
     "name": "rpl-log",
     "main": "build/worker/shim.mjs",

@@ -12,5 +12,13 @@
     "batch_timeout_millis": 100,
     "clean_interval_secs": 600,
     "location_hint": "wnam",
-    "test_only_hooks": false
+    "test_only_hooks": false,
+    "writers": [
+        {
+            "name": "platform",
+            "secret": "WRITER_TOKEN_PLATFORM",
+            "kinds": ["assessment-commitment/1"],
+            "contexts": ["stationhouse/incident-assessments/pilot-1"]
+        }
+    ]
 }

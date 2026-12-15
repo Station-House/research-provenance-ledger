@@ -9,10 +9,11 @@ members = [
     "crates/rpl-sig",
     "crates/rpl-tlog",
     "crates/rpl-tsa",
+    "crates/rpl-verify",
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 # 1.88: `rpl-tlog` uses let chains (stable since 1.88); `rpl-sig` sets its own 1.87.
 rust-version = "1.88"

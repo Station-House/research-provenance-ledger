@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+No change to the Worker's code.
+
+- `wrangler.jsonc`: production's (and dev's) `IGNORED_KINDS` add `writer token is unset`, the
+  kind of the line the sequencer (`rpl-log-worker` 0.6.0) logs at error level on every
+  `POST /add-record` while a writer's token is unset: deleting it is how records are stopped
+  (docs/DEPLOY.md R7), and anyone could otherwise page the operator. Takes effect on the next
+  `walert deploy -e production` (docs/DEPLOY.md R3). Tests: the kind of that line for two
+  writers, the ignored kinds, the replay and the end-to-end test.
+
+- `scripts/e2e.sh`: any exit before the script's last line is a failure (exit 1), even when bash
+  reports `$?` = 0 to the `EXIT` trap, as it does after a syntax error (which the script used to
+  report as a pass).
+
 ## 0.1.0 (2026-12-10)
 
 The alerting Tail Worker for the sequencer and the seal publisher. Not deployed.

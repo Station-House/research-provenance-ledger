@@ -161,6 +161,118 @@ pub struct Config {
     /// [`ExternalGenesis`] and the README's "External-genesis mode").
     #[serde(default)]
     pub external_genesis: Option<ExternalGenesis>,
+    /// The **writers** that may append records through `POST /add-record` (default none, so
+    /// the route refuses everything): each with its own bearer token (a Worker secret), the
+    /// record kinds it may append, and the contexts it may append them in ([`WriterConfig`]).
+    /// RPL's own mode only: refused in external-genesis mode, whose entries are opaque.
+    #[serde(default)]
+    pub writers: Vec<WriterConfig>,
+}
+
+/// A writer of records (`config.<env>.json`'s `writers`): who may append which records through
+/// `POST /add-record`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WriterConfig {
+    /// The writer's name, which every record it appends must carry in its `writer` field
+    /// (`rpl_tlog::record::valid_writer`: `[a-z][a-z0-9-]{0,31}`).
+    pub name: String,
+    /// The name of the Worker secret holding its bearer token: `[A-Z][A-Z0-9_]*`, distinct from
+    /// every other writer's and from every other secret the Worker reads ([`OTHER_SECRETS`]).
+    /// Until the secret is set (non-empty), the writer's requests are refused. The JSON key is
+    /// `secret`; the field is named for what it holds, a binding's name, never a token.
+    #[serde(rename = "secret")]
+    pub binding: String,
+    /// The record kinds it may append (each one this build knows,
+    /// `rpl_tlog::record::KNOWN_KINDS`): non-empty, no duplicates.
+    pub kinds: Vec<String>,
+    /// The contexts it may append them in (each `rpl_tlog::record::valid_context`): non-empty,
+    /// no duplicates.
+    pub contexts: Vec<String>,
+}
+
+/// Every Worker secret the Worker reads other than the writers' tokens: the log key
+/// (`LOG_SIGNING_KEY`), the interim submission token (`SUBMIT_TOKEN`) and the operator's token
+/// (`SEAL_TOKEN`). A writer's secret may be none of them.
+pub const OTHER_SECRETS: [&str; 3] = ["LOG_SIGNING_KEY", "SUBMIT_TOKEN", "SEAL_TOKEN"];
+
+/// Whether `s` is a Worker secret name a writer may use: `[A-Z][A-Z0-9_]*`.
+fn valid_secret_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.first().is_some_and(u8::is_ascii_uppercase)
+        && b.iter()
+            .all(|&c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+}
+
+/// Whether `items` has no two equal elements.
+fn distinct<T: Ord>(items: impl IntoIterator<Item = T>) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    items.into_iter().all(|i| seen.insert(i))
+}
+
+/// Checks the `writers` list (see [`WriterConfig`]); `external` is whether the log is in
+/// external-genesis mode.
+fn validate_writers(writers: &[WriterConfig], external: bool) -> Result<(), String> {
+    use rpl_tlog::record::{KNOWN_KINDS, valid_context, valid_writer};
+    if writers.is_empty() {
+        return Ok(());
+    }
+    if external {
+        return Err(
+            "writers: records are RPL's, and an external-genesis log's entries are opaque: no \
+             writers in external-genesis mode"
+                .into(),
+        );
+    }
+    for (i, w) in writers.iter().enumerate() {
+        if !valid_writer(&w.name) {
+            return Err(format!(
+                "writers[{i}].name {:?}: [a-z][a-z0-9-]{{0,31}}",
+                w.name
+            ));
+        }
+        if !valid_secret_name(&w.binding) {
+            return Err(format!(
+                "writers[{i}].secret {:?}: a Worker secret name, [A-Z][A-Z0-9_]*",
+                w.binding
+            ));
+        }
+        if OTHER_SECRETS.contains(&w.binding.as_str()) {
+            return Err(format!(
+                "writers[{i}].secret {:?} is a secret the Worker reads for another purpose \
+                 ({}): give the writer its own",
+                w.binding,
+                OTHER_SECRETS.join(", ")
+            ));
+        }
+        if w.kinds.is_empty() || !distinct(&w.kinds) {
+            return Err(format!("writers[{i}].kinds: at least one kind, none twice"));
+        }
+        if let Some(k) = w.kinds.iter().find(|k| !KNOWN_KINDS.contains(&k.as_str())) {
+            return Err(format!(
+                "writers[{i}].kinds: {k:?} isn't a record kind this build knows ({})",
+                KNOWN_KINDS.join(", ")
+            ));
+        }
+        if w.contexts.is_empty() || !distinct(&w.contexts) {
+            return Err(format!(
+                "writers[{i}].contexts: at least one context, none twice"
+            ));
+        }
+        if let Some(c) = w.contexts.iter().find(|c| !valid_context(c)) {
+            return Err(format!(
+                "writers[{i}].contexts: {c:?} isn't a context (1 to 128 bytes of '/'-separated \
+                 segments, each [a-z0-9] or [a-z0-9][a-z0-9.-]*[a-z0-9])"
+            ));
+        }
+    }
+    if !distinct(writers.iter().map(|w| &w.name)) {
+        return Err("writers: two writers with the same name".into());
+    }
+    if !distinct(writers.iter().map(|w| &w.binding)) {
+        return Err("writers: two writers with the same secret".into());
+    }
+    Ok(())
 }
 
 /// The `external_genesis` block: what an RPL genesis would otherwise supply.
@@ -474,7 +586,8 @@ impl Config {
         }
     }
 
-    /// Checks the fields' ranges.
+    /// Checks the fields' ranges, and the writers (see [`WriterConfig`]: none in
+    /// external-genesis mode).
     ///
     /// # Errors
     ///
@@ -527,7 +640,7 @@ impl Config {
                     .into(),
             );
         }
-        Ok(())
+        validate_writers(&self.writers, self.external_genesis.is_some())
     }
 }
 
@@ -599,6 +712,113 @@ mod tests {
             let g = rpl_tlog::Genesis::from_bytes(genesis).unwrap();
             assert_eq!(g.origin(), c.origin, "{env}");
         }
+    }
+
+    /// Every committed configuration has exactly the platform's writer: its own secret (unset
+    /// until the records deploy, so the route fails closed), the one kind, the pilot context.
+    #[test]
+    fn the_committed_configs_have_the_platform_writer() {
+        for (env, text) in [
+            ("dev", include_str!("../config.dev.json")),
+            ("staging", include_str!("../config.staging.json")),
+            ("production", include_str!("../config.production.json")),
+        ] {
+            let c: Config = serde_json::from_str(text).unwrap();
+            assert_eq!(
+                c.writers,
+                [WriterConfig {
+                    name: "platform".into(),
+                    binding: "WRITER_TOKEN_PLATFORM".into(),
+                    kinds: vec!["assessment-commitment/1".into()],
+                    contexts: vec!["stationhouse/incident-assessments/pilot-1".into()],
+                }],
+                "{env}"
+            );
+        }
+    }
+
+    /// The writers' rules: each refusal on its own, from a valid list of two.
+    #[test]
+    fn writers_are_validated() {
+        let base: Config = serde_json::from_str(include_str!("../config.dev.json")).unwrap();
+        let w = |name: &str, secret: &str| WriterConfig {
+            name: name.into(),
+            binding: secret.into(),
+            kinds: vec!["assessment-commitment/1".into()],
+            contexts: vec!["stationhouse/incident-assessments/pilot-1".into()],
+        };
+        let two = vec![w("platform", "WRITER_TOKEN_PLATFORM"), w("b-2", "B_2")];
+        let with = |writers: Vec<WriterConfig>| {
+            let mut c = base.clone();
+            c.writers = writers;
+            c.validate()
+        };
+        with(two.clone()).unwrap();
+        with(vec![]).unwrap();
+        let refused = |change: &dyn Fn(&mut Vec<WriterConfig>), want: &str| {
+            let mut ws = two.clone();
+            change(&mut ws);
+            let e = with(ws).unwrap_err();
+            assert!(e.contains(want), "{want}: {e}");
+        };
+        for bad in ["", "Platform", "1a", "-a", "a_b", &"a".repeat(33)] {
+            refused(&|ws| ws[1].name = bad.into(), "writers[1].name");
+        }
+        for bad in ["", "writer", "1A", "_A", "A-B", "A B", "AÉ"] {
+            refused(&|ws| ws[1].binding = bad.into(), "writers[1].secret");
+        }
+        for other in OTHER_SECRETS {
+            refused(&|ws| ws[0].binding = other.into(), "for another purpose");
+        }
+        refused(&|ws| ws[1].kinds.clear(), "writers[1].kinds: at least one");
+        refused(
+            &|ws| ws[1].kinds.push("assessment-commitment/1".into()),
+            "none twice",
+        );
+        for bad in [
+            "assessment-commitment/2",
+            "future/1",
+            "",
+            "Assessment-commitment/1",
+        ] {
+            refused(&|ws| ws[1].kinds = vec![bad.into()], "this build knows");
+        }
+        refused(
+            &|ws| ws[1].contexts.clear(),
+            "writers[1].contexts: at least one",
+        );
+        refused(
+            &|ws| {
+                ws[1]
+                    .contexts
+                    .push("stationhouse/incident-assessments/pilot-1".into());
+            },
+            "none twice",
+        );
+        for bad in ["", "a//b", "/a", "a/", "A", "a_b", &"a".repeat(129)] {
+            refused(&|ws| ws[1].contexts = vec![bad.into()], "isn't a context");
+        }
+        refused(&|ws| ws[1].name = "platform".into(), "the same name");
+        refused(
+            &|ws| ws[1].binding = "WRITER_TOKEN_PLATFORM".into(),
+            "the same secret",
+        );
+        // The JSON shape: unknown fields refused, `writers` optional (default none).
+        let json = serde_json::json!({
+            "name": "platform",
+            "secret": "WRITER_TOKEN_PLATFORM",
+            "kinds": ["assessment-commitment/1"],
+            "contexts": ["stationhouse/incident-assessments/pilot-1"]
+        });
+        let _: WriterConfig = serde_json::from_value(json.clone()).unwrap();
+        let mut extra = json;
+        extra["token"] = serde_json::json!("inline");
+        assert!(serde_json::from_value::<WriterConfig>(extra).is_err());
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../config.dev.json")).unwrap();
+        v.as_object_mut().unwrap().remove("writers");
+        let c: Config = serde_json::from_value(v).unwrap();
+        assert_eq!(c.writers, []);
     }
 
     /// The committed configurations (dev, staging, production) are all in RPL's own mode, which
@@ -850,6 +1070,11 @@ mod tests {
         fn mode_and_hooks_checks() {
             let mut c: Config = serde_json::from_str(include_str!("../config.dev.json")).unwrap();
             c.external_genesis = Some(block(&[&key(1)]));
+            // Records are RPL's: no writers in external-genesis mode (D72).
+            assert!(!c.writers.is_empty(), "config.dev.json has a writer");
+            let e = c.validate().unwrap_err();
+            assert!(e.contains("no writers in external-genesis mode"), "{e}");
+            c.writers.clear();
             c.validate().unwrap();
             c.check_mode("dev", false).unwrap();
             c.check_mode("tenant-production", true).unwrap();

@@ -43,11 +43,11 @@ use rpl_publisher::{
     AuthorityEndpoint, DirMirror, ErrorClass, FileScanState, LogConfig, Options, OsEntropy,
     PublishError, PublisherConfig, ScanStateEvent, SealOutcome, SealSummary, SecretToken,
     TokenError, check_mirror, check_mirror_with_state,
+    file_config::{Loaded, load},
     native::{ReqwestHttp, TokioClock},
     seal_once, seal_once_with_state,
     worker_state::{self, MirrorTip, StateKey, is_object_name, seal_object},
 };
-use serde::Deserialize;
 use zeroize::Zeroizing;
 
 const USAGE: &str = "usage:
@@ -63,63 +63,6 @@ const STATE_KEY_ENV: &str = "STATE_HMAC_KEY";
 /// The most bytes read from `--state-key-file`: a key is 32 bytes to a few hundred (64 hex
 /// digits from `openssl rand -hex 32`); a longer file is the wrong file.
 const MAX_STATE_KEY_FILE: usize = 4096;
-
-/// The configuration file (TOML). Relative paths are relative to the file's directory.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileConfig {
-    /// The log's base URL (`https://`, or `http://` to a loopback host).
-    log_url: String,
-    /// The log's origin; must be the genesis's.
-    origin: String,
-    /// The genesis entry's bytes (format 3, or 2).
-    genesis_file: PathBuf,
-    /// The mirror directory (`DirMirror`).
-    mirror_dir: PathBuf,
-    /// The environment variable holding the operator's seal token (default `SEAL_TOKEN`).
-    #[serde(default = "default_token_env")]
-    seal_token_env: String,
-    #[serde(default)]
-    options: FileOptions,
-    #[serde(default, rename = "authority")]
-    authorities: Vec<FileAuthority>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct FileOptions {
-    tsa_timeout_ms: Option<u64>,
-    http_timeout_ms: Option<u64>,
-    poll_interval_ms: Option<u64>,
-    poll_attempts: Option<u32>,
-    max_entry_size: Option<usize>,
-    tile_concurrency: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileAuthority {
-    name: String,
-    url: String,
-}
-
-fn default_token_env() -> String {
-    "SEAL_TOKEN".into()
-}
-
-impl FileOptions {
-    fn resolve(&self) -> Options {
-        let d = Options::default();
-        Options {
-            tsa_timeout_ms: self.tsa_timeout_ms.unwrap_or(d.tsa_timeout_ms),
-            http_timeout_ms: self.http_timeout_ms.unwrap_or(d.http_timeout_ms),
-            poll_interval_ms: self.poll_interval_ms.unwrap_or(d.poll_interval_ms),
-            poll_attempts: self.poll_attempts.unwrap_or(d.poll_attempts),
-            max_entry_size: self.max_entry_size.unwrap_or(d.max_entry_size),
-            tile_concurrency: self.tile_concurrency.unwrap_or(d.tile_concurrency),
-        }
-    }
-}
 
 enum Command {
     /// With the saved scan state's file, if any.
@@ -198,40 +141,6 @@ fn report_state(event: &ScanStateEvent) {
         ScanStateEvent::SaveFailed { .. } => eprintln!("warning: {event}"),
         _ => eprintln!("{event}"),
     }
-}
-
-struct Loaded {
-    file: FileConfig,
-    log: LogConfig,
-    options: Options,
-    mirror_dir: PathBuf,
-}
-
-fn resolve(base: &Path, p: &Path) -> PathBuf {
-    if p.is_absolute() {
-        p.to_owned()
-    } else {
-        base.join(p)
-    }
-}
-
-fn load(path: &Path) -> Result<Loaded, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let file: FileConfig = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    let base = path.parent().unwrap_or_else(|| Path::new("."));
-    let genesis_path = resolve(base, &file.genesis_file);
-    let genesis =
-        std::fs::read(&genesis_path).map_err(|e| format!("{}: {e}", genesis_path.display()))?;
-    let log = LogConfig::new(&file.log_url, &file.origin, &genesis).map_err(|e| e.to_string())?;
-    let options = file.options.resolve();
-    options.check().map_err(|e| e.to_string())?;
-    let mirror_dir = resolve(base, &file.mirror_dir);
-    Ok(Loaded {
-        file,
-        log,
-        options,
-        mirror_dir,
-    })
 }
 
 fn describe(seal: &SealSummary) -> String {

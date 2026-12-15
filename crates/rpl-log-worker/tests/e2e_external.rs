@@ -5,7 +5,7 @@
 //! phases in order:
 //!
 //! 1. `external_1_under_key_a`: `/init`, the operator routes RPL's seal phase would use
-//!    (`404`), the submission gate and size limit, opaque entries (RPL's reserved prefixes
+//!    and the writers' `/add-record` (`404`), the submission gate and size limit, opaque entries (RPL's reserved prefixes
 //!    included) with dedup, receipts, the checkpoint and the tiles, all verified the way a
 //!    reader does: with a binding built independently from the configuration's values
 //!    (`LogBinding::new(prefix, domain, origin, pin)`) and `WitnessPolicy::from_parts`;
@@ -285,7 +285,18 @@ async fn external_1_under_key_a() {
         let resp = ctx.post(path, b"x".to_vec(), Some(&ctx.seal_token)).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "/{path}");
     }
-    println!("/seal and /seal/nudge: 404");
+    // No records either: /add-record is 404 whatever the token.
+    for token in [
+        None,
+        Some(ctx.token.as_str()),
+        Some(ctx.seal_token.as_str()),
+    ] {
+        let resp = ctx
+            .post("add-record", b"rpl-record/v1\n".to_vec(), token)
+            .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{token:?}");
+    }
+    println!("/seal, /seal/nudge and /add-record: 404");
 
     // The submission gate and the size limit.
     assert_eq!(
@@ -320,6 +331,7 @@ async fn external_1_under_key_a() {
         .collect();
     entries.push(format!("rpl-seal-record/v1\n{s}\n").into_bytes());
     entries.push(format!("rpl-seal-nudge/v1\n{s}\n").into_bytes());
+    entries.push(format!("rpl-record/v1\nkind assessment-commitment/1\n{s}\n").into_bytes());
     let mut max = format!("external e2e {s} max ").into_bytes();
     max.resize(ctx.max_entry, b'm');
     entries.push(max);

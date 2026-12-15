@@ -216,6 +216,12 @@ async fn alerts_end_to_end() {
     p.error_line("dev: SUBMIT_TOKEN is unset: refusing every request it gates")
         .await;
     fake.quiet(1).await;
+    p.error_line(
+        "dev: writer token is unset (WRITER_TOKEN_PLATFORM, writer platform): refusing that \
+         writer's records",
+    )
+    .await;
+    fake.quiet(1).await;
 
     // 3. Mentions and links are escaped.
     p.error_line("e2e <!channel> see <https://example.invalid|here> & more")
