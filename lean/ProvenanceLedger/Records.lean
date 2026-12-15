@@ -12,11 +12,14 @@ and its simulator samples the runs).
 
 - An entry is abstracted as `records.qnt`'s `Entry`: its `head` (the byte prefix it starts with),
   the record fields `/add-record` checks, and `wf` (the whole entry parses as a record of its
-  kind). Quint's kind `"!malformed"` (no well-formed kind line) is `none` here, any other kind
-  `k` is `some k`. `RecordFormat.lean` (O29) proves that this abstraction is faithful to the
-  bytes: the prefixes are disjoint, an encoded record has head `recV1` and parses back, and the
-  byte-level `classify` is this module's `classify` of the entry's abstraction
-  (`RecordFormat.classify_abstract`).
+  kind). Quint's kind `"!malformed"` (no well-formed kind line) is `none` here, as is its `""`
+  on the entries the sequencer and the seal routes build themselves (no kind line at all); any
+  other kind `k` is `some k`. `RecordFormat.lean` (O29) proves that this abstraction is faithful
+  to the bytes: the prefixes are disjoint, an encoded record has head `recV1` and parses back, the
+  byte-level `classify` is this module's `classify` of the entry's abstraction under any
+  configuration whose build knows exactly `assessment-commitment/1`
+  (`RecordFormat.classify_abstract`), and what `/add-record` accepts on bytes passes this module's
+  `recordOk` (`RecordFormat.recordRoute_sound`).
 - A `Config` is the deployment: whether `SUBMIT_TOKEN` is set, the configured writers, the kinds
   this build knows, each writer's allowed kinds and contexts, and the writers whose token has
   leaked. Quint's instances are two configurations (`records_closed`, `records_open`).
@@ -30,6 +33,13 @@ and its simulator samples the runs).
   results.
 - Each leaf carries ghost fields no reader sees: the route that appended it, the writer whose
   token authenticated it, and whether the adversary submitted it.
+- **Tokens are distinct by construction (a modelling assumption).** A credential (`Cred`) is a
+  disjoint sum: no credential, `SUBMIT_TOKEN`'s value, `SEAL_TOKEN`, or writer `w`'s token. So the
+  model assumes that the token values are pairwise distinct: every writer's, `SUBMIT_TOKEN` and
+  `SEAL_TOKEN`. The code enforces this in `crates/rpl-log-worker`'s `authenticated_writer`
+  rather than by construction: an unset or empty writer secret matches nothing, a value two
+  writers share opens neither, and a writer token equal to `SUBMIT_TOKEN` or `SEAL_TOKEN` is
+  refused. The opaque token values and that check are not modelled.
 
 ## Conjunct → theorem (each over every reachable state)
 
@@ -37,7 +47,7 @@ and its simulator samples the runs).
 |---|---|---|
 | `inv_genesis` | `genesis_leaf0`, `start_only_leaf0` | full |
 | `inv_sealRoutes` | `sealRecord_by_seal`, `sealNudge_by_nudge`, `seal_operator_only` | full |
-| `inv_records` | `record_by_addRecord`, `addRecord_appends_records` | full |
+| `inv_records` | `record_fields` (from `record_by_addRecord`: `recordOk`'s conditions, one by one), `addRecord_appends_records` | full |
 | `inv_leak` | `leaked_own_writer`, `unleaked_honest` | full |
 | `inv_reader` | `readAt_eq` (a leaf's class is fixed by the route that appended it), `reader_record_iff`, `reader_logLevel_iff`, `reader_no_anomaly` | full |
 | `inv_sealScan` | `scan_only_seal`, `scan_skips_records` | full |
@@ -133,9 +143,9 @@ structure Config where
   leaked : String → Bool
 
 /-- The entries the sequencer and the seal routes build themselves. -/
-def genesisEntry : Entry := ⟨.genesisFmt, "", some "", "", true⟩
-def sealEntry : Entry := ⟨.sealRecord, "", some "", "", true⟩
-def nudgeEntry : Entry := ⟨.sealNudge, "", some "", "", true⟩
+def genesisEntry : Entry := ⟨.genesisFmt, "", none, "", true⟩
+def sealEntry : Entry := ⟨.sealRecord, "", none, "", true⟩
+def nudgeEntry : Entry := ⟨.sealNudge, "", none, "", true⟩
 def genesisLeaf : Leaf := ⟨genesisEntry, .start, "", false⟩
 
 /-- Starts with `rpl-record/` (`is_record_entry`). -/
@@ -256,12 +266,18 @@ def inv_sealRoutes (s : State) : Prop :=
     (s.log[i].entry.head = .sealNudge → s.log[i].route = .nudgeReq) ∧
     ((s.log[i].route = .sealReq ∨ s.log[i].route = .nudgeReq) → s.log[i].adv = false)
 
-/-- `inv_records`. -/
+/-- `inv_records`, with `recordOk`'s conditions stated one by one (not through `recordOk`, which
+the guard uses): head `recV1`, well-formed, a kind (`some k`) the build knows, the authenticated
+writer as `writer`, and the kind and the context in that writer's allowlists. -/
 def inv_records (cfg : Config) (s : State) : Prop :=
   ∀ i (h : i < s.log.length),
     (isRecordPrefix s.log[i].entry.head = true →
       s.log[i].route = .addRecord ∧ cfg.writers s.log[i].auth = true ∧
-        recordOk cfg s.log[i].auth s.log[i].entry = true) ∧
+        s.log[i].entry.head = .recV1 ∧ s.log[i].entry.wf = true ∧
+        (∃ k, s.log[i].entry.kind = some k ∧ cfg.known k = true ∧
+          cfg.kinds s.log[i].auth k = true) ∧
+        s.log[i].entry.writer = s.log[i].auth ∧
+        cfg.contexts s.log[i].auth s.log[i].entry.context = true) ∧
     (s.log[i].route = .addRecord → isRecordPrefix s.log[i].entry.head = true)
 
 /-- `inv_leak`. -/
@@ -530,18 +546,29 @@ theorem record_by_addRecord {cfg : Config} {s : State} {i : Nat} (h : Reachable 
   · rw [hg] at hp; cases hp
   · exact ha.record hp
 
-/-- The record a leaf holds names the writer whose token authenticated it, and its kind and
-context are in that writer's allowlists (from `record_by_addRecord`). -/
+/-- `kindOk`, unfolded: a kind line naming a kind the build knows and writer `w` may write. -/
+theorem kindOk_iff {cfg : Config} {w : String} {k? : Option String} :
+    kindOk cfg w k? = true ↔ ∃ k, k? = some k ∧ cfg.known k = true ∧ cfg.kinds w k = true := by
+  cases k? with
+  | none => simp [kindOk]
+  | some k => simp [kindOk]
+
+/-- **`inv_records`, condition by condition**: an `rpl-record/` leaf was appended by
+`/add-record` for a configured writer whose token authenticated it, and is a well-formed v1 record
+of a known kind, names that writer as `writer`, and has a kind and a context in that writer's
+allowlists (from `record_by_addRecord`). -/
 theorem record_fields {cfg : Config} {s : State} {i : Nat} (h : Reachable cfg s)
     (hi : i < s.log.length) (hp : isRecordPrefix s.log[i].entry.head = true) :
-    s.log[i].entry.head = .recV1 ∧ s.log[i].entry.wf = true ∧
-      s.log[i].entry.writer = s.log[i].auth ∧ cfg.writers s.log[i].auth = true ∧
-      kindOk cfg s.log[i].auth s.log[i].entry.kind = true ∧
+    s.log[i].route = .addRecord ∧ cfg.writers s.log[i].auth = true ∧
+      s.log[i].entry.head = .recV1 ∧ s.log[i].entry.wf = true ∧
+      (∃ k, s.log[i].entry.kind = some k ∧ cfg.known k = true ∧
+        cfg.kinds s.log[i].auth k = true) ∧
+      s.log[i].entry.writer = s.log[i].auth ∧
       cfg.contexts s.log[i].auth s.log[i].entry.context = true := by
-  obtain ⟨_, hw, hok⟩ := record_by_addRecord h hi hp
+  obtain ⟨hr, hw, hok⟩ := record_by_addRecord h hi hp
   simp only [recordOk, Bool.and_eq_true, decide_eq_true_eq] at hok
   obtain ⟨⟨⟨⟨hh, hwf⟩, hk⟩, he⟩, hc⟩ := hok
-  exact ⟨hh, hwf, he, hw, hk, hc⟩
+  exact ⟨hr, hw, hh, hwf, kindOk_iff.1 hk, he, hc⟩
 
 /-- `/add-record` appends only `rpl-record/` entries (`inv_records`). -/
 theorem addRecord_appends_records {cfg : Config} {s : State} {i : Nat} (h : Reachable cfg s)
@@ -604,7 +631,7 @@ theorem unleaked_honest {cfg : Config} {s : State} {i : Nat} (h : Reachable cfg 
     (hi : i < s.log.length) (hrec : readAt cfg s i = .record)
     (hl : cfg.leaked s.log[i].entry.writer = false) : s.log[i].adv = false := by
   have hr := (reader_record_iff h hi).1 hrec
-  have hw := (record_fields h hi (addRecord_appends_records h hi hr)).2.2.1
+  have hw := (record_fields h hi (addRecord_appends_records h hi hr)).2.2.2.2.2.1
   cases ha : s.log[i].adv with
   | false => rfl
   | true =>
@@ -638,7 +665,7 @@ seven conjuncts, as `records.qnt` states them. -/
 theorem records_inv {cfg : Config} {s : State} (h : Reachable cfg s) : inv cfg s := by
   refine ⟨⟨fun hp => genesis_leaf0 h hp, fun i hi hr => start_only_leaf0 h hi hr⟩,
     fun i hi => ⟨sealRecord_by_seal h hi, sealNudge_by_nudge h hi, seal_operator_only h hi⟩,
-    fun i hi => ⟨record_by_addRecord h hi, addRecord_appends_records h hi⟩,
+    fun i hi => ⟨record_fields h hi, addRecord_appends_records h hi⟩,
     ⟨fun i hi ⟨hr, ha⟩ => leaked_own_writer h hi hr ha,
       fun i hi ⟨hrec, hl⟩ => unleaked_honest h hi hrec hl⟩,
     fun i hi => ⟨reader_record_iff h hi, reader_logLevel_iff h hi, reader_no_anomaly h hi⟩,

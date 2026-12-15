@@ -21,9 +21,17 @@
 //
 // The adversary submits any entry to every route, with no token, presenting `SUBMIT_TOKEN`'s
 // value (the worst case: whoever can use it; when it is unset the route fails closed whatever is
-// presented), and with the token of every writer in `LEAKED`. The operator alone holds
-// `SEAL_TOKEN`; each configured writer holds its own token and may submit any entry (a buggy
-// writer).
+// presented), and with the token of every writer in `LEAKED` (configured or not). The operator
+// alone holds `SEAL_TOKEN`; each configured writer holds its own token and may submit any entry (a
+// buggy writer).
+//
+// **Tokens are distinct by construction (a modelling assumption).** A credential (`Cred`) is a
+// disjoint sum: no credential, `SUBMIT_TOKEN`'s value, `SEAL_TOKEN`, or writer `w`'s token. So the
+// model assumes that the token values are pairwise distinct: every writer's, `SUBMIT_TOKEN` and
+// `SEAL_TOKEN`. The code enforces this in `authenticated_writer` (`crates/rpl-log-worker`) rather
+// than by construction: an unset or empty writer secret matches nothing, a value two writers share
+// opens neither, and a writer token equal to `SUBMIT_TOKEN` or `SEAL_TOKEN` is refused. The opaque
+// token values and that check are not modelled.
 //
 // **The abstraction of an entry.** An entry is its byte string; the model keeps only what the
 // routes and the readers distinguish (the record format, `crates/rpl-tlog`'s `record` module and
@@ -46,21 +54,27 @@ module recordsCore {
   // the writers whose /add-record token the adversary holds
   const LEAKED: Set[str]
 
-  // the configured writers, each with its own token, and their allowlists. `lab` allowlists a
-  // kind this build doesn't know (a misconfiguration the route still refuses)
+  // the configured writers, each with its own token, and their allowlists. The build knows two
+  // kinds; `AC2` is allowlisted for `lab` only, so the kinds allowlist refuses `platform`'s. `lab`
+  // also allowlists a kind this build doesn't know (a misconfiguration the route still refuses).
+  // `eve` is not a configured writer (one removed from the configuration, say), but the model
+  // still gives it allowlists, so that only the configured-writer check refuses its token
   pure val WRITERS = Set("platform", "lab")
   pure val AC1 = "assessment-commitment/1"
+  pure val AC2 = "other-known/1"
   pure val FUTURE = "future-kind/1"
   pure val MALFORMED_KIND = "!malformed"
-  pure val KNOWN_KINDS = Set(AC1)
+  pure val KNOWN_KINDS = Set(AC1, AC2)
   pure def allowedKinds(w: str): Set[str] =
-    if (w == "platform") Set(AC1) else if (w == "lab") Set(AC1, FUTURE) else Set()
+    if (w == "platform") Set(AC1) else if (w == "lab") Set(AC1, AC2, FUTURE)
+    else if (w == "eve") Set(AC1) else Set()
   pure def allowedContexts(w: str): Set[str] =
-    if (w == "platform") Set("ctx-a") else if (w == "lab") Set("ctx-b") else Set()
+    if (w == "platform") Set("ctx-a") else if (w == "lab") Set("ctx-b")
+    else if (w == "eve") Set("ctx-a") else Set()
 
   // what the adversary may write into an entry
   pure val NAMES = Set("platform", "lab", "eve")
-  pure val KINDS = Set(AC1, FUTURE, MALFORMED_KIND)
+  pure val KINDS = Set(AC1, AC2, FUTURE, MALFORMED_KIND)
   pure val CONTEXTS = Set("ctx-a", "ctx-b")
   pure val MAX_LEN = 6
 
@@ -183,11 +197,16 @@ module recordsCore {
 
   // every `rpl-record/` entry was appended by `/add-record`, is a well-formed v1 record of a known
   // kind, names as `writer` the configured writer whose token authenticated it, and has a kind
-  // and a context in that writer's allowlists; and `/add-record` appends nothing else
+  // and a context in that writer's allowlists; and `/add-record` appends nothing else. (`recordOk`'s
+  // conditions are stated one by one, not through `recordOk`, which the guard uses: weakening the
+  // guard's helper then breaks this conjunct.)
   val inv_records = log.indices().forall(i =>
-    (isRecordPrefix(log[i].entry.head) implies
-      (log[i].route == RAddRecord and WRITERS.contains(log[i].auth) and
-       recordOk(log[i].auth, log[i].entry))) and
+    (isRecordPrefix(log[i].entry.head) implies and {
+      log[i].route == RAddRecord, WRITERS.contains(log[i].auth),
+      log[i].entry.head == RecV1, log[i].entry.wf, KNOWN_KINDS.contains(log[i].entry.kind),
+      log[i].entry.writer == log[i].auth, allowedKinds(log[i].auth).contains(log[i].entry.kind),
+      allowedContexts(log[i].auth).contains(log[i].entry.context),
+    }) and
     (log[i].route == RAddRecord implies isRecordPrefix(log[i].entry.head)))
 
   // a leaked token adds only records of its own writer: every record the adversary appended
@@ -239,9 +258,10 @@ module recordsCore {
   val wit_genesisLookalike = not(log.indices().exists(i => i > 0 and log[i].entry.head == GenesisFmt))
 }
 
-// Production: SUBMIT_TOKEN unset; the platform writer's token has leaked
+// Production: SUBMIT_TOKEN unset; the platform writer's token has leaked, and so has the token of
+// `eve`, a writer that isn't configured
 module records_closed {
-  import recordsCore(SUBMIT_SET = false, LEAKED = Set("platform")).*
+  import recordsCore(SUBMIT_SET = false, LEAKED = Set("platform", "eve")).*
 
   pure val REC_A: Entry = { head: RecV1, writer: "platform", kind: AC1, context: "ctx-a", wf: true }
   pure val REC_B: Entry = { head: RecV1, writer: "lab", kind: AC1, context: "ctx-b", wf: true }
@@ -274,6 +294,17 @@ module records_closed {
     .then(addRecord(WriterTok("platform"), { ...REC_A, writer: "lab" }, true).fail())
   run leakOtherContextTest = init.then(start)
     .then(addRecord(WriterTok("platform"), { ...REC_A, context: "ctx-b" }, true).fail())
+  // nor a record of a known kind outside the platform's kinds allowlist (`lab` may write it) ...
+  run otherKnownKindTest = init.then(start)
+    .then(addRecord(WriterTok("platform"), { ...REC_A, kind: AC2 }, false).fail())
+  run labOtherKnownKindTest =
+    init.then(start)
+      .then(addRecord(WriterTok("lab"), { ...REC_B, kind: AC2 }, false))
+      .then(all { assert(readAt(1) == CRecord and inv), seal(SealTok, false) })
+  // ... and the token of a writer that isn't configured opens nothing, even for a record that is
+  // in its allowlists
+  run unconfiguredWriterTest = init.then(start)
+    .then(addRecord(WriterTok("eve"), { ...REC_A, writer: "eve" }, true).fail())
   // nor a malformed record, one of another version, or one of an unknown kind (even one a writer
   // allowlists)
   run malformedTest = init.then(start)
@@ -302,9 +333,10 @@ module records_closed {
   run genesisFirstTest = init.then(addRecord(WriterTok("platform"), REC_A, false).fail())
 }
 
-// SUBMIT_TOKEN set (and held by the adversary); the lab writer's token has leaked
+// SUBMIT_TOKEN set (and held by the adversary); the lab writer's token has leaked, and so has
+// `eve`'s (a writer that isn't configured)
 module records_open {
-  import recordsCore(SUBMIT_SET = true, LEAKED = Set("lab")).*
+  import recordsCore(SUBMIT_SET = true, LEAKED = Set("lab", "eve")).*
 
   pure val REC_A: Entry = { head: RecV1, writer: "platform", kind: AC1, context: "ctx-a", wf: true }
   pure val OPAQUE: Entry = { head: Opaque, writer: "", kind: "", context: "", wf: false }

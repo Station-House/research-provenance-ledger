@@ -7,11 +7,13 @@ import ProvenanceLedger.Witness.Weaken
 Every hypothesis is needed (`drop_`), and every theorem's hypotheses hold together (`wit`). The
 configurations are `records.qnt`'s two instances (`closedCfg`: `records_closed`, `SUBMIT_TOKEN`
 unset, the platform's token leaked; `openCfg`: `records_open`, `SUBMIT_TOKEN` set, the lab's token
-leaked). The reachable states are `records.qnt`'s own tests replayed action by action (`runFrom`,
-with every guard checked by `runOk` and `reach_run`): `productionTest` (`productionSt`), `leakTest`
-(`leakSt`) and `opaqueTest` (`opaqueSt`), whose `assert`s are `#guard`s here; every refusal test
-(`leakOtherWriterTest` … `genesisFirstTest`, `addEntryRecordTest` … `noCredEntryTest`) is a
-`#guard` that the action is not `Enabled`. So all of `records.qnt`'s `run` tests are replayed.
+leaked; in both, the token of `eve`, a writer that isn't configured, leaked too). The reachable
+states are `records.qnt`'s own tests replayed action by action (`runFrom`, with every guard checked
+by `runOk` and `reach_run`): `productionTest` (`productionSt`), `leakTest` (`leakSt`),
+`labOtherKnownKindTest` (`labAC2St`) and `opaqueTest` (`opaqueSt`), whose `assert`s are `#guard`s
+here; every refusal test (`leakOtherWriterTest` … `genesisFirstTest`, `otherKnownKindTest`,
+`unconfiguredWriterTest`, `addEntryRecordTest` … `noCredEntryTest`) is a `#guard` that the action
+is not `Enabled`. So all of `records.qnt`'s `run` tests are replayed.
 
 The `drop_` counterexamples for the reachability hypothesis are an unreachable state (`badSt`, one
 leaf breaking each conjunct); those for the other hypotheses are reachable, so each antecedent is
@@ -47,27 +49,31 @@ theorem reach_run {cfg : Config} {s : State} (h : Reachable cfg s) :
     exact ih (Reachable.step a h hok.1) hok.2
 
 def AC1 : String := "assessment-commitment/1"
+def AC2 : String := "other-known/1"
 def FUTURE : String := "future-kind/1"
 
-/-- `records.qnt`'s writers and allowlists, with `SUBMIT_TOKEN` set or not and a leaked set. -/
+/-- `records.qnt`'s writers and allowlists, with `SUBMIT_TOKEN` set or not and a leaked set: the
+build knows `AC1` and `AC2`; `AC2` is the lab's only; `eve` isn't a configured writer but has
+allowlists (so only the configured-writer check refuses its token). -/
 def baseCfg (submit : Bool) (leaked : String → Bool) : Config where
   submitSet := submit
   writers w := decide (w = "platform") || decide (w = "lab")
-  known k := decide (k = AC1)
+  known k := decide (k = AC1) || decide (k = AC2)
   kinds w k := (decide (w = "platform") && decide (k = AC1)) ||
-    (decide (w = "lab") && (decide (k = AC1) || decide (k = FUTURE)))
+    (decide (w = "lab") && (decide (k = AC1) || decide (k = AC2) || decide (k = FUTURE))) ||
+    (decide (w = "eve") && decide (k = AC1))
   contexts w c := (decide (w = "platform") && decide (c = "ctx-a")) ||
-    (decide (w = "lab") && decide (c = "ctx-b"))
+    (decide (w = "lab") && decide (c = "ctx-b")) || (decide (w = "eve") && decide (c = "ctx-a"))
   leaked := leaked
 
-/-- `records_closed`: `SUBMIT_TOKEN` unset, the platform's token leaked. -/
-def closedCfg : Config := baseCfg false (fun w => decide (w = "platform"))
-/-- `records_open`: `SUBMIT_TOKEN` set, the lab's token leaked. -/
-def openCfg : Config := baseCfg true (fun w => decide (w = "lab"))
+/-- `records_closed`: `SUBMIT_TOKEN` unset, the platform's and eve's tokens leaked. -/
+def closedCfg : Config := baseCfg false (fun w => decide (w = "platform") || decide (w = "eve"))
+/-- `records_open`: `SUBMIT_TOKEN` set, the lab's and eve's tokens leaked. -/
+def openCfg : Config := baseCfg true (fun w => decide (w = "lab") || decide (w = "eve"))
 
 def recA : Entry := ⟨.recV1, "platform", some AC1, "ctx-a", true⟩
 def recB : Entry := ⟨.recV1, "lab", some AC1, "ctx-b", true⟩
-def opaqueE : Entry := ⟨.opaque, "", some "", "", false⟩
+def opaqueE : Entry := ⟨.opaque, "", none, "", false⟩
 
 def empty : State := ⟨[]⟩
 def startedSt : State := runFrom empty [.start]
@@ -93,6 +99,13 @@ theorem leakReach : Reachable closedCfg leakSt := reach_run .init (by decide)
 #guard (leakSt.log[1]?.map (·.adv)) == some true &&
   (leakSt.log[1]?.map (·.auth)) == some "platform" && readAt closedCfg leakSt 1 == .record
 
+/-- `labOtherKnownKindTest`: the lab records a commitment of `AC2`, a known kind only it may write. -/
+def labAC2St : State :=
+  runFrom empty [.start, .addRecord (.writer "lab") { recB with kind := some AC2 } false,
+    .sealReq .sealTok false]
+theorem labAC2Reach : Reachable closedCfg labAC2St := reach_run .init (by decide)
+#guard readAt closedCfg labAC2St 1 == .record
+
 /-- `opaqueTest` (`records_open`): `/add-entry` appends an opaque entry and one starting with a
 genesis format byte; both read as `other`, and the seal scan skips them. -/
 def opaqueSt : State := runFrom empty
@@ -110,6 +123,16 @@ theorem opaqueReach : Reachable openCfg opaqueSt := reach_run .init (by decide)
   (.addRecord (.writer "platform") { recA with writer := "lab" } true))
 #guard !decide (Enabled closedCfg startedSt
   (.addRecord (.writer "platform") { recA with context := "ctx-b" } true))
+-- `otherKnownKindTest`, `unconfiguredWriterTest`
+#guard !decide (Enabled closedCfg startedSt
+  (.addRecord (.writer "platform") { recA with kind := some AC2 } false))
+#guard !decide (Enabled closedCfg startedSt
+  (.addRecord (.writer "eve") { recA with writer := "eve" } true))
+-- the adversary holds eve's token and the record is within eve's allowlists: only the
+-- configured-writer check refuses it; and the platform's `AC2` record fails only on its kinds
+#guard Holds closedCfg true (.writer "eve") && recordOk closedCfg "eve" { recA with writer := "eve" }
+#guard !closedCfg.kinds "platform" AC2 && closedCfg.known AC2 &&
+  recordOk closedCfg "lab" { recB with kind := some AC2 }
 #guard !decide (Enabled closedCfg startedSt
   (.addRecord (.writer "platform") { recA with wf := false } false))
 #guard !decide (Enabled closedCfg startedSt
@@ -365,7 +388,7 @@ theorem record_by_addRecord.drop_hp : ¬ weaken% record_by_addRecord hp := by
   revert this; decide
 
 theorem record_fields.wit : productionSt.log[1].entry.writer = productionSt.log[1].auth :=
-  (record_fields productionReach (by decide) (by decide)).2.2.1
+  (record_fields productionReach (by decide) (by decide)).2.2.2.2.2.1
 
 theorem record_fields.drop_h : ¬ weaken% record_fields h := by
   intro h
