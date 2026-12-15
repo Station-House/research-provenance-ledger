@@ -163,6 +163,14 @@
 //! ([`is_seal_nudge`]), so only the operator's endpoint appends one, and a nudge always means "the
 //! operator moved an idle log past a stuck seal floor".
 //!
+//! # Records
+//!
+//! Records ([`crate::record`], entries starting with [`crate::record::RECORD_PREFIX`],
+//! `rpl-record/`) are ordinary entries to the scan, like nudges: neither prefix is a prefix of
+//! [`SEAL_RECORD_PREFIX`] or the other way round, so a record is never read as a seal record,
+//! never counted, never moves the floor and never raises an alarm, and it needs a seal like any
+//! other entry.
+//!
 //! # The size budget
 //!
 //! The record must fit one entry, so its tokens share 65 535 bytes with the signature. With the

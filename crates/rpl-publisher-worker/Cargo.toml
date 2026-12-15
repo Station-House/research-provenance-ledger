@@ -32,7 +32,7 @@ base64.workspace = true
 # `select` only: the backstop timeout on each fetch.
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 rpl-publisher = { path = "../rpl-publisher", version = "0.2.2" }
-rpl-tlog = { path = "../rpl-tlog", version = "0.6.0" }
+rpl-tlog = { path = "../rpl-tlog", version = "0.7.0" }
 serde.workspace = true
 serde_json = "1.0"
 thiserror.workspace = true
