@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.3 (2026-12-14)
+
+**Additive**, for the relying party's verifier (`rpl-verify`). No behaviour changes.
+
+### Added
+
+- `check_mirror_scan` and `MirrorScan`: `check_mirror`'s whole verification (the same code
+  path, now shared through a private `verify_mirror`), keeping the complete scan from leaf 0
+  (`MirrorScan::scan`: its counted seals and `first_seal_including`) and the log's entries from
+  the tiles the scan read and checked (`MirrorScan::entries`), for a reader of the log's records
+  that needs exactly `check-mirror`'s verdicts. The whole log's tiles stay in memory.
+- `file_config` (`native`): the CLI's configuration file (`FileConfig`, `FileOptions`,
+  `FileAuthority`, `Loaded`, `load`), moved from the `rpl-publisher` binary unchanged, so
+  `rpl-verify` reads the same file with the same code.
+
 ## 0.2.2 (2026-12-10)
 
 ### Changed

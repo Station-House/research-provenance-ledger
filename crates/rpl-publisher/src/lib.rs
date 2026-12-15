@@ -13,8 +13,9 @@
 //! [`ScanStateStore`]. The library has no
 //! runtime, network or filesystem dependency and builds for wasm32. The `native` feature adds
 //! `native::ReqwestHttp`, `native::TokioClock`, the directory-backed `DirMirror` (whose
-//! layout is the mirror format) and the `rpl-publisher` CLI (`seal-once`, `check-mirror`; see
-//! the crate's README). There is no daemon loop: the host's scheduler runs one
+//! layout is the mirror format), the configuration file ([`file_config`], shared with
+//! `rpl-verify`) and the `rpl-publisher` CLI (`seal-once`, `check-mirror`; see the crate's
+//! README). There is no daemon loop: the host's scheduler runs one
 //! [`seal_once`] per tick.
 //!
 //! # API
@@ -31,7 +32,8 @@
 //!   feature's `FileScanState` is one file, written atomically).
 //! - [`check_mirror`]: re-verifies every mirrored checkpoint against the log, and the mirror's
 //!   readers' copy of its head; [`check_mirror_with_state`] also returns the scan's state at the
-//!   mirror's head (a host's bootstrap).
+//!   mirror's head (a host's bootstrap); [`check_mirror_scan`] keeps the whole scan and the log's
+//!   authenticated entries, for a relying party that reads them (`rpl-verify`).
 //! - [`audit_step`]: one bounded step of the rolling audit of a saved scan state (a scan from
 //!   leaf 0 spread over many runs, [`audit`]).
 //! - [`worker_state`]: a Worker host's state objects, authenticated (HMAC-SHA256).
@@ -110,6 +112,8 @@ pub mod config;
 pub mod dir_mirror;
 pub mod error;
 #[cfg(feature = "native")]
+pub mod file_config;
+#[cfg(feature = "native")]
 pub mod file_state;
 pub mod io;
 mod log;
@@ -135,8 +139,8 @@ pub use log::MAX_CHECKPOINT_NOTE_LEN;
 pub use mirror::{HeadUpdate, Mirror, MirrorRefusal};
 pub use scan_state::{NoScanState, ScanStateEvent, ScanStateStore};
 pub use seal::{
-    FloorRecovery, MirrorReport, SealOutcome, SealSummary, check_mirror, check_mirror_with_state,
-    seal_once, seal_once_with_state,
+    FloorRecovery, MirrorReport, MirrorScan, SealOutcome, SealSummary, check_mirror,
+    check_mirror_scan, check_mirror_with_state, seal_once, seal_once_with_state,
 };
 pub use tokens::{
     AuthorityFailure, DroppedTokens, FetchedToken, TokenError, TokenSet, fetch_tokens, fit_budget,

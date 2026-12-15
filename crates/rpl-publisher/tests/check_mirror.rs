@@ -184,3 +184,41 @@ async fn options_out_of_range_are_refused_not_a_panic() {
         assert_eq!(err.class().exit_code(), 1);
     }
 }
+
+/// `check_mirror_scan` reports exactly what `check_mirror` does, and serves every entry of the
+/// log's checkpoint from the scan's authenticated tiles, with each entry's first counted seal.
+#[tokio::test]
+async fn check_mirror_scan_keeps_the_scan_and_the_entries() {
+    let world = World::new();
+    world.add_entries(3);
+    let mirror = MemMirror::default();
+    run(&world, &config(&world), &mirror).await.unwrap();
+    world.add_entries(2);
+    let cfg = config(&world);
+    let opts = options();
+    let (http, clock) = (MockHttp(&world), MockClock(&world));
+    let scan = rpl_publisher::check_mirror_scan(cfg.log(), &opts, &http, &mirror, &clock)
+        .await
+        .unwrap();
+    let report = check(&world, &mirror).await.unwrap();
+    assert_eq!(scan.report(), &report);
+    let size = report.log.size;
+    assert_eq!(
+        scan.mirror_head().map(|c| c.size),
+        mirror.head_checkpoint().map(|c| c.size)
+    );
+    let all = common::all_entries(&world.state.borrow().log);
+    assert_eq!(scan.entries(0..size).unwrap(), all);
+    assert_eq!(scan.entries(2..4).unwrap(), all[2..4].to_vec());
+    assert_eq!(scan.entries(3..3).unwrap(), Vec::<Vec<u8>>::new());
+    assert!(scan.entries(0..size + 1).is_err());
+    // Entries 1 to 3 are sealed by the one counted seal; the two after it aren't.
+    let seal = scan.scan().first_seal_including(1).unwrap().unwrap();
+    assert_eq!(seal.checkpoint().size, 4);
+    assert!(
+        scan.scan()
+            .first_seal_including(size - 1)
+            .unwrap()
+            .is_none()
+    );
+}
