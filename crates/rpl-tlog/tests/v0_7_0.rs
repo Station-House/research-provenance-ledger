@@ -307,32 +307,47 @@ fn every_refusal() {
     let invalid = |field| E::InvalidValue { field };
     let unexpected = |line, expected| E::UnexpectedField { line, expected };
     let concat = |parts: &[&[u8]]| parts.concat();
-    let cases: Vec<(&str, Vec<u8>, E)> = vec![
+    let cases: Vec<(&str, Vec<u8>, E)> =
+        vec![
         // The magic and the version.
         ("empty", vec![], E::NotARecord),
         ("opaque", b"hello".to_vec(), E::NotARecord),
         ("seal record", SEAL_RECORD_MAGIC.to_vec(), E::NotARecord),
         ("no slash", b"rpl-record".to_vec(), E::NotARecord),
         ("leading space", concat(&[b" ", EXAMPLE]), E::NotARecord),
-        ("prefix only", RECORD_PREFIX.to_vec(), E::UnknownVersion),
+        ("prefix only", RECORD_PREFIX.to_vec(), E::MalformedVersion),
         (
             "v2",
             b"rpl-record/v2\nkind a/1\n".to_vec(),
             E::UnknownVersion,
         ),
-        ("V1", b"rpl-record/V1\n".to_vec(), E::UnknownVersion),
-        ("v01", b"rpl-record/v01\n".to_vec(), E::UnknownVersion),
+        ("v10", b"rpl-record/v10\n".to_vec(), E::UnknownVersion),
+        ("v9 digits", b"rpl-record/v999999999\n\xff".to_vec(), E::UnknownVersion),
+        // Any other first line is malformed, not a later version.
+        ("V1", b"rpl-record/V1\n".to_vec(), E::MalformedVersion),
+        ("v01", b"rpl-record/v01\n".to_vec(), E::MalformedVersion),
+        ("v0", b"rpl-record/v0\n".to_vec(), E::MalformedVersion),
+        ("v10 digits", b"rpl-record/v1000000000\n".to_vec(), E::MalformedVersion),
+        ("vX", b"rpl-record/vX\n".to_vec(), E::MalformedVersion),
+        ("v", b"rpl-record/v\n".to_vec(), E::MalformedVersion),
+        ("empty first line", b"rpl-record/\n".to_vec(), E::MalformedVersion),
+        ("v+2", b"rpl-record/v+2\n".to_vec(), E::MalformedVersion),
+        ("v-2", b"rpl-record/v-2\n".to_vec(), E::MalformedVersion),
+        ("space v2", b"rpl-record/ v2\n".to_vec(), E::MalformedVersion),
+        ("v2 space", b"rpl-record/v2 \n".to_vec(), E::MalformedVersion),
+        ("v2 \\r", b"rpl-record/v2\r\n".to_vec(), E::MalformedVersion),
+        ("v1x", b"rpl-record/v1x\n".to_vec(), E::MalformedVersion),
         (
             "v1 without newline",
             b"rpl-record/v1".to_vec(),
-            E::UnknownVersion,
+            E::MalformedVersion,
         ),
+        ("v2 without newline", b"rpl-record/v2".to_vec(), E::MalformedVersion),
         (
             "v1 then \\r",
             b"rpl-record/v1\r\n".to_vec(),
-            E::UnknownVersion,
+            E::MalformedVersion,
         ),
-        ("v10", b"rpl-record/v10\n".to_vec(), E::UnknownVersion),
         // The kind line.
         (
             "magic only",
@@ -416,7 +431,7 @@ fn every_refusal() {
                     }
                 })
                 .collect(),
-            E::UnknownVersion,
+            E::MalformedVersion,
         ),
         (
             "\\r in a value",
@@ -843,7 +858,23 @@ fn classification() {
         assert_eq!(classify(other), EntryClass::Other, "{other:?}");
     }
     // Records: unknown versions and kinds are skipped, malformed ones reported.
-    assert_eq!(classify(b"rpl-record/"), EntryClass::UnknownRecordVersion);
+    assert_eq!(
+        classify(b"rpl-record/"),
+        EntryClass::MalformedRecord(RecordError::MalformedVersion)
+    );
+    for malformed in [
+        &b"rpl-record/v1\r\nkind assessment-commitment/1\n"[..],
+        b"rpl-record/v01\n",
+        b"rpl-record/vX\n",
+        b"rpl-record/\n",
+        b"rpl-record/v2",
+    ] {
+        assert_eq!(
+            classify(malformed),
+            EntryClass::MalformedRecord(RecordError::MalformedVersion),
+            "{malformed:?}"
+        );
+    }
     assert_eq!(
         classify(b"rpl-record/v2\nanything at all \xff"),
         EntryClass::UnknownRecordVersion

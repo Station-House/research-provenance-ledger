@@ -412,7 +412,7 @@ fn max_record_body() -> usize {
 /// defect, never anything from the body.
 fn malformed_record(e: &RecordError) -> AxumResponse {
     let reason = match e {
-        RecordError::NotARecord | RecordError::UnknownVersion => {
+        RecordError::NotARecord | RecordError::UnknownVersion | RecordError::MalformedVersion => {
             "malformed record: not an rpl-record/v1 record\n"
         }
         RecordError::UnknownKind(_) => "malformed record: a record kind this log doesn't accept\n",

@@ -30,9 +30,13 @@ line (`scan_state_verifier()`: now `rpl-tlog/0.7.0 rpl-tsa/0.1.2`), so a scan st
 - `classify(entry)` and `EntryClass` (`#[non_exhaustive]`, so later versions can add classes): for
   every entry but leaf 0 (the genesis, identified by its index), `SealRecord` (`rpl-seal-record/`),
   `SealNudge` (`rpl-seal-nudge/`), `Record`, `UnknownRecordVersion` and `UnknownRecordKind`
-  (skipped, for forward compatibility), `MalformedRecord` (an anomaly to report: only the
-  sequencer's validated route appends records) and `Other` (opaque). The three prefixes are pairwise
-  disjoint and none starts with a genesis format byte, checked at compile time.
+  (skipped, for forward compatibility: `UnknownRecordVersion` only for a first line exactly
+  `rpl-record/v<N>\n`, `<N>` a decimal `[1-9][0-9]{0,8}` other than 1, and `UnknownRecordKind` only
+  for a `v1` entry with a well-formed `kind` line naming an unknown kind; any other first line, such
+  as `rpl-record/v1\r\n`, `rpl-record/v01\n` or no newline, is `RecordError::MalformedVersion`, and
+  so `MalformedRecord`, as is a malformed `kind` line), `MalformedRecord` (an anomaly to report:
+  only the sequencer's validated route appends records) and `Other` (opaque). The three prefixes are
+  pairwise disjoint and none starts with a genesis format byte, checked at compile time.
 - `tests/vectors/record-v1.txt`: five vectors (the format's example, a 100-character incident, a
   context with dots, the longest record, and docs/DEPLOY.md's production smoke-test record),
   each with its entry bytes and leaf hash.

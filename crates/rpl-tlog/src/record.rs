@@ -114,12 +114,17 @@
 //! 2. it starts with [`SEAL_NUDGE_PREFIX`] (`rpl-seal-nudge/`): [`EntryClass::SealNudge`],
 //!    log-level, skipped;
 //! 3. it starts with [`RECORD_PREFIX`] (`rpl-record/`):
-//!    - not with [`RECORD_MAGIC`] (`rpl-record/v1\n`): [`EntryClass::UnknownRecordVersion`],
-//!      skipped (a later format this build doesn't read);
-//!    - [`RECORD_MAGIC`], then a well-formed `kind` line (with its newline) naming a kind this
-//!      build doesn't know: [`EntryClass::UnknownRecordKind`], skipped (a later kind);
+//!    - its first line is exactly `rpl-record/v<N>\n` with `<N>` a decimal `[1-9][0-9]{0,8}`
+//!      other than `1`: [`EntryClass::UnknownRecordVersion`], skipped (a later format this build
+//!      doesn't read; nothing after the first line is looked at);
+//!    - its first line is [`RECORD_MAGIC`] (`rpl-record/v1\n`) and its second a well-formed
+//!      `kind` line (with its newline) naming a kind this build doesn't know:
+//!      [`EntryClass::UnknownRecordKind`], skipped (a later kind; deliberately, the rest of the
+//!      envelope isn't checked, nor the length, since a later kind may have its own);
 //!    - a known kind that parses: [`EntryClass::Record`];
-//!    - anything else: [`EntryClass::MalformedRecord`]. Only the sequencer's validated route
+//!    - anything else, including any other first line (`rpl-record/v1\r\n`, `rpl-record/v01\n`,
+//!      `rpl-record/vX\n`, `rpl-record/\n`, no newline at all) and a `v1` entry whose `kind`
+//!      line is malformed: [`EntryClass::MalformedRecord`]. Only the sequencer's validated route
 //!      appends `rpl-record/` entries, so a malformed one is evidence against the operator (or
 //!      a bug in the sequencer): readers report it as an anomaly, and never fail on it;
 //! 4. anything else: [`EntryClass::Other`], an opaque entry.
@@ -268,10 +273,15 @@ pub enum RecordError {
     /// The entry doesn't start with [`RECORD_PREFIX`].
     #[error("not a record (no rpl-record/ prefix)")]
     NotARecord,
-    /// The entry starts with [`RECORD_PREFIX`] but not with [`RECORD_MAGIC`]: a record format
-    /// this build doesn't read.
+    /// The first line is `rpl-record/v<N>` (with its newline) for a well-formed version `<N>`
+    /// other than 1 (`[1-9][0-9]{0,8}`): a record format this build doesn't read.
     #[error("a record format other than rpl-record/v1")]
     UnknownVersion,
+    /// The entry starts with [`RECORD_PREFIX`] but its first line isn't `rpl-record/v<N>\n` for
+    /// a well-formed version `<N>` (a `\r`, a leading zero, no digits, other bytes, or no newline
+    /// at all).
+    #[error("a record whose first line isn't rpl-record/v<N>")]
+    MalformedVersion,
     /// A well-formed `kind` line naming a kind this build doesn't know (not in [`KNOWN_KINDS`]).
     #[error("unknown record kind {0}")]
     UnknownKind(String),
@@ -624,7 +634,9 @@ impl Record {
     /// # Errors
     ///
     /// [`RecordError::NotARecord`] without [`RECORD_PREFIX`]; [`RecordError::UnknownVersion`]
-    /// with it but without [`RECORD_MAGIC`]; [`RecordError::UnknownKind`] for a well-formed
+    /// for a first line `rpl-record/v<N>\n` with a well-formed `<N>` other than 1, and
+    /// [`RecordError::MalformedVersion`] for any other first line but [`RECORD_MAGIC`]'s;
+    /// [`RecordError::UnknownKind`] for a well-formed
     /// `kind` line naming an unknown kind; otherwise the first defect found:
     /// [`RecordError::TooLong`], [`RecordError::CarriageReturn`], [`RecordError::NotAscii`],
     /// [`RecordError::MissingFinalNewline`], then field by field
@@ -632,13 +644,20 @@ impl Record {
     /// [`RecordError::InvalidValue`], [`RecordError::WrongTier`] and
     /// [`RecordError::WrongCommitmentVersion`], and [`RecordError::TrailingBytes`].
     pub fn from_bytes(entry: &[u8]) -> Result<Record, RecordError> {
-        let Some(after_magic) = entry.strip_prefix(RECORD_MAGIC) else {
-            return Err(if is_record_entry(entry) {
-                RecordError::UnknownVersion
-            } else {
-                RecordError::NotARecord
-            });
+        let Some(after_prefix) = entry.strip_prefix(RECORD_PREFIX) else {
+            return Err(RecordError::NotARecord);
         };
+        let Some(end) = after_prefix.iter().position(|&b| b == b'\n') else {
+            return Err(RecordError::MalformedVersion);
+        };
+        let after_magic = &after_prefix[end + 1..];
+        match after_prefix[..end].strip_prefix(b"v") {
+            Some(b"1") => {}
+            Some(version) if std::str::from_utf8(version).is_ok_and(valid_version) => {
+                return Err(RecordError::UnknownVersion);
+            }
+            _ => return Err(RecordError::MalformedVersion),
+        }
         let kind = kind_line(after_magic)?;
         if kind != ASSESSMENT_COMMITMENT_KIND {
             return Err(RecordError::UnknownKind(kind.to_owned()));
@@ -761,7 +780,8 @@ pub enum EntryClass {
     SealNudge,
     /// A record this build reads.
     Record(Record),
-    /// Starts with [`RECORD_PREFIX`] but not [`RECORD_MAGIC`]: a later record format; skipped.
+    /// A first line `rpl-record/v<N>\n`, `<N>` a well-formed version other than 1: a later
+    /// record format; skipped.
     UnknownRecordVersion,
     /// An `rpl-record/v1` record of a kind this build doesn't know (the kind, from a well-formed
     /// `kind` line); skipped.
