@@ -102,8 +102,17 @@ stop_wrangler() {
     return 1
 }
 
+# Set only by the script's last line. An exit before it is a failure even when `$?` is 0: bash
+# runs the EXIT trap with `$?` = 0 after a syntax error (and an interrupted run never gets
+# there), so the trap can't rely on `$?` alone.
+completed=0
+
 cleanup() {
     status=$?
+    if [ "$status" -eq 0 ] && [ "$completed" != 1 ]; then
+        echo "the script stopped before its end (a syntax error or an interruption): failing"
+        status=1
+    fi
     stop_wrangler || true
     if [ "$status" -ne 0 ] && [ -f "$log" ]; then
         echo "--- wrangler log (last 60 lines) ---"
@@ -274,3 +283,4 @@ BASE_URL="$base" SUBMIT_TOKEN="$token" SEAL_TOKEN="$seal_token" \
     RPL_PUBLISHER_GENESIS="$here/.dev/genesis.bin" PUB_PORT="$((port + 1))" \
     FAKE_PORT="$((port + 2))" "$here/../rpl-publisher-worker/scripts/e2e.sh"
 echo "end-to-end test passed (including the first start, the failover, the stall, the recovery and the publisher Worker)"
+completed=1

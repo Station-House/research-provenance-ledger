@@ -43,7 +43,9 @@ line (`scan_state_verifier()`: now `rpl-tlog/0.7.0 rpl-tsa/0.1.2`), so a scan st
 - The example `open_receipt` (`cargo run -p rpl-tlog --example open_receipt -- <genesis>
   <receipt> <entry>`): opens an entry's wire receipt under a genesis, checks it is that entry's,
   and prints what the entry is (`classify`); the operator's check in docs/DEPLOY.md's records
-  deploy.
+  deploy. Its logic is a function (`open`) that `tests/v0_7_0.rs` includes and tests: a record's
+  fields, the genesis, an opaque entry, and the refusals (a malformed record, another entry,
+  another log's genesis, a tampered receipt).
 - Tests (`tests/v0_7_0.rs`): every refusal class, the grammars, canonicity under every
   single-byte substitution, deletion and insertion of random valid records, the classification,
   the prefix facts, the vectors, and the seal scan with records of every class around and

@@ -26,18 +26,19 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-fn run() -> Result<(), String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let [genesis, receipt, entry] = args.as_slice() else {
-        return Err("usage: open_receipt <genesis.bin> <receipt file> <entry file>".into());
-    };
-    let read = |p: &str| std::fs::read(p).map_err(|e| format!("reading {p}: {e}"));
-    let genesis = Genesis::from_bytes(&read(genesis)?).map_err(|e| format!("the genesis: {e}"))?;
+/// Opens `receipt` (wire bytes) under `genesis` (bytes) for `entry`, and returns the lines to
+/// print, or why it doesn't check. `tests/v0_7_0.rs` includes this file to test it.
+///
+/// # Errors
+///
+/// A message if the genesis doesn't decode, the receipt doesn't open under it, the receipt is
+/// another entry's, or the entry is a malformed record.
+pub fn open(genesis: &[u8], receipt: &[u8], entry: &[u8]) -> Result<Vec<String>, String> {
+    let genesis = Genesis::from_bytes(genesis).map_err(|e| format!("the genesis: {e}"))?;
     let policy = WitnessPolicy::from_genesis(&genesis).map_err(|e| format!("the policy: {e}"))?;
-    let receipt = Receipt::from_wire(&read(receipt)?, &policy)
+    let receipt = Receipt::from_wire(receipt, &policy)
         .map_err(|e| format!("the receipt doesn't open under this genesis: {e}"))?;
-    let entry = read(entry)?;
-    let leaf_hash = record_hash(&entry);
+    let leaf_hash = record_hash(entry);
     if receipt.entry_hash() != leaf_hash {
         return Err(format!(
             "the receipt is for another entry: its leaf hash is {}, the entry's {}",
@@ -45,7 +46,7 @@ fn run() -> Result<(), String> {
             hex(&leaf_hash.0)
         ));
     }
-    println!(
+    let mut lines = vec![format!(
         "receipt ok: origin {}, genesis pin {}, leaf {}, leaf hash {}, sequenced_at {} ms, \
          merge_deadline {} ms",
         genesis.origin(),
@@ -54,13 +55,13 @@ fn run() -> Result<(), String> {
         hex(&leaf_hash.0),
         receipt.sequenced_at(),
         receipt.merge_deadline()
-    );
+    )];
     if receipt.leaf_index() == 0 {
-        println!("entry: the genesis (leaf 0)");
-        return Ok(());
+        lines.push("entry: the genesis (leaf 0)".into());
+        return Ok(lines);
     }
-    match classify(&entry) {
-        EntryClass::Record(Record::AssessmentCommitment(r)) => println!(
+    lines.push(match classify(entry) {
+        EntryClass::Record(Record::AssessmentCommitment(r)) => format!(
             "entry: record kind assessment-commitment/1, tier platform-recorded, writer {}, \
              context {}, incident {}, commitment-version {}, commitment {}",
             r.writer(),
@@ -72,7 +73,19 @@ fn run() -> Result<(), String> {
         EntryClass::MalformedRecord(e) => {
             return Err(format!("entry: a malformed record ({e})"));
         }
-        other => println!("entry: {other:?}"),
+        other => format!("entry: {other:?}"),
+    });
+    Ok(lines)
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [genesis, receipt, entry] = args.as_slice() else {
+        return Err("usage: open_receipt <genesis.bin> <receipt file> <entry file>".into());
+    };
+    let read = |p: &str| std::fs::read(p).map_err(|e| format!("reading {p}: {e}"));
+    for line in open(&read(genesis)?, &read(receipt)?, &read(entry)?)? {
+        println!("{line}");
     }
     Ok(())
 }

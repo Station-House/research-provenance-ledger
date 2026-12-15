@@ -7,6 +7,11 @@
 
 mod common;
 
+/// The operator's receipt checker (`examples/open_receipt.rs`), tested here.
+#[allow(dead_code, reason = "its `main` runs only as the example")]
+#[path = "../examples/open_receipt.rs"]
+mod open_receipt;
+
 use std::{fmt::Write as _, mem::discriminant, path::PathBuf};
 
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
@@ -1240,4 +1245,94 @@ fn the_seal_scan_ignores_records() {
             })
         )
     );
+}
+
+/// `examples/open_receipt.rs`, the runbook's check (docs/DEPLOY.md, R5): a receipt opens under its
+/// genesis for its entry, and the entry is classified; a record's fields are printed; a
+/// malformed record, another entry, another log's genesis and a tampered receipt are refused.
+#[test]
+fn open_receipt_checks_and_classifies() {
+    use rpl_tlog::{BatchTree, ReceiptWire, record_hash};
+
+    let genesis_with = |seed: u8| {
+        let key = composite_key(CODE3, seed);
+        let genesis = Genesis::new(GenesisParams {
+            origin: ORIGIN.into(),
+            log_keys: vec![key.public_key().clone()],
+            witnesses: vec![],
+            k: 0,
+            timestamp_authorities: tsa::authorities(),
+            k_tsa: 3,
+            bootstrap: BootstrapPhase::TimestampAuthority,
+        })
+        .unwrap();
+        let signer = LogSigner::new(&genesis, key, rng(u64::from(seed))).unwrap();
+        (genesis, signer)
+    };
+    let (genesis, signer) = genesis_with(72);
+    let (other_genesis, _) = genesis_with(73);
+    let malformed = b"rpl-record/v1\nkind assessment-commitment/1\n".to_vec();
+    // Leaves 0..4: the genesis, the example record, an opaque entry, a malformed record; one
+    // batch.
+    let entries = [
+        genesis.as_bytes().to_vec(),
+        EXAMPLE.to_vec(),
+        b"an opaque entry".to_vec(),
+        malformed.clone(),
+    ];
+    let leaves: Vec<Hash> = entries.iter().map(|e| record_hash(e)).collect();
+    let tree = BatchTree::new(&leaves).unwrap();
+    let note = tree
+        .batch(ORIGIN, 0, 1_800_000_000_000, 1_800_003_600_000)
+        .sign(&signer)
+        .unwrap();
+    let wire = |i: u64| {
+        ReceiptWire {
+            leaf_index: i,
+            entry_hash: leaves[usize::try_from(i).unwrap()],
+            proof: tree.proof(i).unwrap(),
+            batch_note: note.clone(),
+        }
+        .to_bytes()
+        .unwrap()
+    };
+    let g = genesis.as_bytes();
+
+    let lines = open_receipt::open(g, &wire(1), EXAMPLE).unwrap();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].starts_with(&format!(
+        "receipt ok: origin {ORIGIN}, genesis pin {}, leaf 1, leaf hash {}, sequenced_at \
+         1800000000000 ms, merge_deadline 1800003600000 ms",
+        hex(&genesis.pin().0),
+        hex(&leaf_hash(EXAMPLE))
+    )));
+    assert_eq!(
+        lines[1],
+        "entry: record kind assessment-commitment/1, tier platform-recorded, writer platform, \
+         context stationhouse/incident-assessments/pilot-1, incident hugging-face, \
+         commitment-version 1, commitment \
+         0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"
+    );
+    assert_eq!(
+        open_receipt::open(g, &wire(0), g).unwrap()[1],
+        "entry: the genesis (leaf 0)"
+    );
+    assert_eq!(
+        open_receipt::open(g, &wire(2), b"an opaque entry").unwrap()[1],
+        "entry: Other"
+    );
+    let e = open_receipt::open(g, &wire(3), &malformed).unwrap_err();
+    assert!(e.starts_with("entry: a malformed record"), "{e}");
+    let e = open_receipt::open(g, &wire(1), b"an opaque entry").unwrap_err();
+    assert!(e.starts_with("the receipt is for another entry"), "{e}");
+    let e = open_receipt::open(other_genesis.as_bytes(), &wire(1), EXAMPLE).unwrap_err();
+    assert!(
+        e.starts_with("the receipt doesn't open under this genesis"),
+        "{e}"
+    );
+    let mut tampered = wire(1);
+    let last = tampered.len() - 2;
+    tampered[last] ^= 1;
+    assert!(open_receipt::open(g, &tampered, EXAMPLE).is_err());
+    assert!(open_receipt::open(b"not a genesis", &wire(1), EXAMPLE).is_err());
 }

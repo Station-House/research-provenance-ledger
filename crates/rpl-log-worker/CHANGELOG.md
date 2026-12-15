@@ -40,9 +40,9 @@ writers append records (`rpl-tlog` 0.7.0's `rpl-record/v1`, the kind
 - `POST /add-entry` in RPL's own mode also refuses entries starting with `rpl-record/` (`400`,
   "entries starting with rpl-record/ are reserved for records"), beside the seal-record and
   seal-nudge prefixes.
-- `scripts/e2e-external.sh`: any exit before the script's last line is a failure (exit 1), even
-  when bash reports `$?` = 0 to the `EXIT` trap, as it does after a syntax error (which the
-  script used to report as a pass).
+- `scripts/e2e.sh` and `scripts/e2e-external.sh`: any exit before the script's last line is a
+  failure (exit 1), even when bash reports `$?` = 0 to the `EXIT` trap, as it does after a syntax
+  error (which the scripts used to report as a pass).
 
 ## 0.5.0 (2026-12-14)
 

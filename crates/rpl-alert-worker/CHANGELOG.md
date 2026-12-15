@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+No change to the Worker.
+
+- `scripts/e2e.sh`: any exit before the script's last line is a failure (exit 1), even when bash
+  reports `$?` = 0 to the `EXIT` trap, as it does after a syntax error (which the script used to
+  report as a pass).
+
 ## 0.1.0 (2026-12-10)
 
 The alerting Tail Worker for the sequencer and the seal publisher. Not deployed.

@@ -49,8 +49,17 @@ done
 state="$(mktemp -d "${TMPDIR:-/tmp}/rpl-publisher-e2e.XXXXXX")"
 log="$state/wrangler.log"
 wrangler_pid=""
+# Set only by the script's last line. An exit before it is a failure even when `$?` is 0: bash
+# runs the EXIT trap with `$?` = 0 after a syntax error (and an interrupted run never gets
+# there), so the trap can't rely on `$?` alone.
+completed=0
+
 cleanup() {
     status=$?
+    if [ "$status" -eq 0 ] && [ "$completed" != 1 ]; then
+        echo "the script stopped before its end (a syntax error or an interruption): failing"
+        status=1
+    fi
     if [ -n "$wrangler_pid" ]; then
         # wrangler runs in its own process group (set -m below); stop all of it.
         kill -TERM -- "-$wrangler_pid" 2>/dev/null || true
@@ -146,3 +155,4 @@ BASE_URL="$BASE_URL" SUBMIT_TOKEN="${SUBMIT_TOKEN:-}" PUB_URL="$pub_url" FAKE_PO
     WRANGLER="$wrangler" \
     PERSIST="$state/state" MIRROR_EXPORT="${MIRROR_EXPORT:-}" \
     cargo test -p rpl-publisher-worker --test e2e -- --ignored --nocapture --exact "$e2e_test"
+completed=1

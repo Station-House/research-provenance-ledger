@@ -14,6 +14,9 @@ this crate's code: records are ordinary entries to the seal scan, sealed like an
   (README, "A verifier upgrade"). Without it, the first run would scan from leaf 0 in one
   invocation. The records change (`rpl-log-worker` 0.6.0) doesn't redeploy this Worker
   (docs/DEPLOY.md, "Deploying records to production").
+- `scripts/e2e.sh`: any exit before the script's last line is a failure (exit 1), even when bash
+  reports `$?` = 0 to the `EXIT` trap, as it does after a syntax error (which the script used to
+  report as a pass).
 
 ## 0.2.0 (2026-12-14)
 
