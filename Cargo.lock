@@ -1662,7 +1662,7 @@ dependencies = [
 
 [[package]]
 name = "rpl-publisher"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64 0.22.1",
  "der",
@@ -1762,6 +1762,22 @@ dependencies = [
  "sha2",
  "spki",
  "thiserror 2.0.21",
+ "x509-cert",
+]
+
+[[package]]
+name = "rpl-verify"
+version = "0.1.0"
+dependencies = [
+ "der",
+ "p384",
+ "rand 0.10.5",
+ "rpl-publisher",
+ "rpl-tlog",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
  "x509-cert",
 ]
 
