@@ -33,7 +33,7 @@ seal", only "is any receipted entry past its deadline without a mirrored checkpo
 A mirror without a head copy yet (`404`) counts as `M = 0`, so the genesis entry's receipt gives
 the deadline for the first seal.
 
-**De-duplication** (the state file, a few hundred bytes, kept between runs in the Actions cache):
+**De-duplication** (the state file, a few hundred bytes, kept between runs as `<environment>/state.json` on the branch `rpl-freshness-state`, committed only when it changes; not in the Actions cache, whose entries the repository's CI caches evict):
 a new alarm posts `FIRING`; a persisting one `STILL FIRING` at most every `--repeat-hours` (6); an
 alarm that was evaluated and is gone posts `CLEARED`. An alarm that couldn't be evaluated this run
 (its endpoint unreachable) keeps its state: an unreachable log doesn't clear `unsealed-too-long`.

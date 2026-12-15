@@ -30,7 +30,9 @@ on:
         type: boolean
         default: false
 
-# Read-only token: the check only reads this repository's script and public endpoints.
+# Read-only by default: the check only reads this repository's script and public endpoints. Only
+# the `save` job, which runs no code from the repository and no third-party action, may push, and
+# only the state branch.
 permissions:
   contents: read
 
@@ -43,9 +45,15 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || vars.RPL_FRESHNESS_SCHEDULE == 'on'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.state-out.outputs.changed }}
+      state: ${{ steps.state-out.outputs.state }}
     env:
       RPL_ENV: ${{ inputs.environment || 'production' }}
       STATE: .rpl-freshness/state.json
+      STATE_BRANCH: rpl-freshness-state
     steps:
       # Actions are pinned to a commit; the tag is in the comment.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,15 +77,22 @@ jobs:
               exit 2
               ;;
           esac
-      # The de-duplication state (a few hundred bytes) between runs: the newest cache of this
-      # environment's prefix. A missing cache only means a duplicate notice or one more run
-      # before an unreachable log pages.
+      # The de-duplication state (a few hundred bytes) between runs: `<environment>/state.json` on
+      # the branch rpl-freshness-state, read anonymously (the repository is public). Not the
+      # Actions cache: the repository's CI caches evict it, and a lost state resets the
+      # count of consecutive failed reads behind `log-unreachable`. A missing branch or file only
+      # means a first run: a duplicate notice, or one more run before an unreachable log pages.
       - name: Restore the state
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.STATE }}
-          key: rpl-freshness-${{ env.RPL_ENV }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: rpl-freshness-${{ env.RPL_ENV }}-
+        run: |
+          mkdir -p "$(dirname "$STATE")"
+          if git fetch --quiet --depth=1 --no-tags origin "refs/heads/$STATE_BRANCH" 2>/dev/null \
+              && git show "FETCH_HEAD:$RPL_ENV/state.json" >"$STATE" 2>/dev/null; then
+            echo "state restored from $STATE_BRANCH"
+          else
+            rm -f "$STATE"
+            echo "no saved state for $RPL_ENV: a first run"
+          fi
+          sha256sum "$STATE" 2>/dev/null | cut -d' ' -f1 >"$RUNNER_TEMP/state-before" || true
       - name: Check
         env:
           LOG_URL: ${{ steps.endpoints.outputs.log }}
@@ -97,11 +112,54 @@ jobs:
           if [ -n "$DRY_RUN" ]; then args+=(--dry-run); fi
           if [ -n "$HEARTBEAT" ]; then args+=(--heartbeat); fi
           python3 -I tools/rpl-freshness/rpl_freshness.py "${args[@]}"
-      # Not when the run was cancelled (by hand, or the job's timeout): its state may be the
-      # restored, stale one.
-      - name: Save the state
+      # Hands a changed state to the `save` job. Not when the run was cancelled (by hand, or the
+      # job's timeout): its state may be the restored, stale one. Dry runs and staging never save.
+      - name: Hand on the state
+        id: state-out
         if: (success() || failure()) && !inputs.dry_run && inputs.environment != 'staging' && hashFiles(env.STATE) != ''
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.STATE }}
-          key: rpl-freshness-${{ env.RPL_ENV }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          python3 -I -c 'import json, sys; json.load(open(sys.argv[1]))' "$STATE" || { echo "::error::the state isn't JSON"; exit 1; }
+          if [ "$(sha256sum "$STATE" | cut -d' ' -f1)" = "$(cat "$RUNNER_TEMP/state-before" 2>/dev/null)" ]; then
+            echo "state unchanged"
+          else
+            echo "changed=yes" >>"$GITHUB_OUTPUT"
+            echo "state=$(base64 -w0 "$STATE")" >>"$GITHUB_OUTPUT"
+          fi
+
+  # Commits a changed state to the branch rpl-freshness-state (created on the first save). Runs
+  # nothing from the repository and no third-party action: plain git, with the job's token, on a
+  # fresh directory. Runs are serialized per environment (`concurrency`), so pushes never race.
+  save:
+    needs: check
+    if: ${{ !cancelled() && needs.check.outputs.changed == 'yes' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      RPL_ENV: ${{ inputs.environment || 'production' }}
+      STATE_BRANCH: rpl-freshness-state
+      STATE_B64: ${{ needs.check.outputs.state }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Commit the state
+        run: |
+          set -euo pipefail
+          git init --quiet state && cd state
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          if git -c http.extraheader="$auth" fetch --quiet --depth=1 --no-tags origin "refs/heads/$STATE_BRANCH"; then
+            git checkout --quiet -B "$STATE_BRANCH" FETCH_HEAD
+          else
+            git checkout --quiet --orphan "$STATE_BRANCH"
+          fi
+          mkdir -p "$RPL_ENV"
+          printf '%s' "$STATE_B64" | base64 -d >"$RPL_ENV/state.json"
+          python3 -I -c 'import json, sys; json.load(open(sys.argv[1]))' "$RPL_ENV/state.json" || { echo "::error::the state isn't JSON"; exit 1; }
+          git add "$RPL_ENV/state.json"
+          if git diff --cached --quiet; then echo "state unchanged"; exit 0; fi
+          git commit --quiet -m "rpl-freshness: $RPL_ENV state (run $GITHUB_RUN_ID)"
+          git -c http.extraheader="$auth" push --quiet origin "HEAD:refs/heads/$STATE_BRANCH"
+          echo "state saved to $STATE_BRANCH"
