@@ -141,7 +141,7 @@ should verify signatures itself; no TypeScript port of the post-quantum signatur
 |---|---|
 | `rpl_first_attempt_at` | The platform's own time, written before the first `POST /add-record` and never changed (§2; check 4's `first_attempt_started`) |
 | `rpl_leaf_index` | The leaf index (an integer; it stays below 2^53) |
-| `rpl_receipt` | The receipt bytes exactly as received (ASCII text) |
+| `rpl_receipt` | The receipt exactly as received: UTF-8 text, ASCII except that each signature line begins with an em dash (U+2014), as in every signed note |
 | `rpl_sequenced_at`, `rpl_merge_deadline` | From the batch note, milliseconds since the Unix epoch |
 | `rpl_receipted_at` | The platform's own time when it accepted the receipt |
 
