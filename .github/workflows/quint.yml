@@ -81,12 +81,17 @@ jobs:
           check_wit log_rely wit_relyWaiting 20000 30 0x515af20b8d94bfac
           check_wit log_rely wit_relyForkBlocked 20000 30 0xb5feb86120410856
           check_wit log_rely wit_actChain 20000 30 0xa95b69783c165d52
-          check_wit records_closed wit_record 20000 12 0xd877a4515611e6d2 records.qnt
-          check_wit records_closed wit_leakedRecord 20000 12 0xf32bb872ce04df0e records.qnt
-          check_wit records_closed wit_twoWriters 20000 12 0x512daabc09992e05 records.qnt
-          check_wit records_closed wit_seal 20000 12 0x14dfb9d9b24f081f records.qnt
-          check_wit records_closed wit_nudge 20000 12 0x75e3510a2928ebd3 records.qnt
-          check_wit records_closed wit_sealAfterRecord 20000 12 0x33970fa445cac4f1 records.qnt
-          check_wit records_open wit_leakedRecord 20000 12 0x2f6f9a80268be5d0 records.qnt
-          check_wit records_open wit_opaque 20000 12 0xaf3ac38d07c30bf5 records.qnt
-          check_wit records_open wit_genesisLookalike 20000 12 0xfe668f4d3e3c2a7c records.qnt
+          check_wit records_closed wit_record 20000 12 0x4efca37614800b2f records.qnt
+          check_wit records_closed wit_leakedRecord 20000 12 0x3c571c6f42910211 records.qnt
+          check_wit records_closed wit_twoWriters 20000 12 0x5c512404a689996c records.qnt
+          check_wit records_closed wit_seal 20000 12 0xa3895c27616c954f records.qnt
+          check_wit records_closed wit_nudge 20000 12 0x132ae088a4998f0b records.qnt
+          check_wit records_closed wit_sealAfterRecord 20000 12 0x22dbb2bc2c195057 records.qnt
+          check_wit records_open wit_record 20000 12 0x812248e7da588056 records.qnt
+          check_wit records_open wit_leakedRecord 20000 12 0xb2f790008767238f records.qnt
+          check_wit records_open wit_twoWriters 20000 12 0x6028939acdd0b545 records.qnt
+          check_wit records_open wit_seal 20000 12 0xd64217beaba42b9e records.qnt
+          check_wit records_open wit_nudge 20000 12 0x441593bd0a4a678a records.qnt
+          check_wit records_open wit_sealAfterRecord 20000 12 0xca13cfd6859c8dfe records.qnt
+          check_wit records_open wit_opaque 20000 12 0xe101757b5d11b86d records.qnt
+          check_wit records_open wit_genesisLookalike 20000 12 0xb1d59f34389b39de records.qnt

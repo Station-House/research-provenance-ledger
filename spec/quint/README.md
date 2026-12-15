@@ -144,7 +144,7 @@ adversary submitted it). Its `inv` has seven conjuncts:
 |---|---|
 | `inv_genesis` | leaf 0 is the genesis, and only the sequencer's start appends it, at leaf 0 only |
 | `inv_sealRoutes` | every seal-record entry was appended by `/seal`, every seal nudge by `/seal/nudge`, and both only for the operator |
-| `inv_records` | every `rpl-record/` entry was appended by `/add-record`, for a configured writer, and is a well-formed v1 record of a known kind naming that writer, with an allowlisted kind and context; `/add-record` appends nothing else |
+| `inv_records` | every `rpl-record/` entry was appended by `/add-record`, for a configured writer, and is a well-formed v1 record of a known kind naming that writer, with an allowlisted kind and context; `/add-record` appends nothing else. `recordOk`'s six conditions are stated one by one, not through `recordOk` (which the guard uses), so weakening the guard's helper breaks this conjunct |
 | `inv_leak` | a record the adversary appended names a writer whose token leaked; a record naming an unleaked writer came from that writer |
 | `inv_reader` | the reader yields `Record` exactly for `/add-record`'s entries, a log-level class (genesis, seal record, nudge) exactly for leaf 0 and the seal routes' entries, and never an anomaly (a malformed record, an unknown version or kind) |
 | `inv_sealScan` | the seal scan reads only `/seal`'s entries; records are never counted and never raise its alarm |
@@ -157,19 +157,23 @@ byte-level facts the model's abstraction of an entry rests on.
 
 | Module | `SUBMIT_TOKEN` | Leaked writer token | What it is for |
 |---|---|---|---|
-| `records_closed` | unset (production) | `platform` | production: records, seals and nudges only; a leaked token adds only its own writer's records |
-| `records_open` | set (held by the adversary) | `lab` | `/add-entry` open: opaque entries, and its refusal of every reserved prefix |
+| `records_closed` | unset (production) | `platform`, `eve` | production: records, seals and nudges only; a leaked token adds only its own writer's records |
+| `records_open` | set (held by the adversary) | `lab`, `eve` | `/add-entry` open: opaque entries, and its refusal of every reserved prefix |
 
-Both instances configure two writers: `platform` (kind `assessment-commitment/1`, context
-`ctx-a`) and `lab` (`assessment-commitment/1` and `future-kind/1`, a kind the build doesn't know,
-and context `ctx-b`), and the adversary may also name an unconfigured writer (`eve`).
+The build knows two kinds, `assessment-commitment/1` and `other-known/1`. Both instances configure
+two writers: `platform` (kind `assessment-commitment/1`, context `ctx-a`) and `lab`
+(`assessment-commitment/1`, `other-known/1`, and `future-kind/1`, a kind the build doesn't know;
+context `ctx-b`). So the kinds allowlist alone refuses `platform`'s `other-known/1` records. `eve`
+is not a configured writer (one removed from the configuration, say), yet the model gives it
+allowlists (`assessment-commitment/1`, `ctx-a`) and the adversary holds its token, so only the
+configured-writer check refuses its records. The adversary may also name `eve` in an entry.
 
 ### Assumptions and scope
 
 | Item | How `records.qnt` and `Records.lean` handle it |
 |---|---|
-| Entries | Abstracted to the byte prefix they start with (`Head`; for `rpl-record/`, its first line: `rpl-record/v1`, another canonical version `rpl-record/v<N>`, read as an unknown version, or anything else, read as malformed), the record fields `/add-record` checks, and whether the whole entry parses (`wf`). That the prefixes are disjoint, that an encoded record has head `RecV1` and parses back, and that byte-level `classify` is the model's `classify` of the abstraction, is O29 (`RecordFormat.lean`: `startsWith_disjoint`, `encode_prefixes`, `parse_encode`, `classify_abstract`), as is that `/add-entry`'s byte-level refusal is the model's `reserved` (`entryRoute_iff`) and that what `/add-record` accepts on bytes is the model's `recordOk` (`recordRoute_sound`). |
-| Tokens | Bearer tokens are unforgeable: a party presents only the tokens it holds. `SEAL_TOKEN` never leaks (if it did, the seal routes would be the adversary's: out of model). `SUBMIT_TOKEN` is the adversary's whenever set. A route fails closed with its secret unset. |
+| Entries | Abstracted to the byte prefix they start with (`Head`; for `rpl-record/`, its first line: `rpl-record/v1`, another canonical version `rpl-record/v<N>`, read as an unknown version, or anything else, read as malformed), the record fields `/add-record` checks, and whether the whole entry parses (`wf`). That the prefixes are disjoint, that an encoded record has head `RecV1` and parses back, and that byte-level `classify` is the model's `classify` of the abstraction (under any configuration whose build knows exactly `assessment-commitment/1`), is O29 (`RecordFormat.lean`: `startsWith_disjoint`, `encode_prefixes`, `parse_encode`, `classify_abstract`), as is that `isRecordPrefix` of the head is `is_record_entry` on bytes (`isRecordPrefix_headOf`), that `/add-entry`'s byte-level refusal is the model's `reserved` (`entryRoute_iff`), and that what `/add-record` accepts on bytes (it parses, names the authenticated writer, and has a kind and context in that writer's allowlists) passes the model's `recordOk` for that writer, under any such configuration whose allowlists agree with the byte-level ones (`recordRoute_sound`; soundness only, the converse is not proved). |
+| Tokens | Bearer tokens are unforgeable: a party presents only the tokens it holds. `SEAL_TOKEN` never leaks (if it did, the seal routes would be the adversary's: out of model). `SUBMIT_TOKEN` is the adversary's whenever set. A route fails closed with its secret unset. **Token values are pairwise distinct (a modelling assumption)**: a credential is a disjoint sum (`NoCred`, `SubmitTok`, `SealTok`, `WriterTok(w)`), so every writer's token, `SUBMIT_TOKEN` and `SEAL_TOKEN` are distinct by construction. The code enforces this in `crates/rpl-log-worker`'s `authenticated_writer` instead: an unset or empty writer secret matches nothing, a value two writers share opens neither, and a writer token equal to `SUBMIT_TOKEN` or `SEAL_TOKEN` is refused. The opaque values and that check are not modelled. |
 | Genesis | Leaf 0 is the operator-pinned genesis (§7.8), appended once, before any other entry; readers handle leaf 0 by index. That its bytes verify as the pinned genesis is §7.8's, not modelled here. |
 | Seal records and nudges | Built by their routes; their contents (the seal floor, tokens, the one-at-a-time gate, D57, D59, D60) only refuse more requests and are not modelled. The seal scan's validity checks and counting are `rpl-tlog`'s (§7.2); this model shows only which entries it reads. |
 | Readers' builds | Readers know the same kinds as the sequencer. A reader on an older build skips a newer kind as `UnknownRecordKind` (forward compatibility). |
@@ -191,46 +195,51 @@ quint run --main=records_closed --invariant=wit_leakedRecord --max-samples=20000
 | Command | Result |
 |---|---|
 | `quint typecheck records.qnt` | ok |
-| `quint test --main=records_closed records.qnt` | 18 passing: `productionTest`, `leakTest`, and 16 refusals (`leakOtherWriterTest`, `leakForgedWriterTest`, `leakOtherContextTest`, `malformedTest`, `otherVersionTest`, `badVersionTest`, `unknownKindTest`, `malformedKindTest`, `recordRouteSealTest`, `submitUnsetTest`, `writerTokSealTest`, `writerTokNudgeTest`, `sealTokRecordTest`, `noCredSealTest`, `startOnceTest`, `genesisFirstTest`) |
+| `quint test --main=records_closed records.qnt` | 21 passing: `productionTest`, `leakTest`, `labOtherKnownKindTest`, and 18 refusals (`leakOtherWriterTest`, `leakForgedWriterTest`, `leakOtherContextTest`, `otherKnownKindTest`, `unconfiguredWriterTest`, `malformedTest`, `otherVersionTest`, `badVersionTest`, `unknownKindTest`, `malformedKindTest`, `recordRouteSealTest`, `submitUnsetTest`, `writerTokSealTest`, `writerTokNudgeTest`, `sealTokRecordTest`, `noCredSealTest`, `startOnceTest`, `genesisFirstTest`) |
 | `quint test --main=records_open records.qnt` | 10 passing: `opaqueTest`, and 9 refusals (`addEntryRecordTest`, `addEntryOtherVersionTest`, `addEntryBadVersionTest`, `addEntrySealTest`, `addEntryNudgeTest`, `submitRecordTest`, `submitSealTest`, `writerTokEntryTest`, `noCredEntryTest`) |
-| `quint run --main=records_closed --invariant=inv --max-samples=1000000 --max-steps=12 records.qnt` | no violation (seed `0xb042d4dbd87837a9`) |
-| `quint run --main=records_open --invariant=inv --max-samples=1000000 --max-steps=12 records.qnt` | no violation (seed `0x9789d777ea64d573`) |
+| `quint run --main=records_closed --invariant=inv --max-samples=1000000 --max-steps=12 records.qnt` | no violation (seed `0x6f3ae9d6a323a6a4`) |
+| `quint run --main=records_open --invariant=inv --max-samples=1000000 --max-steps=12 records.qnt` | no violation (seed `0x430bf1a3c679626f`) |
 
 Every action appends one leaf, so a trace reaches the 6-leaf bound (`MAX_LEN`) in 6 steps; 12 is
 a margin. Each refusal test ends in `.fail()`, which fails when the action is enabled
 (checked by changing `genesisFirstTest` to start the log first: the test then fails).
 
 **Vacuity witnesses** (each must be violated; `--max-samples=20000 --max-steps=12`, `--seed` to
-replay). All fourteen are violated; `wit_opaque` and `wit_genesisLookalike` hold in
-`records_closed`, as `inv_submitUnset` requires (nothing passes `/add-entry` there).
+replay). All fourteen are violated, and CI (`.github/workflows/quint.yml`) replays all fourteen
+on these seeds; `wit_opaque` and `wit_genesisLookalike` hold in `records_closed`, as
+`inv_submitUnset` requires (nothing passes `/add-entry` there).
 
 | Module | Witness | What the trace reaches | Seed | Result |
 |---|---|---|---|---|
-| `records_closed` | `wit_record` | a record, read as one | `0xd877a4515611e6d2` | violated |
-| `records_closed` | `wit_leakedRecord` | the adversary appends a record with the leaked token | `0xf32bb872ce04df0e` | violated |
-| `records_closed` | `wit_twoWriters` | records of both writers | `0x512daabc09992e05` | violated |
-| `records_closed` | `wit_seal` | a seal record | `0x14dfb9d9b24f081f` | violated |
-| `records_closed` | `wit_nudge` | a seal nudge | `0x75e3510a2928ebd3` | violated |
-| `records_closed` | `wit_sealAfterRecord` | the seal scan passes over a record to a seal record | `0x33970fa445cac4f1` | violated |
-| `records_open` | `wit_record` | a record | `0x9f9a00d7f70e9044` | violated |
-| `records_open` | `wit_leakedRecord` | the adversary appends a record with the leaked token | `0x2f6f9a80268be5d0` | violated |
-| `records_open` | `wit_twoWriters` | records of both writers | `0x6cf1849fae5aaa6d` | violated |
-| `records_open` | `wit_seal` | a seal record | `0x4fc8c0db13befe41` | violated |
-| `records_open` | `wit_nudge` | a seal nudge | `0x165ce9d190ffb2b7` | violated |
-| `records_open` | `wit_sealAfterRecord` | the seal scan passes over a record | `0xbcd42a44ed5d9ac2` | violated |
-| `records_open` | `wit_opaque` | an opaque entry through `/add-entry` | `0xaf3ac38d07c30bf5` | violated |
-| `records_open` | `wit_genesisLookalike` | an entry past leaf 0 starting with a genesis format byte, read as `Other` | `0xfe668f4d3e3c2a7c` | violated |
+| `records_closed` | `wit_record` | a record, read as one | `0x4efca37614800b2f` | violated |
+| `records_closed` | `wit_leakedRecord` | the adversary appends a record with the leaked token | `0x3c571c6f42910211` | violated |
+| `records_closed` | `wit_twoWriters` | records of both writers | `0x5c512404a689996c` | violated |
+| `records_closed` | `wit_seal` | a seal record | `0xa3895c27616c954f` | violated |
+| `records_closed` | `wit_nudge` | a seal nudge | `0x132ae088a4998f0b` | violated |
+| `records_closed` | `wit_sealAfterRecord` | the seal scan passes over a record to a seal record | `0x22dbb2bc2c195057` | violated |
+| `records_open` | `wit_record` | a record | `0x812248e7da588056` | violated |
+| `records_open` | `wit_leakedRecord` | the adversary appends a record with the leaked token | `0xb2f790008767238f` | violated |
+| `records_open` | `wit_twoWriters` | records of both writers | `0x6028939acdd0b545` | violated |
+| `records_open` | `wit_seal` | a seal record | `0xd64217beaba42b9e` | violated |
+| `records_open` | `wit_nudge` | a seal nudge | `0x441593bd0a4a678a` | violated |
+| `records_open` | `wit_sealAfterRecord` | the seal scan passes over a record | `0xca13cfd6859c8dfe` | violated |
+| `records_open` | `wit_opaque` | an opaque entry through `/add-entry` | `0xe101757b5d11b86d` | violated |
+| `records_open` | `wit_genesisLookalike` | an entry past leaf 0 starting with a genesis format byte, read as `Other` | `0xb1d59f34389b39de` | violated |
 | `records_closed` | `wit_opaque`, `wit_genesisLookalike` | (unreachable with `SUBMIT_TOKEN` unset) | | not violated, as required |
 
 **Seeded faults.** Each guard is needed: removing it from a copy of the model makes
 `quint run --invariant=inv --max-samples=100000 --max-steps=12` find a violation. `/add-entry`
 without the prefix refusal, refusing only `rpl-record/`, or with `rpl-record/` not reserved
-(`records_open`); `/add-entry` without the `SUBMIT_TOKEN` gate; `/seal` without the
-`SEAL_TOKEN` gate; the start without its empty-log guard; `/add-record` on an unstarted log,
-without the writer check, authenticating the entry's claimed writer instead of the token's,
-without the well-formedness check, without the known-kind check, or without the head check
-(`records_closed`); and a malformed first line not counted as `rpl-record/` (`records_open`):
-13 faults, 13 violations.
+(`records_open`); `/add-entry` without the `SUBMIT_TOKEN` gate (`SUBMIT_SET` and
+`c == SubmitTok`); `/seal` without the `SEAL_TOKEN` gate; `/seal/nudge` without the `SEAL_TOKEN`
+gate; the start without its empty-log guard; `/add-record` on an unstarted log, without the
+configured-writer check (`WRITERS.contains`), without the writer check (`e.writer == w`),
+authenticating the entry's claimed writer instead of the token's, without the well-formedness
+check, without the known-kind check, without the head check, without the kinds allowlist
+(`allowedKinds`), or without the contexts allowlist (`allowedContexts`) (`records_closed`); and a
+malformed first line not counted as `rpl-record/` (`records_open`): 17 faults, 17 violations.
+(Before `inv_records` stated `recordOk`'s conditions one by one and the model had `other-known/1`
+and `eve`, dropping `allowedKinds`, `allowedContexts` or `WRITERS.contains` broke no conjunct.)
 
 ## Follow-up obligations
 

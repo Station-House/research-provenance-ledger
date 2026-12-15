@@ -88,6 +88,8 @@ open ProvenanceLedger.Records in
 #print axioms scan_only_seal
 open ProvenanceLedger.Records in
 #print axioms submit_unset
+open ProvenanceLedger.Records in
+#print axioms record_fields
 
 open ProvenanceLedger.RecordFormat in
 #print axioms parse_canonical
@@ -105,6 +107,10 @@ open ProvenanceLedger.RecordFormat in
 #print axioms classify_abstract
 open ProvenanceLedger.RecordFormat in
 #print axioms recordRoute_sound
+open ProvenanceLedger.RecordFormat in
+#print axioms isRecordPrefix_headOf
+open ProvenanceLedger.RecordFormat in
+#print axioms entryRoute_iff
 open ProvenanceLedger.RecordFormat in
 #print axioms example_parse
 

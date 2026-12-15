@@ -29,9 +29,9 @@ and order fixed, no trailing bytes, at most `MAX_RECORD_LEN = 1024` bytes. Value
 ## What is proved
 
 - **Canonicity** (`parse_canonical`): `parse b = some r → encode r = b`, so there is one encoding
-  per record; **round trip** (`parse_encode`): `valid r → parse (encode r) = some r`; so `encode`
-  is injective on valid records (`encode_injective`), and `parse` yields only valid records
-  (`parse_valid`).
+  per record; **round trip** (`parse_encode`): `valid r → parse (encode r) = some r`; `parse`
+  yields only valid records (`parse_valid`); and a valid record's encoding is no other record's,
+  valid or not (`encode_injective`, from the encoding's eight `\n` bytes: `nlCount_encode`).
 - **The prefixes**: `rpl-record/`, `rpl-seal-record/` and `rpl-seal-nudge/` are pairwise
   non-prefixes of one another (`prefixes_not_prefix`), so no entry starts with two of them
   (`startsWith_disjoint`), and none starts with `0x02` or `0x03`. Every encoded record starts with
@@ -47,13 +47,25 @@ and order fixed, no trailing bytes, at most `MAX_RECORD_LEN = 1024` bytes. Value
   never as a log-level entry; `sealRecord` and `sealNudge` exactly for their prefixes
   (`classify_sealRecord_iff`, `classify_sealNudge_iff`); an entry starting with a genesis format
   byte is `other` (`classify_genesisFmt`).
-- **The bridge to `records.qnt`'s abstraction** (`classify_abstract`): `classify b` is
-  `Records.classify` (the model's classification, which `Records.lean` proves its invariants
-  over) applied to `abstractOf b`, the entry's abstraction: its head (`headOf b`), whether its
-  kind line is well-formed and its kind known, and whether it parses. And the routes' byte-level
-  checks are the model's guards: `/add-entry`'s prefix refusal is `reserved (headOf b) = false`
-  (`entryRoute_iff`), and what `/add-record` accepts parses, has head `recV1`, and names the
-  authenticated writer (`recordRoute_sound`).
+- **The bridge to `records.qnt`'s abstraction.** `abstractOf b` is the entry's abstraction
+  (`Records.Entry`): its head (`headOf b`), whether its kind line is well-formed and its kind
+  known (`kindAbs b`), the writer and the context of the record it parses as (as `String`s,
+  `asciiString`; `""` if it doesn't parse), and whether it parses.
+  - `classify_abstract`: under every configuration whose build knows exactly
+    `assessment-commitment/1` (`∀ k, cfg.known k = decide (k = "assessment-commitment/1")`),
+    `classify b` is `Records.classify cfg (abstractOf b)` (the model's classification, which
+    `Records.lean` proves its invariants over), forgetting the payload (`toClass`).
+  - `isRecordPrefix_headOf`: the model's `isRecordPrefix (headOf b)` (the guard of
+    `inv_records`) is `startsWith RECORD_PREFIX b` (`is_record_entry`).
+  - `entryRoute_iff`: `/add-entry`'s prefix refusal on bytes is `reserved (headOf b) = false`.
+  - `recordRoute_sound`: what `/add-record`'s byte-level check (`recordRoute`: the entry parses,
+    names the authenticated writer `w`, and `w`'s byte-level allowlists admit its kind and
+    context) accepts parses as a valid record, classifies as it, and passes the model's guard
+    `Records.recordOk cfg (asciiString w) (abstractOf b)`, under every configuration whose build
+    knows exactly `assessment-commitment/1` and whose allowlists agree with the byte-level ones.
+    One direction only: it is not proved that `recordOk` on the abstraction implies `recordRoute`
+    (that would need `asciiString` injective). The configured-writer check
+    (`authenticated_writer`) is the token's, not the bytes', and is not part of `recordRoute`.
 
 What is not modelled here: the SHA-256 leaf hash (`SHA-256(0x00 ‖ entry)`, the vector file's
 second value; Lean core has no SHA-256, and `tlog_core`'s own tests check it), and the
@@ -572,12 +584,74 @@ theorem parse_encode {r : Record} (hv : valid r = true) : parse (encode r) = som
     field_append (validIncident_nl hi) hi, field_append (validHex64_nl hhex) hhex,
     ↓reduceIte, hexDecode_hexEncode]
 
-/-- `encode` is injective on valid records. -/
-theorem encode_injective {r₁ r₂ : Record} (h₁ : valid r₁ = true) (h₂ : valid r₂ = true)
-    (he : encode r₁ = encode r₂) : r₁ = r₂ := by
-  have := parse_encode h₁
-  rw [he, parse_encode h₂] at this
-  exact (Option.some.inj this).symm
+/-- The number of `\n` bytes. -/
+def nlCount : Bytes → Nat
+  | [] => 0
+  | x :: xs => (if x = NL then 1 else 0) + nlCount xs
+
+theorem nlCount_append (a b : Bytes) : nlCount (a ++ b) = nlCount a + nlCount b := by
+  induction a with
+  | nil => simp [nlCount]
+  | cons x xs ih => simp only [List.cons_append, nlCount, ih]; omega
+
+theorem nlCount_eq_zero {a : Bytes} : nlCount a = 0 ↔ NL ∉ a := by
+  induction a with
+  | nil => simp [nlCount]
+  | cons x xs ih =>
+    by_cases hx : x = NL
+    · subst hx; simp [nlCount]
+    · simp only [nlCount, hx, ↓reduceIte, Nat.zero_add, ih, List.mem_cons, not_or]
+      exact ⟨fun h => ⟨fun e => hx e.symm, h⟩, fun h => h.2⟩
+
+/-- An encoding has eight `\n` bytes, plus those in its writer, context and incident. -/
+theorem nlCount_encode (r : Record) :
+    nlCount (encode r) = 8 + nlCount r.writer + nlCount r.context + nlCount r.incident := by
+  have hx : nlCount (hexEncode r.commitment) = 0 :=
+    nlCount_eq_zero.2 (not_mem_of_all (hexEncode_all r.commitment) (by decide))
+  have : nlCount HEAD = 3 := by decide
+  have : nlCount WRITER = 0 := by decide
+  have : nlCount CONTEXT = 0 := by decide
+  have : nlCount INCIDENT = 0 := by decide
+  have : nlCount CVERSION_LINE = 1 := by decide
+  have : nlCount COMMITMENT = 0 := by decide
+  simp only [encode, body, nlCount_append, nlCount, hx, ↓reduceIte]
+  omega
+
+/-- Two lines, each ended by its first `\n`, are equal with what follows them. -/
+theorem line_eq {a b x y : Bytes} (ha : NL ∉ a) (hb : NL ∉ b) (h : a ++ NL :: x = b ++ NL :: y) :
+    a = b ∧ x = y := by
+  have e₁ : takeLine (a ++ NL :: x) = some (a, x) := takeLine_eq_some.2 ⟨rfl, ha⟩
+  rw [h, takeLine_eq_some.2 ⟨rfl, hb⟩] at e₁
+  simp only [Option.some.injEq, Prod.mk.injEq] at e₁
+  exact ⟨e₁.1.symm, e₁.2.symm⟩
+
+/-- `encode` is injective on valid records: one valid record's encoding is no other record's,
+valid or not (its eight `\n` bytes leave none for the other's fields). -/
+theorem encode_injective {r₁ r₂ : Record} (h₁ : valid r₁ = true) (he : encode r₁ = encode r₂) :
+    r₁ = r₂ := by
+  have hv := h₁
+  simp only [valid, Bool.and_eq_true] at hv
+  obtain ⟨⟨⟨hw, hc⟩, hi⟩, _⟩ := hv
+  have n₁ := nlCount_encode r₁
+  have n₂ := nlCount_encode r₂
+  rw [nlCount_eq_zero.2 (validWriter_nl hw), nlCount_eq_zero.2 (validContext_nl hc),
+    nlCount_eq_zero.2 (validIncident_nl hi)] at n₁
+  rw [he] at n₁
+  have hw₂ : NL ∉ r₂.writer := nlCount_eq_zero.1 (by omega)
+  have hc₂ : NL ∉ r₂.context := nlCount_eq_zero.1 (by omega)
+  have hi₂ : NL ∉ r₂.incident := nlCount_eq_zero.1 (by omega)
+  simp only [encode, body, List.append_cancel_left_eq] at he
+  obtain ⟨ew, he⟩ := line_eq (validWriter_nl hw) hw₂ he
+  simp only [List.append_cancel_left_eq] at he
+  obtain ⟨ec, he⟩ := line_eq (validContext_nl hc) hc₂ he
+  simp only [List.append_cancel_left_eq] at he
+  obtain ⟨ei, he⟩ := line_eq (validIncident_nl hi) hi₂ he
+  simp only [List.append_cancel_left_eq, List.append_cancel_right_eq] at he
+  have em : r₁.commitment = r₂.commitment := by
+    rw [← hexDecode_hexEncode r₁.commitment, he, hexDecode_hexEncode]
+  cases r₁; cases r₂
+  simp only at ew ec ei em
+  rw [ew, ec, ei, em]
 
 /-! ## Prefixes -/
 
@@ -863,6 +937,40 @@ def headOf (b : Bytes) : Records.Head :=
   else if headIs (fun x => decide (x = 2) || decide (x = 3)) b then .genesisFmt
   else .opaque
 
+/-- **The model's `isRecordPrefix` is `is_record_entry` on bytes**: an entry's head is one of the
+three `rpl-record/` heads exactly when it starts with `rpl-record/`. -/
+theorem isRecordPrefix_headOf (b : Bytes) :
+    Records.isRecordPrefix (headOf b) = startsWith RECORD_PREFIX b := by
+  unfold headOf
+  cases h1 : startsWith SEAL_RECORD_PREFIX b
+  · cases h2 : startsWith SEAL_NUDGE_PREFIX b
+    · cases h3 : startsWith RECORD_PREFIX b
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        split <;> rfl
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        cases magicOf b <;> rfl
+    · have : startsWith RECORD_PREFIX b = false := by
+        cases h : startsWith RECORD_PREFIX b
+        · rfl
+        · exact absurd ⟨h, h2⟩ startsWith_disjoint.2.1
+      simp only [this, Bool.false_eq_true, ↓reduceIte]; rfl
+  · have : startsWith RECORD_PREFIX b = false := by
+      cases h : startsWith RECORD_PREFIX b
+      · rfl
+      · exact absurd ⟨h, h1⟩ startsWith_disjoint.1
+    simp only [this, ↓reduceIte]; rfl
+
+/-- An encoded record's head is `recV1`. -/
+theorem headOf_encode (r : Record) : headOf (encode r) = .recV1 := by
+  obtain ⟨_, hp, hs, hn, _⟩ := encode_prefixes r
+  simp only [headOf, hs, hn, hp, magicOf_encode, Bool.false_eq_true, ↓reduceIte]
+
+/-- A byte string as a `String`, byte by byte (byte `b` is the character `U+00<b>`): for a
+record's fields, which are ASCII, their text. -/
+def asciiString (bs : Bytes) : String := String.ofList (bs.map fun b => Char.ofNat b.toNat)
+
+theorem asciiString_AC_KIND : asciiString AC_KIND = "assessment-commitment/1" := by decide
+
 /-- Of an entry's kind, the abstraction keeps whether its kind line is well-formed (`none` if not)
 and whether the kind is known (`assessment-commitment/1`, or `"unknown"`, which is no valid kind
 name: `Records.classify` reads only these two facts). -/
@@ -874,15 +982,12 @@ def kindAbs (b : Bytes) : Option String :=
     | some k => some (if k = AC_KIND then "assessment-commitment/1" else "unknown")
   | _ => none
 
-/-- An entry's abstraction (`records.qnt`'s `Entry`); the writer and context the route checks are
-`recordRoute`'s, on bytes. -/
+/-- An entry's abstraction (`records.qnt`'s `Entry`): its head (`headOf`), its kind (`kindAbs`),
+the writer and the context of the record it parses as (`asciiString`; `""` if it doesn't parse),
+and whether it parses. -/
 def abstractOf (b : Bytes) : Records.Entry :=
-  ⟨headOf b, "", kindAbs b, "", (parse b).isSome⟩
-
-/-- A configuration whose build knows exactly `assessment-commitment/1`. -/
-def acCfg : Records.Config :=
-  ⟨false, fun _ => false, fun k => decide (k = "assessment-commitment/1"), fun _ _ => false,
-    fun _ _ => false, fun _ => false⟩
+  ⟨headOf b, ((parse b).map fun r => asciiString r.writer).getD "", kindAbs b,
+    ((parse b).map fun r => asciiString r.context).getD "", (parse b).isSome⟩
 
 /-- `EntryClass`, forgetting the payloads (`Records.Class`). -/
 def toClass : EntryClass → Records.Class
@@ -894,11 +999,13 @@ def toClass : EntryClass → Records.Class
   | .malformedRecord => .malformed
   | .other => .other
 
-/-- **The byte-level classification is the model's**: `classify b`, forgetting its payload, is
+/-- **The byte-level classification is the model's**: under any configuration whose build knows
+exactly `assessment-commitment/1` (as this build does), `classify b`, forgetting its payload, is
 `Records.classify` of `b`'s abstraction. So `Records.lean`'s reader theorems, proved over the
 abstraction, are about what `classify` returns on the log's bytes. -/
-theorem classify_abstract (b : Bytes) :
-    toClass (classify b) = Records.classify acCfg (abstractOf b) := by
+theorem classify_abstract {cfg : Records.Config}
+    (hk : ∀ k, cfg.known k = decide (k = "assessment-commitment/1")) (b : Bytes) :
+    toClass (classify b) = Records.classify cfg (abstractOf b) := by
   unfold classify abstractOf headOf kindAbs recordClass
   by_cases h1 : startsWith SEAL_RECORD_PREFIX b = true
   · simp only [h1, ↓reduceIte, toClass, Records.classify]
@@ -912,16 +1019,16 @@ theorem classify_abstract (b : Bytes) :
         | bad => simp only [toClass, Records.classify]
         | other => simp only [toClass, Records.classify]
         | v1 rest =>
-          cases hk : kindLine rest with
-          | none => simp only [hk, toClass, Records.classify]
+          cases hkl : kindLine rest with
+          | none => simp only [hkl, toClass, Records.classify]
           | some k =>
             by_cases hac : k = AC_KIND
-            · simp only [hk, hac, ↓reduceIte, Records.classify, acCfg, decide_true]
+            · simp only [hkl, hac, ↓reduceIte, Records.classify, hk, decide_true]
               cases hp : parse b with
               | none => simp only [toClass, Option.isSome_none, Bool.false_eq_true, ↓reduceIte]
               | some r => simp only [toClass, Option.isSome_some, ↓reduceIte]
             · have hne : decide ("unknown" = "assessment-commitment/1") = false := by decide
-              simp only [hk, hac, ↓reduceIte, Records.classify, acCfg, hne, toClass,
+              simp only [hkl, hac, ↓reduceIte, Records.classify, hk, hne, toClass,
                 Bool.false_eq_true]
       · simp only [h3, Bool.false_eq_true, ↓reduceIte]
         split <;> simp only [toClass, Records.classify]
@@ -939,36 +1046,56 @@ theorem entryRoute_iff (b : Bytes) : entryRoute b = !Records.reserved (headOf b)
     cases startsWith RECORD_PREFIX b <;> cases magicOf b <;>
     cases headIs (fun x => decide (x = 2) || decide (x = 3)) b <;> rfl
 
-/-- `/add-record`'s check on bytes, for writer `w` (authenticated by its token): the entry parses
-and names `w`, and `allowed w` admits its context (the kind is `assessment-commitment/1`, the one
-this build knows). -/
-def recordRoute (allowed : Bytes → Bytes → Bool) (w b : Bytes) : Bool :=
+/-- `/add-record`'s check on bytes (`Record::from_bytes`, then `in_scope`), for writer `w`, whom
+its token authenticated (`authenticated_writer`, which returns only configured writers): the entry
+parses (so its kind is `assessment-commitment/1`, the one kind this build knows), names `w`, and
+`w`'s allowlists admit its kind (`allowedKinds`) and its context (`allowed`). -/
+def recordRoute (allowedKinds allowed : Bytes → Bytes → Bool) (w b : Bytes) : Bool :=
   match parse b with
-  | some r => decide (r.writer = w) && allowed w r.context
+  | some r => decide (r.writer = w) && allowedKinds w AC_KIND && allowed w r.context
   | none => false
 
-/-- **What `/add-record` accepts is the model's `recordOk` on bytes**: the entry has head `recV1`,
-parses as a valid record (so its kind line names a known kind, and `classify` reads it as a
-record), and names the authenticated writer. -/
-theorem recordRoute_sound {allowed : Bytes → Bytes → Bool} {w b : Bytes}
-    (h : recordRoute allowed w b = true) :
-    ∃ r, parse b = some r ∧ valid r = true ∧ r.writer = w ∧ allowed w r.context = true ∧
-      classify b = .record r ∧ headOf b = .recV1 ∧ (abstractOf b).wf = true := by
+/-- What a parsed entry's abstraction is. -/
+theorem abstractOf_of_parse {b : Bytes} {r : Record} (hp : parse b = some r) :
+    abstractOf b =
+      ⟨.recV1, asciiString r.writer, some "assessment-commitment/1", asciiString r.context, true⟩ := by
+  have hb := parse_canonical hp
+  have hh : headOf b = .recV1 := by rw [← hb]; exact headOf_encode r
+  have hk : kindAbs b = some "assessment-commitment/1" := by
+    rw [← hb]
+    simp only [kindAbs, magicOf_encode, kindLine_encode, ↓reduceIte]
+  simp only [abstractOf, hh, hk, hp, Option.map_some, Option.getD_some, Option.isSome_some]
+
+/-- **What `/add-record` accepts on bytes passes the model's `recordOk`**: the entry parses as a
+valid record that names the authenticated writer and has an allowlisted kind and context, it
+classifies as that record, its abstraction is a well-formed `recV1` entry of kind
+`assessment-commitment/1` naming the writer, and `Records.recordOk` holds of it for the writer,
+under any configuration that agrees with the byte-level allowlists and whose build knows exactly
+`assessment-commitment/1`. (Soundness only: the model's guard admits no fewer entries than the
+route; the converse is not stated.) -/
+theorem recordRoute_sound {cfg : Records.Config} {allowedKinds allowed : Bytes → Bytes → Bool}
+    {w b : Bytes} (hk : ∀ k, cfg.known k = decide (k = "assessment-commitment/1"))
+    (hkinds : ∀ w k, cfg.kinds (asciiString w) (asciiString k) = allowedKinds w k)
+    (hctx : ∀ w c, cfg.contexts (asciiString w) (asciiString c) = allowed w c)
+    (h : recordRoute allowedKinds allowed w b = true) :
+    ∃ r, parse b = some r ∧ valid r = true ∧ r.writer = w ∧ allowedKinds w AC_KIND = true ∧
+      allowed w r.context = true ∧ classify b = .record r ∧
+      abstractOf b =
+        ⟨.recV1, asciiString w, some "assessment-commitment/1", asciiString r.context, true⟩ ∧
+      Records.recordOk cfg (asciiString w) (abstractOf b) = true := by
   unfold recordRoute at h
   split at h
   · next r hp =>
     simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-    have hv := parse_valid hp
-    have hb := parse_canonical hp
-    obtain ⟨hm, _, hs, hn, _⟩ := encode_prefixes r
-    rw [hb] at hm hs hn
-    have hrec : startsWith RECORD_PREFIX b = true := by
-      rw [← hb]; exact (encode_prefixes r).2.1
-    refine ⟨r, hp, hv, h.1, h.2, classify_record_iff.2 hp, ?_, ?_⟩
-    · rw [← hb] at hrec ⊢
-      simp only [headOf, (encode_prefixes r).2.2.1, (encode_prefixes r).2.2.2.1, hrec,
-        magicOf_encode, Bool.false_eq_true, ↓reduceIte]
-    · simp only [abstractOf, hp, Option.isSome_some]
+    obtain ⟨⟨hw, hkw⟩, hc⟩ := h
+    have ha := abstractOf_of_parse hp
+    rw [hw] at ha
+    refine ⟨r, hp, parse_valid hp, hw, hkw, hc, classify_record_iff.2 hp, ha, ?_⟩
+    have hkw' : cfg.kinds (asciiString w) "assessment-commitment/1" = true := by
+      rw [← asciiString_AC_KIND, hkinds]; exact hkw
+    have hc' : cfg.contexts (asciiString w) (asciiString r.context) = true := by
+      rw [hctx]; exact hc
+    simp only [ha, Records.recordOk, Records.kindOk, hk, hkw', hc', decide_true, Bool.and_self]
   · cases h
 
 /-! ## The example entry (the record vector) -/

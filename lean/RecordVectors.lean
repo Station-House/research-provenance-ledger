@@ -75,14 +75,21 @@ def get (v : Vector) (k : String) : Except String String :=
   | some x => .ok x
   | none => .error s!"vector {v.name}: no {k}"
 
-/-- Checks one vector against the model; its name, or an error. -/
+/-- Checks one vector against the model; its name, or an error. The vector must have exactly the
+keys `writer`, `context`, `incident`, `commitment`, `entry` and `leaf_hash`, each once, and a
+32-byte leaf hash (its value, `SHA-256(0x00 ‖ entry)`, is the Rust test's). -/
 def check (v : Vector) : Except String String := do
+  let keys := ["writer", "context", "incident", "commitment", "entry", "leaf_hash"]
+  unless v.fields.length == keys.length &&
+      keys.all (fun k => (v.fields.filter (·.1 == k)).length == 1) do
+    throw s!"vector {v.name}: the keys must be exactly {keys}, each once"
   let w := (← get v "writer").toUTF8.toList
   let c := (← get v "context").toUTF8.toList
   let i := (← get v "incident").toUTF8.toList
   let cm ← unhex (← get v "commitment")
   let entry ← unhex (← get v "entry")
-  let _ ← unhex (← get v "leaf_hash")
+  unless (← unhex (← get v "leaf_hash")).length == 32 do
+    throw s!"vector {v.name}: the leaf hash is not 32 bytes"
   let r : Record := ⟨w, c, i, cm⟩
   unless valid r do throw s!"vector {v.name}: the fields are not a valid record"
   unless encode r == entry do

@@ -203,6 +203,9 @@ def rustTable : List (Bytes × Want) :=
     (crlf example_bytes, .malformed),
     (withLine 5 bytes!"incident hugging-face\r", .malformed),
     (example_bytes ++ [13], .malformed),
+    (withLine 5 bytes!"incident hugging-fäce", .malformed),
+    (example_bytes ++ [0x80], .malformed),
+    (example_bytes.dropLast, .malformed),
     -- classification
     (bytes!"rpl-seal-record/v9\nanything", .sealRecord),
     (bytes!"rpl-seal-nudge/v1\n7\n", .sealNudge), (bytes!"rpl-seal-nudge/", .sealNudge),
@@ -224,7 +227,7 @@ def rustTable : List (Bytes × Want) :=
 theorem rust_classification_table :
     rustTable.all (fun (b, w) => agrees (classify b) w) = true := by decide +kernel
 
-#guard rustTable.length == 61
+#guard rustTable.length == 64
 
 /-! ## Prefixes -/
 
@@ -272,6 +275,28 @@ theorem not_mem_of_all.drop_h : ¬ weaken% not_mem_of_all h := by
 theorem not_mem_of_all.drop_hx : ¬ weaken% not_mem_of_all hx := by
   intro h; exact h (p := fun _ => true) (v := [NL]) (x := NL) rfl List.mem_cons_self
 
+theorem field_append.wit :
+    field WRITER validWriter (WRITER ++ (bytes!"platform" ++ NL :: [])) =
+      some (bytes!"platform", []) :=
+  field_append (validWriter_nl (by decide)) (by decide)
+
+/-- A value holding `\n`: the line ends there. -/
+theorem field_append.drop_hn : ¬ weaken% field_append hn := by
+  intro h
+  have := h (name := []) (v := [NL]) (r := []) (ok := fun _ => true) rfl
+  revert this; decide
+
+theorem field_append.drop_hok : ¬ weaken% field_append hok := by
+  intro h
+  have := h (name := []) (v := []) (r := []) (ok := fun _ => false) List.not_mem_nil
+  revert this; decide
+
+theorem validWriter_nl.wit : NL ∉ bytes!"platform" := validWriter_nl (by decide)
+theorem validContext_nl.wit : NL ∉ bytes!"a/b.c-d/0" := validContext_nl (by decide)
+theorem validIncident_nl.wit : NL ∉ bytes!"hugging-face" := validIncident_nl (by decide)
+theorem validHex64_nl.wit : NL ∉ hexEncode example_record.commitment :=
+  validHex64_nl (by decide +kernel)
+
 theorem validWriter_nl.drop_h : ¬ weaken% validWriter_nl h := by
   intro h; exact h (v := [NL]) List.mem_cons_self
 theorem validContext_nl.drop_h : ¬ weaken% validContext_nl h := by
@@ -280,6 +305,11 @@ theorem validIncident_nl.drop_h : ¬ weaken% validIncident_nl h := by
   intro h; exact h (v := [NL]) List.mem_cons_self
 theorem validHex64_nl.drop_h : ¬ weaken% validHex64_nl h := by
   intro h; exact h (v := [NL]) List.mem_cons_self
+
+theorem parseBody_eq_some.wit : validWriter example_record.writer = true := by
+  obtain ⟨_, _, hw, _⟩ := parseBody_eq_some (b := example_bytes) (r := example_record)
+    (by decide +kernel)
+  exact hw
 
 theorem parseBody_eq_some.drop_h : ¬ weaken% parseBody_eq_some h := by
   intro h
@@ -312,22 +342,40 @@ theorem parse_encode.drop_hv : ¬ weaken% parse_encode hv := by
   intro h; have := h (r := recInvalid); revert this; decide +kernel
 
 theorem encode_injective.wit : example_record = example_record :=
-  encode_injective example_valid example_valid rfl
+  encode_injective example_valid rfl
 
 theorem encode_injective.drop_he : ¬ weaken% encode_injective he := by
   intro h
   have := h (r₁ := example_record) (r₂ := { example_record with incident := bytes!"other" })
-    example_valid (by decide +kernel)
+    example_valid
   revert this; decide
 
 /-- Without validity, two records encode alike: a writer holding `\ncontext b` and a context
-holding it. (Validity of either one alone suffices, since a valid record's encoding has exactly
-eight lines; this module shows only that dropping both fails.) -/
-theorem encode_injective.drop_valid :
-    ¬ ∀ r₁ r₂ : Record, encode r₁ = encode r₂ → r₁ = r₂ := by
+holding it. (One valid record is enough: its encoding has exactly eight `\n` bytes, so the other
+record's fields hold none.) -/
+theorem encode_injective.drop_h₁ : ¬ weaken% encode_injective h₁ := by
   intro h
-  have := h ⟨bytes!"a\ncontext b", bytes!"c", bytes!"i", example_record.commitment⟩
-    ⟨bytes!"a", bytes!"b\ncontext c", bytes!"i", example_record.commitment⟩ (by decide +kernel)
+  have := h (r₁ := ⟨bytes!"a\ncontext b", bytes!"c", bytes!"i", example_record.commitment⟩)
+    (r₂ := ⟨bytes!"a", bytes!"b\ncontext c", bytes!"i", example_record.commitment⟩)
+    (by decide +kernel)
+  revert this; decide
+
+theorem line_eq.wit : bytes!"ab" = bytes!"ab" ∧ bytes!"c" = bytes!"c" :=
+  line_eq (validWriter_nl (by decide)) (validWriter_nl (by decide)) rfl
+
+/-- `a` holding `\n`: `[\n] ++ \n :: []` is `[] ++ \n :: [\n]`. -/
+theorem line_eq.drop_ha : ¬ weaken% line_eq ha := by
+  intro h; have := h (a := [NL]) (b := []) (x := []) (y := [NL]) List.not_mem_nil rfl
+  revert this; decide
+
+theorem line_eq.drop_hb : ¬ weaken% line_eq hb := by
+  intro h; have := h (a := []) (b := [NL]) (x := [NL]) (y := []) List.not_mem_nil rfl
+  revert this; decide
+
+theorem line_eq.drop_h : ¬ weaken% line_eq h := by
+  intro h
+  have := h (a := []) (b := [1]) (x := []) (y := []) List.not_mem_nil
+    (not_mem_of_all (p := fun x => decide (x = 1)) (by decide) (by decide))
   revert this; decide
 
 theorem prefix_of_common.wit : startsWith RECORD_PREFIX RECORD_MAGIC = true :=
@@ -362,27 +410,99 @@ theorem classify_genesisFmt.drop_h : ¬ weaken% classify_genesisFmt h := by
 theorem classify_record_iff.wit : classify example_bytes = .record example_record :=
   classify_record_iff.2 example_parse
 
-theorem classify_abstract.wit : Records.classify acCfg (abstractOf example_bytes) = .record := by
-  rw [← classify_abstract, example_classify]; rfl
+/-- A configuration whose build knows exactly `assessment-commitment/1`, with the example's
+writer and context allowlisted (`platform`, `stationhouse/incident-assessments/pilot-1`). -/
+def exampleCfg : Records.Config where
+  submitSet := false
+  writers w := decide (w = "platform")
+  known k := decide (k = "assessment-commitment/1")
+  kinds w k := decide (w = "platform") && decide (k = "assessment-commitment/1")
+  contexts w c := decide (w = "platform") && decide (c = "stationhouse/incident-assessments/pilot-1")
+  leaked _ := false
+
+/-- `exampleCfg`'s allowlists, on bytes. -/
+def exKinds (w k : Bytes) : Bool := exampleCfg.kinds (asciiString w) (asciiString k)
+def exContexts (w c : Bytes) : Bool := exampleCfg.contexts (asciiString w) (asciiString c)
+
+/-- `exampleCfg` with one field replaced: what the `drop_` counterexamples use. -/
+def cfgWith (known : String → Bool) (kinds contexts : String → String → Bool) : Records.Config :=
+  { exampleCfg with known, kinds, contexts }
+
+theorem classify_abstract.wit : Records.classify exampleCfg (abstractOf example_bytes) = .record := by
+  rw [← classify_abstract (fun _ => rfl), example_classify]; rfl
+
+/-- A build that knows no kind reads the example as an unknown kind. -/
+theorem classify_abstract.drop_hk : ¬ weaken% classify_abstract hk := by
+  intro h
+  have := h (cfg := cfgWith (fun _ => false) exampleCfg.kinds exampleCfg.contexts) example_bytes
+  rw [example_classify] at this
+  revert this; decide +kernel
+
+theorem isRecordPrefix_headOf.wit :
+    Records.isRecordPrefix (headOf example_bytes) = true ∧
+      Records.isRecordPrefix (headOf bytes!"rpl-seal-record/v1\n") = false := by
+  rw [isRecordPrefix_headOf, isRecordPrefix_headOf]; exact ⟨by decide +kernel, by decide⟩
 
 theorem entryRoute_iff.wit : entryRoute example_bytes = false := by
   rw [entryRoute_iff]; decide +kernel
 
-theorem recordRoute_sound.wit : ∃ r, parse example_bytes = some r ∧
-    r.writer = bytes!"platform" ∧ headOf example_bytes = .recV1 := by
-  obtain ⟨r, hp, _, hw, _, _, hh, _⟩ := recordRoute_sound (allowed := fun _ _ => true)
-    (w := bytes!"platform") (b := example_bytes) (by decide +kernel)
-  exact ⟨r, hp, hw, hh⟩
+theorem abstractOf_of_parse.wit : (abstractOf example_bytes).head = .recV1 := by
+  rw [abstractOf_of_parse example_parse]
+
+theorem abstractOf_of_parse.drop_hp : ¬ weaken% abstractOf_of_parse hp := by
+  intro h
+  have := congrArg Records.Entry.head (h (b := []) (r := example_record))
+  revert this; decide
+
+/-- The platform's record, through `/add-record` for the platform under `exampleCfg`: it passes
+the model's `recordOk`. -/
+theorem recordRoute_sound.wit :
+    Records.recordOk exampleCfg (asciiString bytes!"platform") (abstractOf example_bytes) = true := by
+  obtain ⟨_, _, _, _, _, _, _, _, hok⟩ := recordRoute_sound (cfg := exampleCfg)
+    (allowedKinds := exKinds) (allowed := exContexts) (w := bytes!"platform") (b := example_bytes)
+    (fun _ => rfl) (fun _ _ => rfl) (fun _ _ => rfl) (by decide +kernel)
+  exact hok
+
+/-- A build that doesn't know the kind: the route (on bytes) still accepts, `recordOk` refuses. -/
+theorem recordRoute_sound.drop_hk : ¬ weaken% recordRoute_sound hk := by
+  intro h
+  obtain ⟨_, _, _, _, _, _, _, ha, hok⟩ :=
+    h (cfg := cfgWith (fun _ => false) exampleCfg.kinds exampleCfg.contexts)
+      (allowedKinds := exKinds) (allowed := exContexts) (w := bytes!"platform")
+      (b := example_bytes) (fun _ _ => rfl) (fun _ _ => rfl) (by decide +kernel)
+  rw [ha] at hok; simp [Records.recordOk, Records.kindOk, cfgWith] at hok
+
+/-- A model whose kinds allowlist disagrees with the route's. -/
+theorem recordRoute_sound.drop_hkinds : ¬ weaken% recordRoute_sound hkinds := by
+  intro h
+  obtain ⟨_, _, _, _, _, _, _, ha, hok⟩ :=
+    h (cfg := cfgWith exampleCfg.known (fun _ _ => false) exampleCfg.contexts)
+      (allowedKinds := exKinds) (allowed := exContexts) (w := bytes!"platform")
+      (b := example_bytes) (fun _ => rfl) (fun _ _ => rfl) (by decide +kernel)
+  rw [ha] at hok; simp [Records.recordOk, Records.kindOk, cfgWith] at hok
+
+/-- A model whose contexts allowlist disagrees with the route's. -/
+theorem recordRoute_sound.drop_hctx : ¬ weaken% recordRoute_sound hctx := by
+  intro h
+  obtain ⟨_, _, _, _, _, _, _, ha, hok⟩ :=
+    h (cfg := cfgWith exampleCfg.known exampleCfg.kinds (fun _ _ => false))
+      (allowedKinds := exKinds) (allowed := exContexts) (w := bytes!"platform")
+      (b := example_bytes) (fun _ => rfl) (fun _ _ => rfl) (by decide +kernel)
+  rw [ha] at hok; simp [Records.recordOk, Records.kindOk, cfgWith] at hok
 
 theorem recordRoute_sound.drop_h : ¬ weaken% recordRoute_sound h := by
   intro h
-  obtain ⟨r, hp, _⟩ := h (allowed := fun _ _ => true) (w := []) (b := [])
+  obtain ⟨r, hp, _⟩ := h (cfg := exampleCfg) (allowedKinds := exKinds) (allowed := exContexts)
+    (w := []) (b := []) (fun _ => rfl) (fun _ _ => rfl) (fun _ _ => rfl)
   have : parse [] = none := by decide
   rw [this] at hp; cases hp
 
-/-- `/add-record` for another writer refuses the example (it names `platform`). -/
+/-- `/add-record` for another writer refuses the example (it names `platform`), and so does the
+platform's route if its kinds allowlist lacks `assessment-commitment/1`. -/
 theorem recordRoute_other_writer :
-    recordRoute (fun _ _ => true) bytes!"lab" example_bytes = false := by decide +kernel
+    recordRoute (fun _ _ => true) (fun _ _ => true) bytes!"lab" example_bytes = false ∧
+      recordRoute (fun _ _ => false) (fun _ _ => true) bytes!"platform" example_bytes = false := by
+  decide +kernel
 
 end RecordFormat
 
