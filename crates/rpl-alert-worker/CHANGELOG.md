@@ -2,7 +2,14 @@
 
 ## Unreleased
 
-No change to the Worker's code.
+- A failed checkpoint write to R2 (`Fatal sequencing error couldn't upload checkpoint to object
+  storage`) pages only as a burst: 3 within 10 minutes (`BURST_KINDS`, `BURST_COUNT`,
+  `BURST_WINDOW_MINUTES`). One alone is made good by the next round and needs no action. In the
+  week to 2026-12-22 production had 13, which posted six times; under this rule they post once, at
+  the third failure of the burst of 2026-12-16 (`src/dedup.rs` replays them). Every other kind
+  still pages at its first occurrence. A `FIRING` notice that counts earlier batches says since
+  when. The saved state gains a field; a state saved by either version loads in the other. Takes
+  effect on the next `walert deploy -e production` (docs/DEPLOY.md R3).
 
 - `wrangler.jsonc`: production's (and dev's) `IGNORED_KINDS` add `writer token is unset`, the
   kind of the line the sequencer (`rpl-log-worker` 0.6.0) logs at error level on every

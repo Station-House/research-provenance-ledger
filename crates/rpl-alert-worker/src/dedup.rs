@@ -9,6 +9,9 @@
 //! - **Repeats** are counted, and posted as one `STILL FIRING` notice (with the count since the
 //!   last notice) at most once per [`ALERT_REPEAT_HOURS`]. A publisher alert repeating every
 //!   trigger (`P_seal` = 10 min) therefore posts once, then every 6 hours, instead of 36 times.
+//! - **Burst-only kinds** ([`crate::classify::BURST_KINDS`]): an occurrence posts, as `FIRING` or
+//!   `STILL FIRING`, only if it is at least the [`BURST_COUNT`]th within
+//!   [`BURST_WINDOW_MINUTES`]. Until then it is only counted.
 //! - **Cleared**: a clean seal publisher run ([`crate::classify::Observation::clean_runs`])
 //!   clears every active record of that script, with one `CLEARED` notice for those that were
 //!   posted. The sequencer has no such signal (a successful request doesn't show that the
@@ -45,6 +48,13 @@ pub const ALERT_REPEAT_HOURS: u64 = 6;
 /// Hours without an occurrence after which a record expires silently.
 pub const ALERT_QUIET_HOURS: u64 = 24;
 
+/// Occurrences of a burst-only kind ([`crate::classify::BURST_KINDS`]) within
+/// [`BURST_WINDOW_MINUTES`] that make it page.
+pub const BURST_COUNT: usize = 3;
+
+/// The window those occurrences must fall in, in minutes.
+pub const BURST_WINDOW_MINUTES: u64 = 10;
+
 /// The most Slack messages carrying one script's notices per hour window (critical alerts
 /// excepted).
 pub const MAX_POSTS_PER_HOUR: u32 = 20;
@@ -78,6 +88,24 @@ pub struct Record {
     /// Whether it is critical (never rate-capped): [`crate::classify::Alert::critical`].
     #[serde(default)]
     pub critical: bool,
+    /// A burst-only kind's latest occurrences within [`BURST_WINDOW_MINUTES`] (this Worker's
+    /// clock, ms), at most [`BURST_COUNT`]; empty for any other kind.
+    #[serde(default)]
+    pub recent_ms: Vec<u64>,
+}
+
+impl Record {
+    /// Notes `count` occurrences of a burst-only kind at `now_ms`; whether they complete a burst.
+    fn burst(&mut self, count: u64, now_ms: u64) -> bool {
+        let window = BURST_WINDOW_MINUTES * 60_000;
+        self.recent_ms
+            .retain(|t| now_ms.saturating_sub(*t) < window);
+        let new = usize::try_from(count).map_or(BURST_COUNT, |c| c.min(BURST_COUNT));
+        self.recent_ms.extend(core::iter::repeat_n(now_ms, new));
+        let excess = self.recent_ms.len().saturating_sub(BURST_COUNT);
+        self.recent_ms.drain(..excess);
+        self.recent_ms.len() == BURST_COUNT
+    }
 }
 
 /// One script's rate-cap window.
@@ -119,8 +147,8 @@ pub struct Notice {
     pub what: NoticeKind,
     /// The record, as updated.
     pub record: Record,
-    /// The occurrences it reports: in this batch (`Firing`), since the last notice
-    /// (`StillFiring`), or in all (`Cleared`).
+    /// The occurrences it reports: since the record was created (`Firing`: this batch's, and any
+    /// earlier ones not posted), since the last notice (`StillFiring`), or in all (`Cleared`).
     pub count: u64,
     /// When the line was logged, if the event says (`Firing`, `StillFiring`).
     pub at_ms: Option<u64>,
@@ -178,6 +206,7 @@ pub fn apply(state: &mut State, obs: &Observation, now_ms: u64) -> Option<Messag
             since_post: 0,
             total: 0,
             critical: false,
+            recent_ms: Vec::new(),
         });
         r.critical = a.critical;
         r.context.clone_from(&a.context);
@@ -185,7 +214,9 @@ pub fn apply(state: &mut State, obs: &Observation, now_ms: u64) -> Option<Messag
         r.last_seen_ms = now_ms;
         r.total = r.total.saturating_add(a.count);
         r.since_post = r.since_post.saturating_add(a.count);
+        let due = !a.burst_only || r.burst(a.count, now_ms);
         let what = match r.last_posted_ms {
+            _ if !due => None,
             None => Some(NoticeKind::Firing),
             Some(t) if now_ms.saturating_sub(t) >= repeat => Some(NoticeKind::StillFiring),
             Some(_) => None,
@@ -307,6 +338,15 @@ mod tests {
             at_ms: Some(7),
             count: 1,
             critical: false,
+            burst_only: false,
+        }
+    }
+
+    /// The sequencer's burst-only alert.
+    fn upload() -> Alert {
+        Alert {
+            burst_only: true,
+            ..alert("rpl-log", crate::classify::BURST_KINDS[0])
         }
     }
 
@@ -374,6 +414,120 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// Feeds one [`upload`] at each time; the notices posted, with the index that posted them.
+    fn uploads(s: &mut State, times: &[u64]) -> Vec<(usize, NoticeKind, u64)> {
+        let mut posted = Vec::new();
+        for (i, t) in times.iter().enumerate() {
+            if let Some(m) = apply(s, &obs(&[upload()], &[]), *t) {
+                posted.extend(m.notices.iter().map(|n| (i, n.what, n.count)));
+            }
+        }
+        posted
+    }
+
+    /// `rpl-log`'s failed checkpoint writes in production, 2026-12-15 to 2026-12-22 (Workers
+    /// Logs), as days since 2026-12-15, hours, minutes and seconds (UTC). Only the burst of 2026-12-16 pages, at its
+    /// third failure; paging on the first occurrence posted six times.
+    #[test]
+    fn a_week_of_failed_checkpoint_writes_pages_once() {
+        const DAY: u64 = 86_400;
+        let at = |d: u64, h: u64, m: u64, s: u64| (d * DAY + h * 3_600 + m * 60 + s) * 1_000;
+        let times = [
+            at(0, 4, 9, 44),
+            at(1, 17, 12, 48),
+            at(1, 17, 13, 4),
+            at(1, 17, 14, 34),
+            at(1, 17, 29, 42),
+            at(1, 17, 33, 58),
+            at(1, 17, 35, 48),
+            at(1, 17, 36, 24),
+            at(1, 21, 49, 26),
+            at(3, 2, 2, 19),
+            at(3, 14, 1, 4),
+            at(5, 21, 47, 7),
+            at(7, 0, 22, 51),
+        ];
+        assert_eq!(
+            uploads(&mut State::default(), &times),
+            vec![(3, NoticeKind::Firing, 3)]
+        );
+        let mut s = State::default();
+        let first = Alert {
+            burst_only: false,
+            ..upload()
+        };
+        let posts = times
+            .iter()
+            .filter(|t| apply(&mut s, &obs(std::slice::from_ref(&first), &[]), **t).is_some())
+            .count();
+        assert_eq!(posts, 6);
+    }
+
+    /// An outage fails every 5 s round: it pages at the third, then every 6 hours.
+    #[test]
+    fn an_r2_outage_pages_within_three_rounds() {
+        let rounds: Vec<u64> = (0..=4_330).map(|i| i * 5_000).collect();
+        assert_eq!(
+            uploads(&mut State::default(), &rounds),
+            vec![
+                (2, NoticeKind::Firing, 3),
+                (2 + 4_320, NoticeKind::StillFiring, 4_320),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_burst_window() {
+        let w = BURST_WINDOW_MINUTES * MIN;
+        // The first has left the window when the third arrives; the fourth completes a burst.
+        assert_eq!(
+            uploads(&mut State::default(), &[0, w - 1, w, w + 1]),
+            vec![(3, NoticeKind::Firing, 4)]
+        );
+        assert_eq!(
+            uploads(&mut State::default(), &[0, 1, w - 1]),
+            vec![(2, NoticeKind::Firing, 3)]
+        );
+        // Three in one batch are a burst.
+        let three = Alert {
+            count: 3,
+            ..upload()
+        };
+        let m = apply(&mut State::default(), &obs(&[three], &[]), 0);
+        assert_eq!(m.unwrap().notices[0].count, 3);
+        // After a page, a lone failure past the repeat interval stays quiet; a new burst posts.
+        let six = ALERT_REPEAT_HOURS * HOUR_MS;
+        assert_eq!(
+            uploads(
+                &mut State::default(),
+                &[0, 1, 2, six + MIN, six + 2 * MIN, six + 3 * MIN]
+            ),
+            vec![(2, NoticeKind::Firing, 3), (5, NoticeKind::StillFiring, 3),]
+        );
+    }
+
+    /// A burst whose post fails posts again at the next failure.
+    #[test]
+    fn a_burst_that_fails_to_post() {
+        let mut s = State::default();
+        assert_eq!(uploads(&mut s, &[0, 5_000]), Vec::new());
+        let m = apply(&mut s, &obs(&[upload()], &[]), 10_000).unwrap();
+        post_failed(&mut s, &m);
+        assert_eq!(uploads(&mut s, &[15_000]), vec![(0, NoticeKind::Firing, 4)]);
+    }
+
+    /// The state the Worker saved before burst-only kinds existed still decodes.
+    #[test]
+    fn a_record_saved_without_recent_ms_decodes() {
+        let mut s = State::default();
+        let _ = apply(&mut s, &obs(&[alert("rpl-log", "x")], &[]), 0);
+        let mut v = serde_json::to_value(&s).unwrap();
+        for r in v["records"].as_object_mut().unwrap().values_mut() {
+            assert!(r.as_object_mut().unwrap().remove("recent_ms").is_some());
+        }
+        assert_eq!(serde_json::from_value::<State>(v).unwrap(), s);
     }
 
     #[test]

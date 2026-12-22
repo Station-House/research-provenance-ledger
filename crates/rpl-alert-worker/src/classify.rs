@@ -46,6 +46,19 @@ pub const ALERT_TAGS: [&str; 3] = ["ALERT", "SAFETY STOP", "STOPPED"];
 /// safety latch, set (`SAFETY STOP`) or found set (`STOPPED`), stops all sealing.
 pub const CRITICAL_KINDS: [&str; 2] = ["SAFETY STOP", "STOPPED"];
 
+/// Kinds that page only as a **burst** ([`crate::dedup::BURST_COUNT`] occurrences within
+/// [`crate::dedup::BURST_WINDOW_MINUTES`]), because one alone needs no action.
+///
+/// The one kind: the sequencer couldn't write its signed checkpoint to R2. Azul calls it fatal,
+/// but only its in-memory state is lost: the checkpoint is already in the Durable Object, and the
+/// next alarm (`P_batch` = 5 s) reloads and writes a new one. R2 fails a write now and then, and
+/// an idle log writes about 17,280 checkpoints a day. While R2 stays down every round fails, so a
+/// real outage still pages within a few rounds. Every other sequencing error pages at once, such
+/// as a failed tile upload (that round held an entry) or a failed write to the Durable Object. So
+/// does this one if Azul rewords it: its kind is then no longer listed here.
+pub const BURST_KINDS: [&str; 1] =
+    ["Fatal sequencing error couldn't upload checkpoint to object storage"];
+
 /// The most characters of a line (or an exception's message) an alert carries.
 pub const MAX_LINE_CHARS: usize = 600;
 
@@ -115,6 +128,9 @@ pub struct Alert {
     /// publisher (the one script whose latch they name).
     #[serde(default)]
     pub critical: bool,
+    /// Whether it pages only as a burst: one of [`BURST_KINDS`].
+    #[serde(default)]
+    pub burst_only: bool,
 }
 
 /// What a batch of tail events shows.
@@ -175,6 +191,7 @@ pub fn observe(items: &[TraceItem], producers: &Producers) -> Observation {
             critical: !producers.publisher.is_empty()
                 && script == producers.publisher
                 && CRITICAL_KINDS.contains(&kind.as_str()),
+            burst_only: BURST_KINDS.contains(&kind.as_str()),
             script: script.clone(),
             context: context.clone(),
             kind,
@@ -748,6 +765,39 @@ mod tests {
         other.script_name = Some("rpl-log".into());
         let obs = observe(&[at(clean, 2.0), other], &producers());
         assert_eq!(obs.clean_runs, ["rpl-publisher"]);
+    }
+
+    /// Only a failed checkpoint write to R2 waits for a burst, whatever R2's error; the other
+    /// sequencing errors page at once.
+    #[test]
+    fn burst_only_alerts() {
+        let burst_only = |text: &str| {
+            let obs = observe(
+                &[run("rpl-log", "ok", vec![line("error", text)])],
+                &Producers::default(),
+            );
+            assert_eq!(obs.alerts.len(), 1, "{text}");
+            obs.alerts[0].burst_only
+        };
+        for e in [
+            "Please look at https://www.cloudflarestatus.com for issues or contact customer \
+             support. (10043)",
+            "We encountered an internal error. Please try again. (10001)",
+            "Reduce your concurrent request rate for the same object. (10058)",
+        ] {
+            assert!(burst_only(&format!(
+                "production: Fatal sequencing error couldn't upload checkpoint to object \
+                 storage: Error: put: {e}"
+            )));
+        }
+        for text in [
+            "production: Fatal sequencing error couldn't upload a tile: Error: put: x (10043)",
+            "production: Fatal sequencing error couldn't upload checkpoint to database: x",
+            "production: Non-fatal sequencing error couldn't upload staged tiles: x",
+            "production: receipt batch [12, 13) failed; the log stalls until it succeeds: x",
+        ] {
+            assert!(!burst_only(text), "{text}");
+        }
     }
 
     /// Only the seal publisher's latch kinds are critical.

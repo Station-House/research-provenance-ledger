@@ -150,6 +150,10 @@ fn block(n: &Notice, max_quote: usize) -> String {
             let _ = write!(out, "\nat {}", when(n.at_ms));
             if n.count > 1 {
                 let _ = write!(out, ", {} times", n.count);
+                // Some came in an earlier batch: a burst, or a notice that wasn't delivered.
+                if r.first_ms < r.last_seen_ms {
+                    let _ = write!(out, " since {}", when(Some(r.first_ms)));
+                }
             }
             let _ = write!(out, "\n> {}", quote(&r.text, max_quote));
         }
@@ -241,7 +245,28 @@ mod tests {
             since_post: 0,
             total: 3,
             critical: false,
+            recent_ms: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_burst_says_since_when() {
+        let mut r = record("k", "line");
+        r.last_seen_ms += 106_000;
+        let m = Message {
+            notices: vec![Notice {
+                what: NoticeKind::Firing,
+                at_ms: Some(r.last_seen_ms),
+                record: r,
+                count: 3,
+                prev_posted_ms: None,
+            }],
+            suppressed: 0,
+        };
+        assert!(
+            text("production", &m)
+                .contains("\nat 2025-12-10T00:01:46Z, 3 times since 2025-12-10T00:00:00Z\n> line")
+        );
     }
 
     #[test]

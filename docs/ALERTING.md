@@ -13,7 +13,7 @@ the staging channel, production's to the production channel. A third, the outsid
 | Latency | Seconds after the producer's invocation | 15 to 30 minutes plus GitHub's scheduling delay |
 | Shows it is alive | Every alert it posts; its own errors are in Workers Logs | A weekly heartbeat post (Mondays, the first scheduled run from 09:00 UTC); a missing one means the schedule stopped |
 | Survives | A bug in the Workers that they log | An outage of Cloudflare, the Workers, the Cron Trigger, or the Tail Worker itself |
-| De-duplication | Durable Object state: first occurrence, then at most every 6 h, `CLEARED` after a clean publisher run; a rate cap per script (the publisher's `SAFETY STOP` and `STOPPED` never capped) | State on the branch `rpl-freshness-state`: the same rule, `CLEARED` when the condition is evaluated and gone |
+| De-duplication | Durable Object state: first occurrence (a failed checkpoint write to R2: the third within 10 min), then at most every 6 h, `CLEARED` after a clean publisher run; a rate cap per script (the publisher's `SAFETY STOP` and `STOPPED` never capped) | State on the branch `rpl-freshness-state`: the same rule, `CLEARED` when the condition is evaluated and gone |
 
 Neither part can page about an idle log: nothing in the first deployment is appended for long
 periods (D69), and neither rule asks how old the newest seal is.
