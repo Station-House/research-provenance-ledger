@@ -35,6 +35,13 @@ Per (script, kind), in one Durable Object per deployment:
 - **repeats** are counted and post `STILL FIRING` (with the count) at most once per
   `ALERT_REPEAT_HOURS` (6): a publisher alert repeating every trigger (10 min) posts once, then
   every 6 hours, not 36 times;
+- a **burst-only kind** (`BURST_KINDS` in `src/classify.rs`) posts only when an occurrence is at
+  least the `BURST_COUNT`th (3) within `BURST_WINDOW_MINUTES` (10); before that it is only
+  counted. The one such kind is the sequencer's `Fatal sequencing error couldn't upload checkpoint
+  to object storage`: a single failed R2 write, which the next round (5 s later) makes good. In an
+  R2 outage every round fails, so it pages within a few rounds. **What this gives up:** failures
+  that keep coming, but fewer than 3 in any 10 minutes, never page; they are in Workers Logs. Every
+  other sequencing error still pages at its first occurrence;
 - a **clean publisher run** (a Cron Trigger invocation of `PUBLISHER_SCRIPT` with outcome `ok`,
   no exception, no warning or error, no truncated logs, and no later item of the publisher in
   the same batch that alerts: a batch's items are taken in the order they started) clears the
