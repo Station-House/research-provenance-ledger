@@ -9,7 +9,7 @@ The record of what is deployed, from which commit, and what was verified. The ru
 |---|---|
 | Deployed from | `main` at `a655c4d` (tag `deploy-production-v1`) |
 | Origin | `rpl.stationhouse.ai/log`, served at `https://rpl.stationhouse.ai` |
-| Workers | `rpl-alert` (2026-12-11; redeployed 2026-12-15, below), `rpl-log` (2026-12-11; 0.6.0 since 2026-12-15, below), `rpl-publisher` (2026-12-11; 0.2.0 since 2026-12-14, below), all in one Cloudflare account, region `wnam` |
+| Workers | `rpl-alert` (2026-12-11; redeployed 2026-12-15 and 2026-12-22, below), `rpl-log` (2026-12-11; 0.6.0 since 2026-12-15, below), `rpl-publisher` (2026-12-11; 0.2.0 since 2026-12-14, below), all in one Cloudflare account, region `wnam` |
 | Genesis | `crates/rpl-log-worker/genesis.production.bin`, approved by the CTO on 2026-12-10 (D70) |
 | Genesis pin (entry 0's leaf hash) | `f7e3b32d710af49abca2fdd15caeb22f8789346e10839c473a077c90e202d893` |
 | Signing key | genesis log key 0, the active key (note key ID `abdaf196`); key 1, the standby, stays offline |
@@ -74,6 +74,19 @@ is unchanged (R7): its next redeploy needs `bootstrap-worker-state` first. The p
 
 Learned: wrangler's custom build runs `worker-build` from the shell's `PATH`, so `~/.cargo/bin`
 must be on it. A first attempt at R3 failed at the build, before anything was uploaded.
+
+### 2026-12-22: the alert Worker, failed checkpoint writes page only as a burst
+
+`rpl-alert` redeployed from `main` at `8063417` (#47) at 01:00 UTC, with the CTO's go: version
+`bd47d587`; the version before it, for a rollback, is `3280aa0c`. A failed checkpoint write to R2
+now pages only at the third within 10 minutes; every other alert still pages at its first
+occurrence. The configuration and the secret are unchanged, and so are the sequencer and the
+publisher.
+
+Verified with `wrangler tail` until 01:12 UTC: 151 invocations of the new version, all `ok`, with
+no exception and no log line, so the saved state loaded. They include the clean publisher run of
+01:10 and one failed checkpoint write at 01:02:43. That one posted nothing, but it doesn't show
+the new rule at work: the 6-hour repeat limit after the 00:22 page would have kept it quiet too.
 
 ## Staging (2026-12-11, torn down on 2026-12-12)
 
