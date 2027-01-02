@@ -632,7 +632,7 @@ dependencies = [
 [[package]]
 name = "generic_log_worker"
 version = "0.4.0"
-source = "git+https://github.com/cloudflare/azul?rev=21edb38f86711e82ae70872eda15037e7f4a2c2d#21edb38f86711e82ae70872eda15037e7f4a2c2d"
+source = "git+https://github.com/cloudflare/azul?rev=94329fb93ca7cee167a7e58d067b634b764b7269#94329fb93ca7cee167a7e58d067b634b764b7269"
 dependencies = [
  "anyhow",
  "axum",
@@ -1027,7 +1027,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 [[package]]
 name = "length_prefixed"
 version = "0.4.0"
-source = "git+https://github.com/cloudflare/azul?rev=21edb38f86711e82ae70872eda15037e7f4a2c2d#21edb38f86711e82ae70872eda15037e7f4a2c2d"
+source = "git+https://github.com/cloudflare/azul?rev=94329fb93ca7cee167a7e58d067b634b764b7269#94329fb93ca7cee167a7e58d067b634b764b7269"
 dependencies = [
  "byteorder",
 ]
@@ -2101,7 +2101,7 @@ dependencies = [
 [[package]]
 name = "signed_note"
 version = "0.4.0"
-source = "git+https://github.com/cloudflare/azul?rev=21edb38f86711e82ae70872eda15037e7f4a2c2d#21edb38f86711e82ae70872eda15037e7f4a2c2d"
+source = "git+https://github.com/cloudflare/azul?rev=94329fb93ca7cee167a7e58d067b634b764b7269#94329fb93ca7cee167a7e58d067b634b764b7269"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2336,7 +2336,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 [[package]]
 name = "tlog_checkpoint"
 version = "0.4.0"
-source = "git+https://github.com/cloudflare/azul?rev=21edb38f86711e82ae70872eda15037e7f4a2c2d#21edb38f86711e82ae70872eda15037e7f4a2c2d"
+source = "git+https://github.com/cloudflare/azul?rev=94329fb93ca7cee167a7e58d067b634b764b7269#94329fb93ca7cee167a7e58d067b634b764b7269"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2350,7 +2350,7 @@ dependencies = [
 [[package]]
 name = "tlog_core"
 version = "0.4.0"
-source = "git+https://github.com/cloudflare/azul?rev=21edb38f86711e82ae70872eda15037e7f4a2c2d#21edb38f86711e82ae70872eda15037e7f4a2c2d"
+source = "git+https://github.com/cloudflare/azul?rev=94329fb93ca7cee167a7e58d067b634b764b7269#94329fb93ca7cee167a7e58d067b634b764b7269"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -2361,7 +2361,7 @@ dependencies = [
 [[package]]
 name = "tlog_cosignature"
 version = "0.4.0"
-source = "git+https://github.com/cloudflare/azul?rev=21edb38f86711e82ae70872eda15037e7f4a2c2d#21edb38f86711e82ae70872eda15037e7f4a2c2d"
+source = "git+https://github.com/cloudflare/azul?rev=94329fb93ca7cee167a7e58d067b634b764b7269#94329fb93ca7cee167a7e58d067b634b764b7269"
 dependencies = [
  "base64 0.22.1",
  "byteorder",
@@ -2377,7 +2377,7 @@ dependencies = [
 [[package]]
 name = "tlog_entry"
 version = "0.4.0"
-source = "git+https://github.com/cloudflare/azul?rev=21edb38f86711e82ae70872eda15037e7f4a2c2d#21edb38f86711e82ae70872eda15037e7f4a2c2d"
+source = "git+https://github.com/cloudflare/azul?rev=94329fb93ca7cee167a7e58d067b634b764b7269#94329fb93ca7cee167a7e58d067b634b764b7269"
 dependencies = [
  "length_prefixed",
  "serde",
@@ -2390,7 +2390,7 @@ dependencies = [
 [[package]]
 name = "tlog_tiles"
 version = "0.4.0"
-source = "git+https://github.com/cloudflare/azul?rev=21edb38f86711e82ae70872eda15037e7f4a2c2d#21edb38f86711e82ae70872eda15037e7f4a2c2d"
+source = "git+https://github.com/cloudflare/azul?rev=94329fb93ca7cee167a7e58d067b634b764b7269#94329fb93ca7cee167a7e58d067b634b764b7269"
 dependencies = [
  "tlog_core",
 ]
