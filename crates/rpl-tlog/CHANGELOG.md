@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.4 (unreleased)
+
+0.4.3 on Azul's `94329fb9` (from `21edb38f`), for those who stay on the 0.4 API. No type, function or
+format changes, and every byte this crate writes stays the same.
+
+Azul now refuses an origin that is empty, longer than 255 bytes, or has a space, a `+` or a control
+character, wherever it reads or writes a checkpoint. `LogBinding::new` and the genesis already refused
+each of these, so no log under this crate has such an origin. A tile coordinate beyond what a tree of
+`u64` size can have is an error, never a panic or a wrong shift.
+
 ## 0.4.3 (2026-12-10)
 
 A tampered tile is no longer a false fork alarm. **Additive, no breaking change:** no type,
