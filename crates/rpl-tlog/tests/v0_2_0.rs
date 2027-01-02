@@ -75,7 +75,8 @@ fn craft_subtree_sig(
     ts_secs: u64,
 ) -> NoteSignature {
     let id = SubtreeV1NoteVerifier::new(name.clone(), sk.verifying_key()).key_id();
-    let msg = build_cosigned_message(name, ts_secs, text.origin(), 0, text.size(), text.hash());
+    let msg = build_cosigned_message(name, ts_secs, text.origin(), 0, text.size(), text.hash())
+        .expect("an origin of 1 to 255 bytes");
     let sig: ml_dsa::Signature<MlDsa44> = sk.sign(&msg);
     NoteSignature::new(
         name.clone(),
